@@ -10,7 +10,10 @@ mod doh;
 mod download;
 mod filename;
 mod framing;
+mod h2frame;
+mod hpack;
 mod http;
+mod huffman;
 mod lists;
 mod policy;
 mod pool;
@@ -37,6 +40,10 @@ mod tests_cors;
 mod tests_download;
 #[cfg(test)]
 mod tests_frames;
+#[cfg(test)]
+mod tests_h2frame;
+#[cfg(test)]
+mod tests_h2wire;
 #[cfg(test)]
 mod tests_http;
 #[cfg(test)]

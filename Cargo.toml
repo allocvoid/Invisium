@@ -10,6 +10,7 @@ members = [
     "crates/invisium-glsl",   # shader translator: GLSL ES to WGSL (WebGL)
     "crates/invisium-gl",     # WebGL state machine (emits GPU commands)
     "crates/invisium-canvas", # 2D canvas: state machine and software rasteriser
+    "crates/invisium-wasm",   # WebAssembly: decoder, validator, interpreter
     "crates/invis-chrome",    # browser chrome UI kit + internal pages
     "crates/invisbrowser",    # the browser application
 ]
