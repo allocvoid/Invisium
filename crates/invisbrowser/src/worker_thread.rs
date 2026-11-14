@@ -46,6 +46,8 @@ pub(crate) struct Ctx {
     pub top_local: bool,
     /// The owner document was served from a local address.
     pub owner_local: bool,
+    /// The page is shown (`WorkerPool::set_shown`).
+    pub shown: Arc<std::sync::atomic::AtomicBool>,
 }
 
 /// Counts one more thread on `live` if fewer than `max` are there.
@@ -127,7 +129,7 @@ fn main(ctx: Ctx) {
     };
     match &end {
         End::Closed => wdbg!(id, "thread end (closed; stopped: {})", ctx.req.stop.is_stopped()),
-        End::Failed(why) => wdbg!(id, "thread end (failed: {})", why.chars().take(160).collect::<String>()),
+        End::Failed(why) => wdbg!(id, "thread end (failed: {})", crate::worker_debug::redact(&why)),
     }
     ctx.out.push(id, match end {
         End::Closed => FromWorker::Closed,
@@ -176,6 +178,7 @@ fn body(ctx: &Ctx, keep: &mut Option<WorkerScope>, net: &mut Net) -> End {
         if let Some(p) = &probe {
             p.enter(0);
         }
+        scope.set_page_shown(ctx.shown.load(Ordering::Relaxed));
         let o = scope.pump(now);
         if let Some(p) = &probe {
             p.leave();
@@ -410,7 +413,7 @@ fn debug_output(id: WorkerId, p: &Probe, o: &WorkerOutput) {
         }
     }
     for e in &o.errors {
-        wdbg!(id, "worker error: {} ({}:{}:{})", e.message.chars().take(160).collect::<String>(), crate::worker_debug::host(&e.filename), e.lineno, e.colno);
+        wdbg!(id, "worker error: {} ({}:{}:{})", crate::worker_debug::redact(&e.message), crate::worker_debug::host(&e.filename), e.lineno, e.colno);
     }
     if !o.aborts.is_empty() {
         wdbg!(id, "fetches aborted: {:?}", o.aborts);
@@ -514,7 +517,7 @@ fn fetch_script(ctx: &Ctx) -> Result<(String, String), String> {
     asker.stamp(&mut req);
     req.mode = FetchMode::SameOrigin;
     req.credentials = Credentials::SameOrigin;
-    let resp = wait_fetch(&ctx.net, req, &ctx.req.stop, SCRIPT_TIMEOUT).inspect_err(|e| wdbg!(ctx.req.id, "script fetch failed: {e}"))?;
+    let resp = wait_fetch(&ctx.net, req, &ctx.req.stop, SCRIPT_TIMEOUT).inspect_err(|e| wdbg!(ctx.req.id, "script fetch failed: {}", crate::worker_debug::redact(e)))?;
     wdbg!(ctx.req.id, "script fetch {} {} type {:?} {}B", resp.url.host(), resp.status, resp.mime, resp.body.len());
     if !resp.url.is_http() || resp.url.origin() != doc.origin() {
         return Err("the script was redirected to another origin".into());
@@ -574,7 +577,7 @@ impl WorkerEnv for Env {
         let r = self.import(url);
         match &r {
             Ok(text) => wdbg!(self.id, "import {} ok {}B", crate::worker_debug::host(url), text.len()),
-            Err(e) => wdbg!(self.id, "import {} failed: {}", crate::worker_debug::host(url), e.chars().take(160).collect::<String>()),
+            Err(e) => wdbg!(self.id, "import {} failed: {}", crate::worker_debug::host(url), crate::worker_debug::redact(&e)),
         }
         r
     }

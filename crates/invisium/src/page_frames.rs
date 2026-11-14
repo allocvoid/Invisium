@@ -55,6 +55,9 @@ pub(crate) struct FrameMsg {
     pub origin: String,
     /// The origin the receiver must have (`*` = any, `/` = the sender's).
     pub target: String,
+    /// The MessagePorts it transfers, and the port key of the sender's engine.
+    pub ports: Vec<crate::script::natives_worker::Carried>,
+    pub from: u32,
 }
 
 pub(crate) struct Frame {
@@ -564,6 +567,46 @@ impl Page {
         self.blur_own();
     }
 
+    /// An editing key for the text field that has the keyboard (see `EditKey`).
+    pub fn edit_key(&mut self, key: super::EditKey, ctrl: bool, shift: bool) -> PageAction {
+        let n = self.focus_frame;
+        match self.focused_frame() {
+            Some(f) => {
+                let a = f.edit_key(key, ctrl, shift);
+                self.frame_action(n, a)
+            }
+            None => self.edit_key_own(key, ctrl, shift),
+        }
+    }
+
+    /// Clipboard text the user pasted (only ever the direct result of the paste key).
+    pub fn paste(&mut self, text: &str) -> PageAction {
+        let n = self.focus_frame;
+        match self.focused_frame() {
+            Some(f) => {
+                let a = f.paste(text);
+                self.frame_action(n, a)
+            }
+            None => self.paste_own(text),
+        }
+    }
+
+    /// Text the user copied or cut, for the embedder to put on the clipboard.
+    /// Every document's is drained, so nothing copied earlier can go out later; the focused
+    /// frame's wins.
+    pub fn take_copied(&mut self) -> Option<String> {
+        let own = self.take_copied_own();
+        let focused = self.focus_frame;
+        let mut from_focus = None;
+        for (&n, f) in self.frames.iter_mut() {
+            let t = f.page.take_copied();
+            if n == focused {
+                from_focus = t;
+            }
+        }
+        from_focus.or(own)
+    }
+
     // ───────────── scripts and time ─────────────
 
     /// `scheme://host[:port]` of this document's address.
@@ -572,13 +615,16 @@ impl Page {
     }
 
     /// Hand a message to this document's scripts if it is meant for this origin.
-    fn deliver_message(&mut self, through: NodeId, m: &FrameMsg) -> bool {
+    fn deliver_message(&mut self, through: NodeId, m: FrameMsg) -> bool {
         let mine = self.origin();
         let meant = m.target == "*" || m.target.trim_end_matches('/') == mine || (m.target == "/" && m.origin == mine);
         if !meant || self.script.is_none() {
+            self.frame_ports_lost(m.from, m.ports);
             return false;
         }
-        self.script(|e| e.frame_message(&m.json, &m.origin, through));
+        self.frame_ports_landing(m.from, &m.ports);
+        let FrameMsg { json, origin, ports, .. } = m;
+        self.script(|e| e.frame_message(&json, &origin, through, ports));
         true
     }
 
@@ -593,7 +639,7 @@ impl Page {
             self.outbox = keep;
             for m in down {
                 if let Some(f) = self.frames.get_mut(&m.node) {
-                    ran |= f.page.deliver_message(NO_NODE, &m);
+                    ran |= f.page.deliver_message(NO_NODE, m);
                 }
             }
         }
@@ -603,6 +649,16 @@ impl Page {
         }
         if self.frames.is_empty() {
             return ran;
+        }
+        // a frame whose element left the document goes, with its document (whose workers and
+        // MessagePorts are released); put back, the element loads again
+        let removed: Vec<NodeId> = self.frames.keys().copied().filter(|n| !self.doc.is_connected(*n)).collect();
+        for n in removed {
+            if let Some(f) = self.frames.remove(&n) {
+                self.stale_images.extend(f.page.image_ids());
+                self.frame_srcs.remove(&n);
+                ran = true;
+            }
         }
         let nodes: Vec<NodeId> = self.frames.keys().copied().collect();
         for n in nodes {
@@ -617,7 +673,7 @@ impl Page {
                         self.outbox.push(m);
                     }
                 } else if m.to <= 1 {
-                    ran |= self.deliver_message(n, &m);
+                    ran |= self.deliver_message(n, m);
                 }
             }
             let (action, loaded) = {

@@ -106,22 +106,205 @@ var crypto = {
   }
 };
 
-class MessagePort extends EventTarget {
-  constructor() { super(); this.onmessage = null; this.onmessageerror = null; hide(this, '_other', null); hide(this, '_closed', false); }
-  postMessage(data) {
-    var other = this._other;
-    if (!other || this._closed) return;
-    g.setTimeout(function () { if (!other._closed) dispatch(other, new MessageEvent('message', { data: data })); }, 0);
-  }
-  start() {}
-  close() { this._closed = true; }
+// ───────────────────────────── MessagePort ─────────────────────────────
+// A channel whose ports both stay in this engine passes messages here: each is cloned when
+// posted (n.localPut: the clone waits outside the script heap, inside this engine's bounds)
+// and its handle waits on the receiving port (`_box.q`) until that port is started. When one
+// of its ports is transferred (to a worker, a frame, through another port), the pair gets ids
+// (`_id`; the partner of `id` is `id ^ 1`) and from then on goes through the natives
+// (natives_ports.rs): messages wait in this engine's port table until script takes them.
+// A port that was transferred away is detached (`_gone`): it does nothing any more.
+//
+// Ports are held weakly: one script let go of is collected, and its finalizer drops what
+// waited for it and closes it (its other end hears `close`). A started entangled port stays
+// alive while its other end may still send (`PORT_LIVE`), as the standard says.
+
+var PORTS = new Map();       // id -> weak reference to the port object here
+var PORT_LIVE = new Set();   // started entangled ports, kept alive until they close
+var PORT_WEAK = typeof WeakRef === 'function' && typeof FinalizationRegistry === 'function';
+var PORT_REG = PORT_WEAK ? new FinalizationRegistry(portCollected) : null;
+
+function portRef(p) { return PORT_WEAK ? new WeakRef(p) : { deref: function () { return p; } }; }
+function portGet(id) { var r = PORTS.get(id); return r ? r.deref() : undefined; }
+function portRegister(p) { if (PORT_REG && !p._box.reg) { p._box.reg = true; PORT_REG.register(p, p._box, p); } }
+function portUnregister(p) { if (PORT_REG && p._box.reg) { p._box.reg = false; PORT_REG.unregister(p); } }
+function portDropQueue(p) {
+  var q = p._box.q;
+  p._box.q = [];
+  for (var i = 0; i < q.length; i++) if (q[i] !== null) n.localDrop(q[i]);
 }
+// A port nobody can reach any more: what waited for it is dropped, its other end told.
+function portCollected(box) {
+  var q = box.q;
+  box.q = [];
+  for (var i = 0; i < q.length; i++) if (q[i] !== null) n.localDrop(q[i]);
+  if (box.id) {
+    var r = PORTS.get(box.id);
+    if (r && r.deref() !== undefined) return;   // (another object here has that port now)
+    PORTS.delete(box.id);
+    n.portClose(box.id);
+  }
+}
+function portAlive(p) {
+  if (p._id && p._started && !p._closed && !p._gone) PORT_LIVE.add(p); else PORT_LIVE.delete(p);
+}
+
+class MessagePort extends EventTarget {
+  constructor() {
+    super();
+    hide(this, '_other', null); hide(this, '_id', 0); hide(this, '_closed', false); hide(this, '_gone', false);
+    hide(this, '_leaving', false); hide(this, '_started', false); hide(this, '_sched', false);
+    hide(this, '_box', { id: 0, q: [], reg: false });
+    hide(this, '_onmessage', null);
+    this.onmessageerror = null; this.onclose = null;
+  }
+  get onmessage() { return this._onmessage; }
+  // setting the handler starts the port
+  set onmessage(f) { this._onmessage = typeof f === 'function' || (f !== null && typeof f === 'object') ? f : null; this.start(); }
+  postMessage(data, transfer) {
+    var list = transferList(transfer), i, t;
+    for (i = 0; i < list.length; i++) {
+      t = list[i];
+      if (t === this) throw new DOMException("Failed to execute 'postMessage' on 'MessagePort': Port at index " + i + ' contains the source port.', 'DataCloneError');
+      if (t instanceof MessagePort && (t === this._other || (this._id && t._id === (this._id ^ 1)))) {
+        throw new DOMException("Failed to execute 'postMessage' on 'MessagePort': Port at index " + i + ' is the target port.', 'DataCloneError');
+      }
+    }
+    if (this._gone) return;
+    if (this._id) {
+      var dest = this._id ^ 1;
+      if (this._closed) return;
+      clonePost(data, list, function (v, buffers, tok, bytes) { return n.portPost(dest, v, buffers, tok, bytes); });
+      return;
+    }
+    var other = this._other;
+    // (cloned and its transfers detached even when nobody will receive it)
+    var r = cloneRun(data, list, function (v, buffers, tok, bytes) { return n.localPut(v, buffers, tok, bytes); });
+    if (!other || this._closed) { n.localDrop(r[1]); return; }
+    other._box.q.push(r[1]);
+    portRegister(other);
+    portSchedule(other);
+  }
+  start() {
+    if (this._started || this._gone) return;
+    this._started = true;
+    if (this._id) n.portStart(this._id);
+    portAlive(this);
+    portSchedule(this);
+  }
+  close() {
+    if (this._closed || this._gone) return;
+    this._closed = true;
+    portDropQueue(this);
+    portUnregister(this);
+    PORT_LIVE.delete(this);
+    if (this._id) {
+      n.portClose(this._id);
+      if (portGet(this._id) === this) PORTS.delete(this._id);
+      return;
+    }
+    var o = this._other;
+    this._other = null;
+    if (o) { o._other = null; o._box.q.push(null); portSchedule(o); }
+  }
+}
+Object.defineProperty(MessagePort.prototype, 'onmessage', { enumerable: true });
 class MessageChannel {
   constructor() {
-    this.port1 = new MessagePort(); this.port2 = new MessagePort();
-    this.port1._other = this.port2; this.port2._other = this.port1;
+    var a = new MessagePort(), b = new MessagePort();
+    a._other = b; b._other = a;
+    defineProp(this, 'port1', { value: a, enumerable: true, configurable: true });
+    defineProp(this, 'port2', { value: b, enumerable: true, configurable: true });
   }
 }
+// The MessagePorts in a transfer list.
+function cloneListPorts(list) {
+  var out = [];
+  for (var i = 0; i < list.length; i++) if (list[i] instanceof MessagePort) out.push(list[i]);
+  return out;
+}
+// The port object here for entangled port `id` (made when it lands).
+function portObject(id) {
+  var p = portGet(id);
+  if (p && !p._leaving && !p._gone) return p;
+  p = new MessagePort();
+  p._id = id; p._box.id = id;
+  PORTS.set(id, portRef(p));
+  portRegister(p);
+  return p;
+}
+// Port `p` is about to be transferred: it and its partner get ids, and what `p` holds that it
+// has not delivered yet goes to its slot, so it travels along.
+function portEntangle(p) {
+  if (p._id) return;
+  var ids = n.portPair(), o = p._other, i;
+  if (!n.portAdopt(ids[0], false)) throw new DOMException("Failed to execute 'postMessage': this document or worker holds too many MessagePorts", 'QuotaExceededError');
+  if (o && !n.portAdopt(ids[1], o._started)) {
+    n.portClose(ids[0]);
+    throw new DOMException("Failed to execute 'postMessage': this document or worker holds too many MessagePorts", 'QuotaExceededError');
+  }
+  p._id = ids[0]; p._box.id = ids[0]; PORTS.set(ids[0], portRef(p)); portRegister(p);
+  if (o) {
+    o._id = ids[1]; o._box.id = ids[1]; PORTS.set(ids[1], portRef(o)); portRegister(o);
+    o._other = null; p._other = null;
+    portAlive(o);
+  }
+  var q = p._box.q;
+  p._box.q = [];
+  for (i = 0; i < q.length; i++) {
+    if (q[i] === null) {
+      // its partner had closed: it arrives closed (what came after cannot exist)
+      n.portClose(ids[1]);
+      for (i++; i < q.length; i++) if (q[i] !== null) n.localDrop(q[i]);
+      break;
+    }
+    n.localMove(q[i], ids[0]);
+  }
+  if (p._closed) n.portClose(ids[0]);
+}
+function portSchedule(p) {
+  if (!p._started || p._sched || p._gone) return;
+  if (!p._box.q.length && !p._id) return;
+  p._sched = true;
+  g.setTimeout(function () { p._sched = false; portFlush(p); }, 0);
+}
+function portEvent(p, kind, data, ports) {
+  var ev = new MessageEvent(kind ? 'messageerror' : 'message', { data: kind ? null : data, ports: kind ? [] : ports });
+  ev.isTrusted = true;
+  dispatch(p, ev);
+}
+function portClosed(p) {
+  p._closed = true; p._other = null;
+  portDropQueue(p);
+  portUnregister(p);
+  PORT_LIVE.delete(p);
+  if (p._id && portGet(p._id) === p) PORTS.delete(p._id);
+  var ev = new Event('close');
+  ev.isTrusted = true;
+  dispatch(p, ev);
+}
+// What waits for port `p`: first what came from this engine, then what the natives hold.
+function portFlush(p) {
+  var count = 0, e;
+  while (p._box.q.length && p._started && !p._gone && count < 64) {
+    var h = p._box.q.shift();
+    count++;
+    if (h === null) { portClosed(p); return; }
+    e = n.localTake(h);
+    if (e !== null) portEvent(p, e[0], e[0] ? null : cloneFinish(e[1]), e[2].map(portObject));
+  }
+  while (p._id && p._started && !p._gone && !p._closed && count < 64) {
+    var got = n.portTake(p._id);
+    if (!got.length) break;
+    count++;
+    e = got[0];
+    if (e[0] === 2) { portClosed(p); return; }
+    portEvent(p, e[0], e[0] ? null : cloneFinish(e[1]), e[2].map(portObject));
+    if (got[1] !== true) break;
+  }
+  if (count >= 64) portSchedule(p);
+}
+n.portHooks(function (id) { var p = portGet(id); if (p) portSchedule(p); });
 
 // legacy event initialisers still used by older libraries
 methods(UIEvent.prototype, {

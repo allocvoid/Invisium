@@ -148,6 +148,68 @@ HTMLCanvasElement.prototype.getContext = function (type, attrs) {
   return ctx;
 };
 
+// Reading the bitmap back: PNG always (other types fall back to it, as the standard allows).
+// A canvas tainted by another origin's picture throws SecurityError; one of zero size (or too
+// large to encode) gives 'data:,' and a null blob.
+HTMLCanvasElement.prototype.toDataURL = function () {
+  var r = n.canvasEncode(this, false);
+  return r === null ? 'data:,' : r;
+};
+HTMLCanvasElement.prototype.toBlob = function (callback) {
+  if (typeof callback !== 'function') throw new TypeError("Failed to execute 'toBlob' on 'HTMLCanvasElement': parameter 1 is not of type 'BlobCallback'.");
+  var bytes = n.canvasEncode(this, true);
+  setTimeout(function () { callback(bytes === null ? null : new Blob([bytes], { type: 'image/png' })); }, 0);
+};
+
+// ImageBitmap: the engine holds the pixels under an id (`_bmp`); close() or collection gives
+// them back.
+class ImageBitmap {
+  constructor() { throw new TypeError("Failed to construct 'ImageBitmap': Illegal constructor"); }
+  get width() { return this._bmp ? this._w : 0; }
+  get height() { return this._bmp ? this._h : 0; }
+  close() {
+    if (!this._bmp) return;
+    n.bitmapClose(this._bmp);
+    bitmapRegistry.unregister(this);
+    this._bmp = 0;
+  }
+}
+Object.defineProperty(ImageBitmap.prototype, Symbol.toStringTag, { value: 'ImageBitmap', configurable: true });
+var bitmapRegistry = new FinalizationRegistry(function (id) { n.bitmapClose(id); });
+
+function makeBitmap(source, crop, sx, sy, sw, sh) {
+  var r = n.bitmapCreate(source, crop, sx, sy, sw, sh);
+  var b = Object.create(ImageBitmap.prototype);
+  Object.defineProperty(b, '_bmp', { value: r[0], writable: true });
+  Object.defineProperty(b, '_w', { value: r[1] });
+  Object.defineProperty(b, '_h', { value: r[2] });
+  bitmapRegistry.register(b, r[0], b);
+  return b;
+}
+
+function createImageBitmap(source, sx, sy, sw, sh) {
+  var crop = arguments.length >= 5;
+  if (arguments.length === 0) return Promise.reject(new TypeError("Failed to execute 'createImageBitmap': 1 argument required, but only 0 present."));
+  if (arguments.length > 1 && arguments.length < 5 && !(arguments.length === 2 && (sx === undefined || typeof sx === 'object'))) {
+    return Promise.reject(new TypeError("Failed to execute 'createImageBitmap': invalid number of arguments."));
+  }
+  if (source instanceof Blob) {
+    // a Blob is decoded like any picture: through an image of its own address
+    return new Promise(function (resolve, reject) {
+      var img = n.createElement('img'), url = URL.createObjectURL(source);
+      var done = function (ok) {
+        URL.revokeObjectURL(url);
+        if (!ok) { reject(new DOMException('The source image could not be decoded.', 'InvalidStateError')); return; }
+        try { resolve(makeBitmap(img, crop, sx, sy, sw, sh)); } catch (e) { reject(e); }
+      };
+      img.addEventListener('load', function () { done(true); });
+      img.addEventListener('error', function () { done(false); });
+      img.src = url;
+    });
+  }
+  return new Promise(function (resolve) { resolve(makeBitmap(source, crop, sx, sy, sw, sh)); });
+}
+
 // Assigning the size clears the bitmap and resets the context, also to the same value.
 ['width', 'height'].forEach(function (key) {
   var d = Object.getOwnPropertyDescriptor(HTMLCanvasElement.prototype, key);

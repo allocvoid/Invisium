@@ -298,6 +298,7 @@ impl Page {
             self.dirty_layout = true;
         } else {
             self.dirty_paint = true;
+            self.hits_moved();
         }
     }
 

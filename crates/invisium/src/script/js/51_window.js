@@ -37,14 +37,8 @@ function mediaQueryList(query) {
   return mql;
 }
 
-// Mutation notifications are not delivered yet. (The size and visibility observers live with
-// the frame code.)
-class MutationObserver {
-  constructor(cb) { hide(this, '_cb', cb); }
-  observe() {}
-  disconnect() {}
-  takeRecords() { return []; }
-}
+// (MutationObserver is in `35_mutation.js`; the size and visibility observers live with the
+// frame code.)
 class PerformanceObserver {
   constructor() {}
   observe() {}
@@ -143,13 +137,20 @@ function cssEscape(value) {
     prompt: function () { return null; },
     print: function () {}, stop: function () {}, focus: function () {}, blur: function () {}, close: function () {},
     open: function () { return null; },
-    postMessage: function (data) { g.setTimeout(function () { dispatch(g, new MessageEvent('message', { data: data, origin: location.origin, source: g })); }, 0); },
+    postMessage: function (data, target, transfer) {
+      // MessagePorts of the transfer list are moved (new objects, as the event's `ports`)
+      var list = target !== null && typeof target === 'object' ? transferList(target.transfer) : transferList(transfer);
+      var ports = cloneListPorts(list);
+      if (ports.length) { var box = structuredClone([data, ports], { transfer: ports }); data = box[0]; ports = box[1]; }
+      g.setTimeout(function () { dispatch(g, new MessageEvent('message', { data: data, origin: location.origin, source: g, ports: ports })); }, 0);
+    },
     getSelection: function () { return SELECTION; },
     fetch: fetch,
     reportError: reportError,
     btoa: btoa, atob: atob,
     CSS: { supports: cssSupports, escape: cssEscape },
     crypto: crypto,
+    createImageBitmap: createImageBitmap,
     Image: function (w, h) { var img = n.createElement('img'); if (w !== undefined) n.setAttr(img, 'width', String(w)); if (h !== undefined) n.setAttr(img, 'height', String(h)); return img; },
     Option: function (text, value) { var o = n.createElement('option'); if (text !== undefined) n.setText(o, String(text)); if (value !== undefined) n.setAttr(o, 'value', String(value)); return o; },
     Audio: function (src) { var a = n.createElement('audio'); if (src !== undefined) n.setAttr(a, 'src', String(src)); return a; }
@@ -178,10 +179,10 @@ function cssEscape(value) {
     HTMLTableCellElement: HTMLTableCellElement, DOMTokenList: DOMTokenList, DOMRect: DOMRect, DOMRectReadOnly: DOMRect,
     CSSStyleDeclaration: CSSStyleDeclaration, CSSStyleSheet: CSSStyleSheet, Storage: Storage, URL: URL,
     URLSearchParams: URLSearchParams, Range: Range, TreeWalker: TreeWalker, NodeFilter: NodeFilter,
-    MutationObserver: MutationObserver, IntersectionObserver: IntersectionObserver, ResizeObserver: ResizeObserver,
+    MutationObserver: MutationObserver, MutationRecord: MutationRecord, IntersectionObserver: IntersectionObserver, ResizeObserver: ResizeObserver,
     CanvasRenderingContext2D: CanvasRenderingContext2D, WebGLRenderingContext: WebGLRenderingContext,
     WebGL2RenderingContext: WebGL2RenderingContext, ImageData: ImageData, CanvasGradient: CanvasGradient,
-    CanvasPattern: CanvasPattern, WebGLActiveInfo: WebGLActiveInfo, WebGLShaderPrecisionFormat: WebGLShaderPrecisionFormat,
+    CanvasPattern: CanvasPattern, ImageBitmap: ImageBitmap, WebGLActiveInfo: WebGLActiveInfo, WebGLShaderPrecisionFormat: WebGLShaderPrecisionFormat,
     WebGLBuffer: glObjects.WebGLBuffer, WebGLTexture: glObjects.WebGLTexture, WebGLRenderbuffer: glObjects.WebGLRenderbuffer,
     WebGLFramebuffer: glObjects.WebGLFramebuffer, WebGLShader: glObjects.WebGLShader, WebGLProgram: glObjects.WebGLProgram,
     WebGLUniformLocation: glObjects.WebGLUniformLocation, WebGLVertexArrayObject: glObjects.WebGLVertexArrayObject,

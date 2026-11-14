@@ -234,3 +234,44 @@ fn compile_time_is_bounded_for_hostile_patterns() {
     assert!(compile(&classes, "i").is_ok());
     assert!(started.elapsed() < Duration::from_secs(10), "took {:?}", started.elapsed());
 }
+
+#[test]
+fn a_repeated_property_escape_is_built_once() {
+    let pattern = r"\p{L}".repeat(100_000);
+    let started = Instant::now();
+    let re = regex(&pattern, "u");
+    let took = started.elapsed();
+    eprintln!(r"\p{{L}} x 100000 compiled in {took:?}");
+    assert!(re.memory_bytes() < 2_000_000, "{} bytes", re.memory_bytes());
+    assert!(took < Duration::from_secs(2), "took {took:?}");
+}
+
+#[test]
+fn many_distinct_property_classes_hit_the_size_cap_promptly() {
+    // Each class is a letter set plus one unassigned code point, so no two are equal.
+    let pattern: String = (0..500_000u32)
+        .map(|i| format!(r"[\p{{L}}{}]", char::from_u32(0x40000 + i).unwrap()))
+        .collect();
+    let started = Instant::now();
+    let err = compile(&pattern, "u").expect_err("must be too large");
+    let took = started.elapsed();
+    eprintln!("500000 distinct classes refused at offset {} in {took:?}", err.offset);
+    assert_eq!(err.message, "regular expression too large");
+    // The cap fires after about a thousand classes, long before the end of the pattern.
+    assert!(err.offset < 100_000, "refused only at {}", err.offset);
+    assert!(took < Duration::from_millis(500), "took {took:?}");
+}
+
+#[test]
+fn a_few_hundred_property_classes_still_compile() {
+    let scripts = ["Latin", "Greek", "Cyrl", "Arab", "Hebr", "Deva", "Thai", "Hang", "Hira", "Kana"];
+    let mut pattern = String::new();
+    for i in 0..400 {
+        let script = scripts[i % scripts.len()];
+        pattern.push_str(&format!(r"[\p{{sc={script}}}\p{{Nd}}{}]?",char::from_u32(0x61 + (i % 26) as u32).unwrap()));
+    }
+    pattern.push_str(&r"\p{L}\P{N}[\p{Emoji}\p{White_Space}]".repeat(100));
+    for flags in ["u", "iu"] {
+        assert!(compile(&pattern, flags).is_ok(), "/.../{flags} must compile");
+    }
+}

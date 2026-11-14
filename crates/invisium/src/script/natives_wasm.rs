@@ -111,14 +111,23 @@ impl<T: Copy + Eq + Hash> Registry<T> {
 /// Script functions the natives call, set once by the bootstrap (`wasmHooks`).
 #[derive(Clone, Copy)]
 pub(crate) struct Hooks {
-    /// `(hostId, ...args)`: calls an import; returns its encoded result(s) or `fail`.
-    pub call_import: Value,
     /// Returns (and forgets) the exception an import threw.
     pub take_pending: Value,
     pub fail: Value,
     pub compile_error: Value,
     pub link_error: Value,
     pub runtime_error: Value,
+}
+
+/// What a call of a host function (a script import) needs, by host id.
+pub(crate) struct HostSig {
+    /// A v128 in the signature: the caller throws the TypeError without being given any
+    /// argument.
+    pub v128: bool,
+    pub results: Arc<[ValType]>,
+    /// The binding's function for this import (rooted for the document's life): takes the
+    /// encoded arguments, returns the encoded result(s) or `Hooks::fail`.
+    pub caller: Value,
 }
 
 /// An `ArrayBuffer` script holds over a memory, made at `epoch`.
@@ -142,8 +151,8 @@ pub(crate) struct WasmState {
     /// Instantiations that got past linking (a trap in a segment or the start function
     /// still leaves its instance in the store): what the instance cap counts.
     pub instances_made: usize,
-    /// Types of the host functions made for script imports, by host id.
-    pub host_types: Vec<FuncType>,
+    /// The host functions made for script imports, by host id.
+    pub host_types: Vec<HostSig>,
     pub funcs: Registry<FuncId>,
     pub mems: Registry<MemoryId>,
     pub tables: Registry<TableId>,
@@ -245,9 +254,9 @@ pub(crate) fn with_store<R>(
 
 /// Takes the store out for a call that may run script (see the module comment).
 pub(crate) fn take_store(rt: &mut Runtime, cx: &Cx) -> Result<Box<Store>, Thrown> {
-    let flag = stop_flag(cx);
     let mut ws = cx.wasm.borrow_mut();
-    ws.store(|| flag);
+    // the stop flag is fetched only when the store is made
+    ws.store(|| stop_flag(cx));
     match ws.store.take() {
         Some(s) => Ok(s),
         None => {
@@ -495,32 +504,46 @@ pub(crate) struct JsHost<'a> {
 
 impl Host for JsHost<'_> {
     fn call(&mut self, store: &mut Store, id: u32, args: &[W], results: &mut Vec<W>) -> Result<(), Trap> {
-        let (hooks, ty, argv) = {
+        // the encoded arguments: on the stack for the usual few, in a Vec beyond
+        let mut small = [Value::Undefined; 8];
+        let mut big = Vec::new();
+        let (hooks, caller, v128) = {
             let mut ws = self.cx.wasm.borrow_mut();
             refresh_buffers(self.rt, &mut ws, store);
             let hooks = ws.hooks.ok_or_else(|| Trap::new(TrapKind::Misuse, "no script host"))?;
-            let ty = ws.host_types.get(id as usize).cloned().ok_or_else(|| Trap::new(TrapKind::Misuse, "unknown import"))?;
-            let mut argv = Vec::with_capacity(args.len() + 1);
-            argv.push(Value::Number(id as f64));
+            let (caller, v128) = match ws.host_types.get(id as usize) {
+                Some(h) => (h.caller, h.v128),
+                None => return Err(Trap::new(TrapKind::Misuse, "unknown import")),
+            };
             // with a v128 in the signature the script side throws the TypeError before it
             // looks at any argument: none is encoded
-            if !has_v128(&ty) {
-                for &a in args {
+            if !v128 {
+                for (i, &a) in args.iter().enumerate() {
                     let v = encode(self.rt, &mut ws, a).map_err(|e| match e {
                         EncodeErr::TooMany => Trap::new(TrapKind::ResourceLimit, TOO_MANY),
                         EncodeErr::V128 => Trap::new(TrapKind::Misuse, V128_JS),
                     })?;
-                    argv.push(v);
+                    match small.get_mut(i) {
+                        Some(s) if args.len() <= 8 => *s = v,
+                        _ => big.push(v),
+                    }
                 }
             }
-            (hooks, ty, argv)
+            (hooks, caller, v128)
+        };
+        let argv: &[Value] = if v128 {
+            &[]
+        } else if args.len() <= 8 {
+            &small[..args.len()]
+        } else {
+            &big
         };
         // lend the store back to script for the length of the call
         let mut lent = self.cx.wasm.borrow_mut().spare.pop().unwrap_or_else(|| Box::new(Store::new(Limits::default())));
         std::mem::swap(store, &mut lent);
         put_store(self.cx, lent);
         let in_import = self.cx.activity.as_ref().map(|a| a.import_enter());
-        let r = self.rt.call(hooks.call_import, Value::Undefined, &argv);
+        let r = self.rt.call(caller, Value::Undefined, argv);
         drop(in_import);
         let back = self.cx.wasm.borrow_mut().store.take();
         match back {
@@ -534,27 +557,49 @@ impl Host for JsHost<'_> {
         if v == hooks.fail {
             return Err(Trap::new(TrapKind::Host, "exception"));
         }
-        if has_v128(&ty) {
+        if v128 {
             // the script side always fails such a call; anything else is a binding bug
             return Err(Trap::new(TrapKind::Misuse, V128_JS));
         }
-        let vals = match ty.results.len() {
-            0 => Vec::new(),
-            1 => vec![v],
-            n => {
-                let mut vals = Vec::with_capacity(n);
-                for i in 0..n {
-                    let x = self.rt.get_index(v, i as u32);
-                    vals.push(x.map_err(|e| abort_trap(self.rt, self.cx, &e))?);
-                }
-                vals
+        let wrong = || Trap::new(TrapKind::Misuse, "an import returned a value of the wrong type");
+        let one = {
+            let ws = self.cx.wasm.borrow();
+            let types = ws.host_types.get(id as usize).map_or(&[][..], |h| &h.results[..]);
+            match types {
+                [] => return Ok(()),
+                [t] => Some(decode(self.rt, &ws, v, *t).ok_or_else(wrong)?),
+                _ => None,
             }
         };
+        if let Some(w) = one {
+            results.push(w);
+            return Ok(());
+        }
+        // several results: an array the caller made
+        let types = match self.cx.wasm.borrow().host_types.get(id as usize) {
+            Some(h) => h.results.clone(),
+            None => return Err(wrong()),
+        };
+        let mut vals = Vec::with_capacity(types.len());
+        for i in 0..types.len() {
+            let x = self.rt.get_index(v, i as u32);
+            vals.push(x.map_err(|e| abort_trap(self.rt, self.cx, &e))?);
+        }
         let ws = self.cx.wasm.borrow();
-        for (x, &t) in vals.into_iter().zip(ty.results.iter()) {
-            let w = decode(self.rt, &ws, x, t).ok_or_else(|| Trap::new(TrapKind::Misuse, "an import returned a value of the wrong type"))?;
+        for (x, &t) in vals.into_iter().zip(types.iter()) {
+            let w = decode(self.rt, &ws, x, t).ok_or_else(wrong)?;
             results.push(w);
         }
         Ok(())
     }
 }
+
+#[cfg(test)]
+#[path = "tests_wasm_bench.rs"]
+mod bench;
+#[cfg(test)]
+#[path = "tests_wasm9.rs"]
+mod tests_w6;
+#[cfg(test)]
+#[path = "tests_wasm10.rs"]
+mod tests_w6b;

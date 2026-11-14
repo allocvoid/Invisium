@@ -170,6 +170,8 @@ pub struct Browser {
     /// frame took, a file dialog to show, something to draw, chrome state that changed.
     pub hover: Option<(Option<PointerKind>, Option<String>)>,
     pub wheel_left: Option<f32>,
+    /// Text the user copied or cut in the page, for the window's clipboard.
+    pub copied: Option<String>,
     pub pick: Option<(u64, NodeId, bool, String)>,
     pub redraw: bool,
     pub changed: bool,
@@ -196,6 +198,8 @@ pub struct Browser {
     pub(crate) font_round: Option<crate::app_fonts::FontRound>,
     pub(crate) font_tried: Option<Instant>,
     pub(crate) font_rounds: u64,
+    /// The hand-shake state of every page thread, by tab id.
+    pub(crate) font_threads: std::collections::HashMap<u64, crate::app_fonts::FontThread>,
     /// The tab whose WebGL work is served first next time (`serve_gl`).
     pub(crate) gl_turn: usize,
     /// Something of the window can be seen (set by the window). While it cannot, the front
@@ -250,6 +254,7 @@ impl Browser {
             downloads: Vec::new(),
             hover: None,
             wheel_left: None,
+            copied: None,
             pick: None,
             redraw: false,
             changed: false,
@@ -267,13 +272,26 @@ impl Browser {
             font_round: None,
             font_tried: None,
             font_rounds: 0,
+            font_threads: std::collections::HashMap::new(),
             gl_turn: 0,
             window_visible: true,
         }
     }
 
-    /// New pages for tab `id`: a thread of their own when the window asked for that.
-    pub(crate) fn make_pages(&self, id: u64) -> Pages {
+    /// New pages for tab `id`: a thread of their own when the window asked for that (its
+    /// font hand-shake starts from the faces retired before it started: `app_fonts.rs`).
+    pub(crate) fn make_pages(&mut self, id: u64) -> Pages {
+        let fonts = crate::app_fonts::FontThread::new();
+        let pages = self.spawn_pages(id);
+        if pages.is_thread() {
+            self.font_threads.insert(id, fonts);
+        } else {
+            self.font_threads.remove(&id);
+        }
+        pages
+    }
+
+    fn spawn_pages(&self, id: u64) -> Pages {
         let env = || HostEnv {
             tab: id,
             net: self.net.clone(),

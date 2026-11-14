@@ -17,7 +17,9 @@ mod gc_table;
 mod parser;
 mod program;
 mod props;
-mod script;
+#[cfg(test)]
+mod ucd_check;
+mod ucd_tables;
 mod unicode;
 mod vm;
 

@@ -57,8 +57,8 @@ function workerEvent(id, kind, a, b, c, d) {
   workersPrune();
   if (!w) return;
   var ev;
-  if (kind === 0) ev = new MessageEvent('message', { data: a });
-  else if (kind === 1) ev = new MessageEvent('messageerror', {});
+  if (kind === 0) ev = new MessageEvent('message', { data: cloneFinish(a), ports: b ? b.map(portObject) : [] });
+  else if (kind === 1) { if (b) b.map(portObject); ev = new MessageEvent('messageerror', {}); }
   else if (kind === 2) ev = new ErrorEvent('error', { message: a, filename: b, lineno: c, colno: d, cancelable: true });
   else {
     delete WORKERS[id];

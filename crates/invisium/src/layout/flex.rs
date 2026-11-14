@@ -131,7 +131,9 @@ pub(crate) fn layout_flex(l: &mut Layout, id: BoxId, content_w: f32, definite_h:
         let min_prop = if row { &cst.min_width } else { &cst.min_height };
         let min = match min_prop {
             Size::Auto => {
-                let clips = if row { cst.overflow_x != Overflow::Visible } else { cst.overflow_y != Overflow::Visible };
+                // only a scroll container drops its content-based minimum; `overflow: clip` does not
+                let scrolls = |o: Overflow| !matches!(o, Overflow::Visible | Overflow::Clip);
+                let clips = if row { scrolls(cst.overflow_x) } else { scrolls(cst.overflow_y) };
                 if clips {
                     0.0
                 } else if row {

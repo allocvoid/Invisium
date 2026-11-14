@@ -92,7 +92,12 @@ class Event {
   preventDefault() { if (this.cancelable && !this._passive) this.defaultPrevented = true; }
   stopPropagation() { this._stop = true; }
   stopImmediatePropagation() { this._stop = true; this._stopNow = true; }
-  composedPath() { return this._path ? this._path.slice() : []; }
+  // during dispatch: the path, without nodes of closed shadow trees the current target is not in
+  composedPath() {
+    if (!this._path || this.eventPhase === 0) return [];
+    var cur = this.currentTarget;
+    return this._path.filter(function (x) { return !closedFrom(x, cur); });
+  }
   initEvent(type, bubbles, cancelable) {
     this.type = String(type); this.bubbles = !!bubbles; this.cancelable = !!cancelable;
   }
@@ -220,11 +225,48 @@ class EventTarget {
   }
 }
 
-function eventParent(t) {
+// Walks up the composed tree stop after this many steps whatever happens (insertion refuses
+// cycles; this only keeps a mistake from hanging the page).
+var COMPOSED_WALK = 100000;
+
+// The next stop on an event's path. Across shadow trees: a node assigned to a slot goes to the
+// slot, a shadow root to its host (unless the event is not composed and started in that tree).
+function eventParent(t, ev, root0) {
   if (t === g) return null;
   if (t === document) return g;
-  if (t instanceof Node) return n.parent(t);
+  if (t instanceof Node) {
+    var p = n.parent(t);
+    if (p === null) {
+      var i = n.shadowInfo ? n.shadowInfo(t) : null;
+      if (!i || (!ev.composed && t === root0)) return null;
+      return i[0];
+    }
+    if (n.kind(p) === 1 && n.shadowRoot && n.shadowRoot(p)) {
+      var s = n.assignedSlot(t);
+      if (s) return s;
+    }
+    return p;
+  }
   return null;
+}
+// `a` as seen from `b`: leaves each shadow tree that does not hold `b` for its host.
+// (composedContains and COMPOSED_WALK are in 43_shadow.js; every walk is bounded.)
+function retarget(a, b) {
+  for (var k = 0; k < COMPOSED_WALK; k++) {
+    var r = n.root(a), i = n.shadowInfo(r);
+    if (!i) return a;
+    if (b instanceof Node && composedContains(r, b)) return a;
+    a = i[0];
+  }
+  return a;
+}
+// Is `x` hidden from a listener at `cur` (in a closed shadow tree that does not hold `cur`)?
+function closedFrom(x, cur) {
+  if (!(x instanceof Node) || !n.shadowInfo) return false;
+  for (var r = n.root(x), k = 0, i; (i = n.shadowInfo(r)) && k < COMPOSED_WALK; r = n.root(i[0]), k++) {
+    if (i[1] && !(cur instanceof Node && composedContains(r, cur))) return true;
+  }
+  return false;
 }
 
 function invoke(target, ev, phase) {
@@ -261,16 +303,35 @@ function invoke(target, ev, phase) {
 function dispatch(target, ev) {
   ev.target = target;
   var path = [];
+  // an event that starts in a shadow tree shows each listener outside it the host instead
+  var root0 = null, shadowed = false;
+  if (n.shadowInfo && target instanceof Node) { root0 = n.root(target); shadowed = !!n.shadowInfo(root0); }
+  // `relatedTarget` (focus, mouse) is retargeted for each listener the same way
+  var rel = n.shadowInfo && ev.relatedTarget instanceof Node && n.shadowInfo(n.root(ev.relatedTarget)) ? ev.relatedTarget : null;
   // `load` on a document resource does not reach the window
-  for (var p = eventParent(target); p; p = eventParent(p)) {
+  for (var p = eventParent(target, ev, root0); p && path.length < COMPOSED_WALK; p = eventParent(p, ev, root0)) {
     if (p === g && ev.type === 'load') break;
     path.push(p);
   }
   ev._path = [target].concat(path);
+  var tg = shadowed ? path.map(function (c) { return retarget(target, c); }) : null;
+  var at = function (k) {
+    if (tg) ev.target = k < 0 ? target : tg[k];
+    if (rel) ev.relatedTarget = retarget(rel, k < 0 ? target : path[k]);
+  };
   ev._stop = false; ev._stopNow = false;
-  for (var i = path.length - 1; i >= 0 && !ev._stop; i--) invoke(path[i], ev, 1);
+  for (var i = path.length - 1; i >= 0 && !ev._stop; i--) { at(i); invoke(path[i], ev, 1); }
+  at(-1);
   if (!ev._stop) invoke(target, ev, 2);
-  if (ev.bubbles) for (var j = 0; j < path.length && !ev._stop; j++) invoke(path[j], ev, 3);
+  for (var j = 0; j < path.length && !ev._stop; j++) {
+    // a host the event was retargeted to hears it as its own, bubbling or not
+    var own = tg && tg[j] === path[j];
+    if (!ev.bubbles && !own) continue;
+    at(j);
+    invoke(path[j], ev, 3);
+  }
+  if (tg) ev.target = tg.length ? tg[tg.length - 1] : target;
+  if (rel) ev.relatedTarget = retarget(rel, document);
   ev.currentTarget = null;
   ev.eventPhase = 0;
   return !ev.defaultPrevented;
@@ -293,8 +354,19 @@ var NO_CANCEL = { input: 1, change: 1, focus: 1, blur: 1, focusin: 1, focusout: 
 
 // Build and dispatch an event the browser itself raised (input, lifecycle). Returns false if
 // a listener cancelled it.
+// User-input events cross shadow boundaries (UI Events: composed); `mouseenter`/`leave`,
+// `pointerenter`/`leave`, `load`, `error`, `change`, `submit`, `scroll`... do not.
+var COMPOSED = {
+  click: 1, dblclick: 1, auxclick: 1, contextmenu: 1, mousedown: 1, mouseup: 1, mousemove: 1, mouseover: 1, mouseout: 1,
+  wheel: 1, pointerdown: 1, pointerup: 1, pointermove: 1, pointerover: 1, pointerout: 1, pointercancel: 1,
+  gotpointercapture: 1, lostpointercapture: 1, keydown: 1, keyup: 1, keypress: 1, focus: 1, blur: 1, focusin: 1,
+  focusout: 1, input: 1, beforeinput: 1, touchstart: 1, touchend: 1, touchmove: 1, touchcancel: 1,
+  compositionstart: 1, compositionupdate: 1, compositionend: 1, dragstart: 1, drag: 1, dragend: 1, dragenter: 1,
+  dragleave: 1, dragover: 1, drop: 1, copy: 1, cut: 1, paste: 1
+};
 function trusted(target, type, init) {
   init = init || {};
+  if (init.composed === undefined) init.composed = !!COMPOSED[type];
   if (init.bubbles === undefined) init.bubbles = !NO_BUBBLE[type];
   if (init.cancelable === undefined) init.cancelable = !NO_CANCEL[type];
   var C = EVENT_CLASSES[type] || Event;
@@ -320,7 +392,11 @@ function pointerEvent(target, type, s, related) {
 
 function elementChain(el) {
   var out = [];
-  for (var p = el; p && p.nodeType === 1; p = p.parentNode) out.push(p);
+  // (through shadow roots to their hosts)
+  for (var p = el; p && out.length < COMPOSED_WALK; p = composedParent(p)) {
+    var k = n.kind(p);
+    if (k === 1) out.push(p); else if (k !== 11) break;
+  }
   return out;
 }
 

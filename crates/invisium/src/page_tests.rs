@@ -386,3 +386,63 @@ fn a_failed_address_is_tried_again_when_it_is_set_again_later() {
     t.run(2001, 2);
     assert_eq!(t.count("load"), 1, "{:?}", t.log);
 }
+
+/// `blob:` loads queued in every document of the tab, not yet answered.
+fn tab_blob_queue(p: &mut Page) -> (usize, usize) {
+    let (mut top, mut framed) = (0, 0);
+    p.for_each_page(&mut |f| {
+        let n = f.blob.loads.len() + f.blob.fetches.len() + f.blob.frames.len();
+        if f.is_frame() {
+            framed += n;
+        } else {
+            top += n;
+        }
+    });
+    (top, framed)
+}
+
+#[test]
+fn the_blob_load_budget_is_the_tabs_and_starves_no_frame() {
+    const MIB8: usize = 8 << 20;
+    let frames = "<iframe srcdoc='<p>a</p>'></iframe><iframe srcdoc='<p>b</p>'></iframe><iframe srcdoc='<p>c</p>'></iframe>";
+    let mut t = P::new("https://example.test/page", &format!("<body>{frames}"));
+    t.run(1, 2);
+    assert_eq!(t.p.frames.len(), 3);
+    // one 8 MiB blob under one address in every document: eight of its loads fill a pump
+    let file = Rc::new(PickedFile { name: "f".into(), mime: "application/octet-stream".into(), last_modified_ms: 0.0, bytes: vec![7; MIB8] });
+    let url = "blob:https://example.test/big";
+    t.p.for_each_page(&mut |f| {
+        f.blob.registry.borrow_mut().insert(url.into(), BlobEntry::picked(file.clone(), 0, MIB8, String::new()));
+    });
+    let fetch = format!("fetch('{url}').then(function (r) {{ return r.arrayBuffer(); }}).then(function (b) {{ console.log('got ' + b.byteLength); }});");
+    t.p.for_each_page(&mut |f| {
+        if f.is_frame() {
+            f.eval(&fetch.repeat(3));
+        }
+    });
+    assert_eq!(tab_blob_queue(&mut t.p), (0, 9));
+    // the top document asks for a full pump's worth more before every pump: the frames'
+    // older loads still go first
+    let mut frames_done = None;
+    for i in 0..4 {
+        t.p.eval(&fetch.repeat(8));
+        let (top, framed) = tab_blob_queue(&mut t.p);
+        t.pump(10.0 + i as f64);
+        let (top2, framed2) = tab_blob_queue(&mut t.p);
+        let served = top + framed - top2 - framed2;
+        assert!(served * MIB8 <= 64 << 20, "pump {i}: {served} loads of 8 MiB answered in the tab");
+        if framed2 == 0 && frames_done.is_none() {
+            frames_done = Some(i);
+        }
+    }
+    assert!(frames_done.is_some_and(|i| i <= 2), "the frames waited: {:?}", tab_blob_queue(&mut t.p));
+    // what did not fit is answered on later pumps
+    for i in 0..10 {
+        let before = tab_blob_queue(&mut t.p);
+        t.pump(20.0 + i as f64);
+        let after = tab_blob_queue(&mut t.p);
+        assert!((before.0 + before.1 - after.0 - after.1) * MIB8 <= 64 << 20);
+    }
+    assert_eq!(tab_blob_queue(&mut t.p), (0, 0));
+    assert_eq!(t.count(&format!("got {MIB8}")), 9 + 32, "{:?}", t.log.len());
+}

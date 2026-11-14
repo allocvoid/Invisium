@@ -506,6 +506,7 @@ fn ctx(origin: &str, document_url: &str, top: &str) -> crate::worker_thread::Ctx
         top: invisium_net::Url::parse(top).ok().filter(|u| u.is_http()),
         top_local: false,
         owner_local: true,
+        shown: Arc::new(std::sync::atomic::AtomicBool::new(true)),
     }
 }
 

@@ -19,10 +19,104 @@ pub fn on() -> bool {
 }
 
 /// Writes one line (call through `wdbg!`, which skips the formatting when it is off).
+/// A failed write (a closed stderr) is ignored: page threads and workers call this.
 pub fn line(worker: u32, text: std::fmt::Arguments<'_>) {
     if let Some(t0) = start() {
-        eprintln!("[wdbg {:.3} w{worker}] {text}", t0.elapsed().as_secs_f64());
+        write_line(&mut std::io::stderr().lock(), t0.elapsed().as_secs_f64(), worker, text);
     }
+}
+
+fn write_line(out: &mut dyn std::io::Write, secs: f64, worker: u32, text: std::fmt::Arguments<'_>) {
+    let _ = writeln!(out, "[wdbg {secs:.3} w{worker}] {text}");
+}
+
+/// Longest text (in characters) that `redact` lets through.
+pub const REDACT_MAX: usize = 160;
+
+/// Text that may go into a debug line. It is taken token by token (tokens end at whitespace
+/// or a quote); over-cutting is fine, leaking is not:
+/// - a token that starts with `?` or `#` (a query or fragment cut off its address, say by a
+///   line break) becomes that mark and `…`;
+/// - `data:`, `javascript:` and `blob:` addresses say only their scheme: `data:…`;
+/// - in any other token with a `:` or a `/` (an address, with or without `//`, or a path)
+///   the user name and password of an authority (`//user:pass@host`) are dropped, and what
+///   follows the first `?` or `#` becomes `…`.
+///
+/// The result is cut to `REDACT_MAX` characters.
+pub fn redact(text: &str) -> String {
+    let mut out = String::new();
+    let mut token = String::new();
+    for c in text.chars() {
+        if c.is_whitespace() || matches!(c, '"' | '\'' | '`') {
+            redact_token(&token, &mut out);
+            token.clear();
+            out.push(c);
+        } else {
+            token.push(c);
+        }
+    }
+    redact_token(&token, &mut out);
+    out.chars().take(REDACT_MAX).collect()
+}
+
+fn redact_token(t: &str, out: &mut String) {
+    if t.starts_with(['?', '#']) {
+        out.push_str(&t[..1]);
+        out.push('…');
+        return;
+    }
+    if !t.contains([':', '/']) {
+        out.push_str(t);
+        return;
+    }
+    // (the query is cut first, so what stays before an opaque scheme holds none)
+    let t = without_userinfo(t);
+    let t = match t.find(['?', '#']) {
+        Some(i) => format!("{}…", &t[..=i]),
+        None => t.into_owned(),
+    };
+    match opaque_scheme_end(&t) {
+        Some(end) => {
+            out.push_str(&t[..end]);
+            out.push_str(":…");
+        }
+        None => out.push_str(&t),
+    }
+}
+
+/// Where the name of the first `data:`, `javascript:` or `blob:` scheme in `t` (at the start
+/// of a word) ends: what comes before it is kept, everything after it is cut.
+fn opaque_scheme_end(t: &str) -> Option<usize> {
+    let b = t.as_bytes();
+    let word = |c: u8| c.is_ascii_alphanumeric() || matches!(c, b'+' | b'-' | b'.');
+    for i in 0..b.len() {
+        if !b[i].is_ascii_alphabetic() || (i > 0 && word(b[i - 1])) {
+            continue;
+        }
+        let mut j = i;
+        while j < b.len() && word(b[j]) {
+            j += 1;
+        }
+        if b.get(j) == Some(&b':') {
+            let name = &t[i..j];
+            if ["data", "javascript", "blob"].iter().any(|s| name.eq_ignore_ascii_case(s)) {
+                return Some(j);
+            }
+        }
+    }
+    None
+}
+
+/// `t` without the `user:pass@` of an authority (`//user:pass@host`).
+fn without_userinfo(t: &str) -> std::borrow::Cow<'_, str> {
+    if let Some(p) = t.find("//") {
+        let start = p + 2;
+        let end = t[start..].find(['/', '?', '#']).map_or(t.len(), |e| start + e);
+        if let Some(at) = t[start..end].rfind('@') {
+            return format!("{}{}", &t[..start], &t[start + at + 1..]).into();
+        }
+    }
+    t.into()
 }
 
 /// What an address may say in a debug line: its host, or its scheme when it has none.
@@ -49,7 +143,7 @@ pub fn sample(n: u64) -> bool {
 pub fn net_error(e: &invisium_net::NetError) -> String {
     match e {
         invisium_net::NetError::InvalidUrl(_) => "invalid URL".into(),
-        e => e.to_string().chars().take(120).collect(),
+        e => redact(&e.to_string()),
     }
 }
 
@@ -192,5 +286,77 @@ mod tests {
         assert_eq!(host("blob:https://ex.com/123"), "blob");
         assert_eq!(host("data:text/javascript,1"), "data");
         assert_eq!(host("not a url"), "?");
+    }
+
+    #[test]
+    fn redact_cuts_queries_and_fragments() {
+        let t = "failed https://a.com/x?token=1&b=2 then 'http://b.org/p#frag' and blob:https://c.net/q?z ok";
+        assert_eq!(redact(t), "failed https://a.com/x?… then 'http://b.org/p#…' and blob:… ok");
+        // an address at the very end
+        assert_eq!(redact("see wss://h.io/s?secret"), "see wss://h.io/s?…");
+        assert_eq!(redact("see wss://h.io/s"), "see wss://h.io/s");
+        // no address: unchanged (a word ending in ? stays; a token starting with # is cut)
+        assert_eq!(redact("why? because"), "why? because");
+        assert_eq!(redact("issue #1"), "issue #…");
+        assert_eq!(redact(""), "");
+    }
+
+    #[test]
+    fn redact_drops_credentials_in_the_authority() {
+        assert_eq!(redact("at https://user:pass@host.com/p"), "at https://host.com/p");
+        assert_eq!(redact("https://u:p@h.com:8080/a?x=1"), "https://h.com:8080/a?…");
+        assert_eq!(redact("ftp://only@h.org"), "ftp://h.org");
+        // an @ after the authority is no user name
+        assert_eq!(redact("https://h.com/@me"), "https://h.com/@me");
+    }
+
+    #[test]
+    fn redact_cuts_addresses_without_a_double_slash() {
+        assert_eq!(redact("data:text/plain,secret?x"), "data:…");
+        assert_eq!(redact("load javascript:alert(document.cookie)"), "load javascript:…");
+        assert_eq!(redact("src=data:image/png;base64,AAAA"), "src=data:…");
+        assert_eq!(redact("BLOB:https://h/uuid"), "BLOB:…");
+        assert_eq!(redact("mailto:a@b?subject=hello"), "mailto:a@b?…");
+        assert_eq!(redact("GET /path?q=1 done"), "GET /path?… done");
+        assert_eq!(redact("//host/p?q"), "//host/p?…");
+        // a query before an opaque scheme is cut first
+        assert_eq!(redact("https://x/?u=data:abc"), "https://x/?…");
+    }
+
+    #[test]
+    fn redact_cuts_a_query_split_from_its_address() {
+        assert_eq!(redact("at https://a.com/x\n?token=1 end"), "at https://a.com/x\n?… end");
+        assert_eq!(redact("x\n#frag"), "x\n#…");
+        assert_eq!(redact("\"?a=1\""), "\"?…\"");
+    }
+
+    #[test]
+    fn redact_cuts_length_on_a_char_boundary() {
+        let t = "é".repeat(500);
+        let r = redact(&t);
+        assert_eq!(r.chars().count(), REDACT_MAX);
+        assert!(r.chars().all(|c| c == 'é'));
+        let mixed = format!("{}https://x.se/a?{}", "å".repeat(150), "q".repeat(100));
+        assert_eq!(redact(&mixed), format!("{}https://x.", "å".repeat(150)));
+        let short = format!("{}https://x.se/a?{}", "å".repeat(140), "q".repeat(100));
+        assert_eq!(redact(&short), format!("{}https://x.se/a?…", "å".repeat(140)));
+    }
+
+    #[test]
+    fn line_writes_and_never_panics() {
+        struct Closed;
+        impl std::io::Write for Closed {
+            fn write(&mut self, _: &[u8]) -> std::io::Result<usize> {
+                Err(std::io::Error::new(std::io::ErrorKind::BrokenPipe, "closed"))
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Err(std::io::Error::new(std::io::ErrorKind::BrokenPipe, "closed"))
+            }
+        }
+        write_line(&mut Closed, 1.0, 3, format_args!("x"));
+        let mut v = Vec::new();
+        write_line(&mut v, 1.5, 3, format_args!("hi"));
+        assert_eq!(String::from_utf8(v).unwrap(), "[wdbg 1.500 w3] hi\n");
+        line(3, format_args!("x"));
     }
 }

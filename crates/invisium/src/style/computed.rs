@@ -284,6 +284,9 @@ pub struct ComputedStyle {
     /// A CSS mask is set. Masks are not rendered, so the element's background is not painted
     /// (an icon drawn with `background-color` + `mask-image` would otherwise be a solid block).
     pub masked: bool,
+    /// Bits of `SC_*`: properties set that make the element a stacking context (`filter`,
+    /// `isolation: isolate`, `will-change`, ...). They are not rendered otherwise.
+    pub stacking: u8,
     pub content: Option<Rc<[ContentItem]>>,
     pub object_fit: ObjectFit,
     pub aspect_ratio: Option<f32>,
@@ -306,6 +309,13 @@ pub struct ComputedStyle {
     pub border_color_set: u8,
     pub outline_color_set: bool,
 }
+
+pub const SC_FILTER: u8 = 1;
+pub const SC_BACKDROP: u8 = 2;
+pub const SC_ISOLATE: u8 = 4;
+pub const SC_WILL_CHANGE: u8 = 8;
+pub const SC_CONTAIN: u8 = 16;
+pub const SC_BLEND: u8 = 32;
 
 thread_local! {
     static DEFAULT_FAMILY: Rc<[Atom]> = Rc::from(vec![Atom::new("serif")]);
@@ -389,6 +399,7 @@ impl ComputedStyle {
             grid_template_areas: None,
             grid_area: Atom::NONE,
             masked: false,
+            stacking: 0,
             bg_clip_text: false,
             text_bg: None,
             text_fill: None,

@@ -233,18 +233,7 @@ class Element extends Node {
   get slot() { return n.getAttr(this, 'slot') || ''; }
   animate(keyframes, options) { return elementAnimate(this, keyframes, options); }
   getAnimations(options) { return animationsOf(this, !!(options && options.subtree)); }
-  get shadowRoot() { var r = this._shadow; return r && r.mode === 'open' ? r : null; }
-  attachShadow(init) {
-    if (this._shadow) throw new DOMException('The element already has a shadow root', 'NotSupportedError');
-    var root = n.createFragment();
-    Object.setPrototypeOf(root, ShadowRoot.prototype);
-    hide(root, 'host', this);
-    hide(root, 'mode', init && init.mode === 'closed' ? 'closed' : 'open');
-    hide(root, 'delegatesFocus', !!(init && init.delegatesFocus));
-    hide(this, '_shadow', root);
-    return root;
-  }
-  get assignedSlot() { return null; }
+  // (shadowRoot, attachShadow, assignedSlot and part are in 43_shadow.js)
 
   getAttribute(name) { return n.getAttr(this, String(name)); }
   setAttribute(name, value) { n.setAttr(this, String(name), String(value)); }

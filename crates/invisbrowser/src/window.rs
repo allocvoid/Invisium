@@ -22,18 +22,7 @@ pub enum UserEvent {
     PageNews,
 }
 
-struct Clip(Option<arboard::Clipboard>);
-
-impl invis_chrome::Clipboard for Clip {
-    fn get(&mut self) -> Option<String> {
-        self.0.as_mut()?.get_text().ok()
-    }
-    fn set(&mut self, text: &str) {
-        if let Some(c) = self.0.as_mut() {
-            let _ = c.set_text(text.to_string());
-        }
-    }
-}
+use crate::edit_keys::Clip;
 
 const BACKDROP: Rgba = Rgba::hex(0x0a0f1a);
 
@@ -303,6 +292,9 @@ impl App {
         if let Some(dy) = self.browser.wheel_left.take() {
             self.scroll_smoothly(dy);
         }
+        if let Some(text) = self.browser.copied.take() {
+            invis_chrome::Clipboard::set(&mut self.clip, &text);
+        }
         if let Some((tab, control, multiple, accept)) = self.browser.pick.take() {
             if self.browser.tabs.get(self.browser.active).is_some_and(|t| t.id == tab) {
                 self.pick_files(control, multiple, &accept);
@@ -412,7 +404,7 @@ impl App {
     /// Play back the steps of `INVIS_TEST_INPUT` that are due, through the same code a real
     /// mouse goes through. Returns when the next one is due.
     fn play_test_input(&mut self) -> Option<Instant> {
-        while let Some(step) = self.test_input.first().copied() {
+        while let Some(step) = self.test_input.first().cloned() {
             if Instant::now() < step.at {
                 return Some(step.at);
             }
@@ -424,6 +416,7 @@ impl App {
                 'd' => self.mouse_down(WButton::Left),
                 'w' => self.wheel(step.x),
                 'e' => self.key(&WKey::Named(NamedKey::Escape), None),
+                'k' => self.play_keys(&step.keys),
                 'n' => {
                     self.action(Action::NewTab);
                     self.sync();
@@ -446,6 +439,25 @@ impl App {
             }
         }
         None
+    }
+
+    /// Scripted keys (`INVIS_TEST_INPUT` step `k`), through the same code real keys go through.
+    fn play_keys(&mut self, keys: &[crate::edit_keys::KeyStep]) {
+        use crate::edit_keys::KeyStep;
+        for k in keys {
+            let saved = self.mods;
+            match k {
+                KeyStep::Press { key, ctrl, shift } => {
+                    self.mods = Mods { ctrl: *ctrl, shift: *shift, ..Mods::default() };
+                    self.key(key, None);
+                }
+                KeyStep::Text(t) => {
+                    self.mods = Mods::default();
+                    self.key(&WKey::Character(t.as_str().into()), Some(t));
+                }
+            }
+            self.mods = saved;
+        }
     }
 
     /// A press on the page ends without its release: the page it went to is no longer the one
@@ -550,6 +562,9 @@ impl App {
         self.page_pressed();
         let Some(front) = self.browser.tabs.get(self.browser.active).filter(|t| t.state.nav != 0).map(|t| (t.id, t.state.nav)) else { return };
         self.send_mods();
+        if b == MouseButton::Left {
+            self.to_active(ToPage::Clicks(clicks));
+        }
         self.to_active(ToPage::Pointer(Pointer::Down { x: px, y: py, button: pb }));
         self.page_press |= press_bit(pb);
         (self.page_press_id, self.page_press_nav) = front;
@@ -698,10 +713,29 @@ impl App {
         let view_h = self.page_rect.h / z;
         let Some(tab) = self.browser.tabs.get(self.browser.active).filter(|t| t.state.nav != 0) else { return };
         let text_focus = tab.state.text_focus;
+        if text_focus {
+            if let Some(edit) = crate::edit_keys::page_edit_for(key, self.mods.ctrl, self.mods.shift, self.mods.alt) {
+                self.caret_on = true;
+                self.caret_elapsed = 0;
+                match edit {
+                    crate::edit_keys::PageEdit::Key { key, ctrl, shift } => self.to_active(ToPage::EditKey { key, ctrl, shift }),
+                    crate::edit_keys::PageEdit::Paste => {
+                        // the page hears the clipboard only now, from the user's own key
+                        if let Some(mut t) = invis_chrome::Clipboard::get(&mut self.clip).filter(|t| !t.is_empty()) {
+                            // cut at once: no more than a page may take is passed on
+                            crate::edit_keys::cut_to(&mut t, invisium::page::MAX_PASTE);
+                            self.to_active(ToPage::Paste(t));
+                        }
+                    }
+                }
+                return;
+            }
+        }
         match mapped {
             Some(Key::Backspace) if text_focus => self.to_active(ToPage::Key(PageKey::Backspace)),
             Some(Key::Enter) if text_focus => self.to_active(ToPage::Key(PageKey::Enter)),
-            Some(Key::Escape) if text_focus => self.to_active(ToPage::Key(PageKey::Escape)),
+            // with or without a field that has the keyboard: the host decides (see `host.rs`)
+            Some(Key::Escape) => self.to_active(ToPage::Key(PageKey::Escape)),
             Some(k) if !text_focus => {
                 let glide = match k {
                     Key::Down => Some(48.0),
@@ -741,7 +775,8 @@ impl App {
         }
         self.browser.tick();
         self.caret_elapsed += dt;
-        if self.caret_elapsed >= 530 {
+        // a caret nobody can see does not blink (the page is not drawn for it)
+        if self.caret_elapsed >= 530 && !self.out_of_sight() {
             self.caret_elapsed = 0;
             self.caret_on = !self.caret_on;
             let on = self.caret_on;
@@ -779,7 +814,8 @@ impl App {
 
     fn animating(&mut self) -> bool {
         let loading = self.browser.tabs.iter().any(|t| t.loading());
-        let typing = self.chrome.address_focused() || self.browser.tabs.get(self.browser.active).is_some_and(|t| t.state.text_focus);
+        // a blinking caret wakes the loop only while it can be seen
+        let typing = !self.out_of_sight() && (self.chrome.address_focused() || self.browser.tabs.get(self.browser.active).is_some_and(|t| t.state.text_focus));
         let tor_boot = self.browser.settings.uses_tor() && self.state.tor != invis_chrome::TorIndicator::On;
         loading || typing || tor_boot
     }
@@ -936,9 +972,10 @@ impl ApplicationHandler<UserEvent> for App {
         if self.window.is_some() {
             return;
         }
+        let (width, height) = start_size();
         let attrs = Window::default_attributes()
             .with_title("InvisBrowser")
-            .with_inner_size(LogicalSize::new(1280.0, 820.0))
+            .with_inner_size(LogicalSize::new(width, height))
             .with_min_inner_size(LogicalSize::new(420.0, 320.0))
             .with_theme(Some(winit::window::Theme::Dark));
         let window = match el.create_window(attrs) {
@@ -1187,17 +1224,19 @@ impl App {
 }
 
 /// One step of scripted pointer input: at a time, move to a point of the page (`m`), or press
-/// (`d`) or release (`u`) the primary button there.
-#[derive(Clone, Copy)]
+/// (`d`) or release (`u`) the primary button there, or keys (`k`, see `edit_keys.rs`).
+#[derive(Clone)]
 struct TestStep {
     at: Instant,
     what: char,
     x: f32,
     y: f32,
+    keys: Vec<crate::edit_keys::KeyStep>,
 }
 
 /// Debugging aid: `INVIS_TEST_INPUT="2000 m 100 40; 2100 d; 2200 u; 3000 w 600"` plays pointer input back
-/// through the window's own handlers, each step that many milliseconds after start. Lets the
+/// through the window's own handlers, each step that many milliseconds after start (`k <keys>`
+/// presses keys and types text, see `edit_keys.rs`; the clipboard is then in memory). Lets the
 /// path from the mouse to the page be checked without a hand on the mouse.
 fn test_steps(start: Instant) -> Vec<TestStep> {
     let Ok(text) = std::env::var("INVIS_TEST_INPUT") else { return Vec::new() };
@@ -1206,19 +1245,39 @@ fn test_steps(start: Instant) -> Vec<TestStep> {
     for step in text.split(';') {
         let mut parts = step.split_whitespace();
         let (Some(ms), Some(what)) = (parts.next().and_then(|v| v.parse::<u64>().ok()), parts.next().and_then(|v| v.chars().next())) else { continue };
+        let at = start + Duration::from_millis(ms);
         if what == 'w' {
             // the wheel: scroll by that many pixels
             let dy = parts.next().and_then(|v| v.parse().ok()).unwrap_or(0.0);
-            out.push(TestStep { at: start + Duration::from_millis(ms), what, x: dy, y: 0.0 });
+            out.push(TestStep { at, what, x: dy, y: 0.0, keys: Vec::new() });
+            continue;
+        }
+        if what == 'k' {
+            // keys: "3000 k ctrl+a t:new~text shift+left ctrl+c"
+            let rest: Vec<&str> = parts.collect();
+            out.push(TestStep { at, what, x, y, keys: crate::edit_keys::parse_keys(&rest.join(" ")) });
             continue;
         }
         if what == 'm' {
             x = parts.next().and_then(|v| v.parse().ok()).unwrap_or(x);
             y = parts.next().and_then(|v| v.parse().ok()).unwrap_or(y);
         }
-        out.push(TestStep { at: start + Duration::from_millis(ms), what, x, y });
+        out.push(TestStep { at, what, x, y, keys: Vec::new() });
     }
     out
+}
+
+/// The window's size when it opens: 1280 x 820, or what `INVIS_WINDOW_SIZE="<width> <height>"`
+/// says (a debugging aid, for checking a page at a size without a hand on the window's edge).
+fn start_size() -> (f64, f64) {
+    let asked = std::env::var("INVIS_WINDOW_SIZE").ok().and_then(|text| {
+        let mut parts = text.split_whitespace().map(|v| v.parse::<f64>().ok());
+        Some((parts.next()??, parts.next()??))
+    });
+    match asked {
+        Some((w, h)) if (420.0..=8192.0).contains(&w) && (320.0..=8192.0).contains(&h) => (w, h),
+        _ => (1280.0, 820.0),
+    }
 }
 
 /// `INVIS_WINDOW_SHOT="<milliseconds> <path.png>"`: that long after the window opened, write
@@ -1285,7 +1344,7 @@ pub fn run(start_url: Option<String>) -> i32 {
         chrome_glyphs: Vec::new(),
         under: DrawList::new(),
         over: DrawList::new(),
-        clip: Clip(arboard::Clipboard::new().ok()),
+        clip: Clip::for_window(),
         mods: Mods::default(),
         cursor: (0.0, 0.0),
         page_press: 0,

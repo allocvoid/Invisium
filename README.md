@@ -41,9 +41,13 @@ This is work in progress. It is not a finished browser.
 | Animation and graphics | CSS transitions and `@keyframes` animations, `Element.animate`, 2D transforms, `position: sticky`, smooth scrolling, web fonts (WOFF2/TrueType/OpenType, kept separate per page), inline SVG with gradients and dashed strokes |
 | Canvas | 2D canvas (software rasteriser: paths, strokes, gradients, patterns, text, compositing, shadows); WebGL 1 and 2 (own GLSL ES 1.00/3.00 translator; three.js scenes run). Limits and identification strings are fixed values, not the machine's. Not yet: `<img>` as a texture or canvas source, `toDataURL`, named uniform blocks, shadow samplers |
 | Frames | `<iframe>` documents load, paint inside the page, take input, and talk to the embedding page with `postMessage`; each document has its own script engine, so there is no direct access between documents |
+| WebAssembly | Own decoder, validator and interpreter (core 1.0 plus sign extension, saturating conversions, multi-value, bulk memory, reference types and 128-bit SIMD); the `WebAssembly` script API with per-document limits. An interpreter, so far slower than a compiling engine. Not yet: threads and shared memory, exception handling, tail calls |
+| Web workers | Dedicated workers (`new Worker`, classic and module, `importScripts`, `fetch`, `WebSocket`, structured clone with transferable buffers), each on its own thread with its own script engine. Not yet: shared and service workers |
+| Tabs | Every tab's page runs on its own thread and talks to the window through messages: a page that hangs can be stopped without freezing the browser |
 | Script-heavy sites | Wikipedia and Hacker News run their scripts cleanly; DuckDuckGo's results page and YouTube's signed-out home page render; many others still fail |
 | Privacy | Tracker blocking, HTTPS-only mode, tracking-parameter stripping, partitioned in-memory cookies and cache, DNS-over-HTTPS, HTTP/SOCKS5 proxies, embedded Tor (optional feature), fixed generic user agent, `Intl`/`Date` always report `en-US`/UTC, public pages cannot reach local-network addresses |
-| Not there yet | WebAssembly, web workers, video and audio, downloads started by scripts (`blob:` addresses; files a server sends are saved to the Downloads folder), text selection, find-in-page, bookmarks/history, HTTP/2, shadow DOM (pages that ship a polyfill work), incremental layout |
+| Downloads | Files a server sends as attachments and files a page makes itself (`blob:` addresses, `<a download>`) are saved to the Downloads folder |
+| Not there yet | Video and audio, text selection, find-in-page, bookmarks/history, HTTP/2 by default (the connection code is in, switched off until it has been checked on more sites; `INVIS_HTTP2=1` turns it on), shadow DOM (pages that ship a polyfill work), incremental layout |
 
 | | |
 |---|---|

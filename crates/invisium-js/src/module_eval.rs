@@ -95,6 +95,16 @@ fn dynamic_import(rt: &mut Runtime, _: Value, a: &[Value]) -> JsResult<Value> {
     Ok(Value::Object(p))
 }
 
+/// `import.meta.resolve(specifier)`; slot 0 is the module's address.
+fn meta_resolve(rt: &mut Runtime, slots: &[Value], _: Value, a: &[Value]) -> JsResult<Value> {
+    let referrer = rt.to_rust_string(slot(slots, 0))?;
+    let spec = rt.to_rust_string(arg(a, 0))?;
+    match rt.resolve_specifier(&spec, &referrer) {
+        Some(url) => Ok(rt.new_str(&url)),
+        None => Err(Exc::Throw(rt.make_error("TypeError", &format!("Failed to resolve module specifier '{}'", spec)))),
+    }
+}
+
 pub(crate) fn setup(rt: &mut Runtime) {
     let f = rt.native_fn("import", 1, dynamic_import);
     let a = rt.intern("*import*");
@@ -206,9 +216,15 @@ impl Runtime {
             }
             let meta = self.new_object(None);
             self.set_module_slot(m, code.meta_slot, Value::Object(meta));
-            let u = self.new_str(&url);
+            let shown = self.modules.list[m].meta_url.clone().unwrap_or_else(|| url.clone());
+            let u = self.new_str(&shown);
             let k = self.key_str("url");
             self.define_value(meta, k, u, DEFAULT_FLAGS);
+            // `import.meta.resolve(specifier)`: the embedder's resolver, for this module
+            let key = self.new_str(&url);
+            let f = self.new_intern("resolve", 1, meta_resolve, vec![key]);
+            let k = self.key_str("resolve");
+            self.define_value(meta, k, Value::Object(f), DEFAULT_FLAGS);
         }
         Ok(Ok(()))
     }

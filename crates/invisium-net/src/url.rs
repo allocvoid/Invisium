@@ -257,7 +257,12 @@ fn process_host(raw: &str, special: bool) -> Result<String, UrlError> {
         if raw.chars().any(forbidden) {
             return Err(UrlError::InvalidHost);
         }
-        return Ok(encode(&raw.to_ascii_lowercase(), c0_or_nonascii));
+        // An opaque host (URL standard, "opaque-host parser"): kept as written, neither case
+        // changed nor existing escapes touched; only what needs it is percent-encoded. (It
+        // used to be lower-cased, which turned the escapes `encode` writes in upper case into
+        // lower case on a second parse.) Nothing in the crate compares such hosts: requests,
+        // cookies, origins and the tracker / local checks only act on special schemes.
+        return Ok(encode(raw, c0_or_nonascii));
     }
     let decoded = String::from_utf8(percent_decode(raw)).map_err(|_| UrlError::InvalidHost)?;
     let lower = decoded.to_lowercase();
@@ -266,8 +271,15 @@ fn process_host(raw: &str, special: bool) -> Result<String, UrlError> {
         if i > 0 {
             out.push('.');
         }
+        if out.len() > 253 {
+            return Err(UrlError::InvalidHost); // as the check below would say
+        }
         if label.is_ascii() {
             out.push_str(label);
+        } else if label.chars().count() > 253 {
+            // The encoding has at least one character per code point, so the host would be
+            // over 253 bytes anyway; punycode's work grows with the square of the label.
+            return Err(UrlError::InvalidHost);
         } else {
             out.push_str("xn--");
             out.push_str(&punycode(label).ok_or(UrlError::InvalidHost)?);
@@ -342,6 +354,9 @@ impl Url {
             } else {
                 normalize_path(&p)
             };
+        } else if hier.starts_with('/') && !is_opaque_scheme(&url.scheme) {
+            // "x:/a/b": a path without a host, not an opaque path (WHATWG URL)
+            url.path = normalize_path(hier);
         } else {
             url.path = encode(hier, c0_or_nonascii);
         }
@@ -443,7 +458,9 @@ impl Url {
             }
             r = after.to_string();
         }
-        if !self.authority {
+        // a host-less URL with a path ("x:/a", as bundlers use for `new URL(p, "x:/")`) is a base
+        let rooted = !self.authority && self.path.starts_with('/') && !is_opaque_scheme(&self.scheme);
+        if !self.authority && !rooted {
             return if r.is_empty() {
                 Url::parse(self.without_fragment())
             } else if r.starts_with('#') {
@@ -454,6 +471,7 @@ impl Url {
         }
         let special = is_special(&self.scheme);
         let is_slash = |c: char| c == '/' || (special && c == '\\');
+        let pre = if self.authority { self.prefix(true) } else { format!("{}:", self.scheme) };
         let mut chars = r.chars();
         let first = chars.next();
         let second = chars.next();
@@ -463,14 +481,14 @@ impl Url {
                 format!("{}:{}", self.scheme, r)
             }
             Some('#') => format!("{}{}", self.without_fragment(), r),
-            Some('?') => format!("{}{}{}", self.prefix(true), self.path, r),
-            Some(a) if is_slash(a) => format!("{}{}", self.prefix(true), r),
+            Some('?') => format!("{}{}{}", pre, self.path, r),
+            Some(a) if is_slash(a) => format!("{}{}", pre, r),
             Some(_) => {
                 let dir = match self.path.rfind('/') {
                     Some(i) => &self.path[..=i],
                     None => "/",
                 };
-                format!("{}{}{}", self.prefix(true), dir, r)
+                format!("{}{}{}", pre, dir, r)
             }
         };
         Url::parse(&target)
@@ -644,7 +662,8 @@ fn base64_decode(input: &[u8]) -> Option<Vec<u8>> {
 /// Parses a `data:` URL into (lower-case MIME type, decoded bytes).
 pub fn parse_data_url(url: &str) -> Option<(String, Vec<u8>)> {
     let s = clean(url);
-    if s.len() < 5 || !s[..5].eq_ignore_ascii_case("data:") {
+    // `get`: byte 5 may fall inside a multi-byte character.
+    if !s.get(..5).is_some_and(|p| p.eq_ignore_ascii_case("data:")) {
         return None;
     }
     let rest = &s[5..];

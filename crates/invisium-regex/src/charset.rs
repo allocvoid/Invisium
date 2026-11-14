@@ -42,7 +42,8 @@ impl CharSet {
 
     /// Sort and merge overlapping or adjacent ranges.
     pub(crate) fn normalize(&mut self) {
-        if self.ranges.len() < 2 {
+        let in_form = |w: &[(u32, u32)]| w[0].1.saturating_add(1) < w[1].0;
+        if self.ranges.len() < 2 || self.ranges.windows(2).all(in_form) {
             return;
         }
         self.ranges.sort_unstable();
@@ -77,6 +78,7 @@ impl CharSet {
     }
 
     /// Members of both sets; both must be normalized.
+    #[cfg(test)]
     pub(crate) fn intersection(&self, other: &CharSet) -> CharSet {
         let mut out = Vec::new();
         let (mut a, mut b) = (self.ranges.iter().peekable(), other.ranges.iter().peekable());
@@ -92,11 +94,6 @@ impl CharSet {
             }
         }
         CharSet { ranges: out }
-    }
-
-    /// Members of `self` that are not in `other`; both must be normalized.
-    pub(crate) fn difference(&self, other: &CharSet) -> CharSet {
-        self.intersection(&other.negated())
     }
 
     pub(crate) fn contains(&self, c: u32) -> bool {

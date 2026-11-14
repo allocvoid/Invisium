@@ -26,6 +26,19 @@ pub(crate) struct CanvasSlot {
     pub size: (u32, u32),
     /// 2D only: the bitmap changed and the embedder has not fetched it yet.
     pub upload: bool,
+    /// The origin-clean flag: false once a picture the page may not read was drawn (directly,
+    /// or as a pattern). Reading the bitmap back then throws `SecurityError`. Never reset,
+    /// not even by a resize. A WebGL canvas stays clean (it refuses such pictures).
+    pub clean: bool,
+    /// 2D only: patterns made from pictures that are not clean (handing one to `fillStyle`
+    /// or `strokeStyle` clears `clean`).
+    pub tainted_patterns: std::collections::HashSet<u32>,
+}
+
+impl CanvasSlot {
+    pub(crate) fn new(ctx: CanvasCtx, size: (u32, u32), upload: bool) -> CanvasSlot {
+        CanvasSlot { ctx, size, upload, clean: true, tainted_patterns: Default::default() }
+    }
 }
 
 /// Contexts one page may hold. Browsers cap WebGL contexts at 16; 2D ones are cheaper.

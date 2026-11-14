@@ -56,8 +56,98 @@ pub(crate) struct TabShare {
     pub decodes: Rc<Cell<usize>>,
     /// Decoded pixels kept for `drawImage`.
     pub pixels: Rc<Cell<usize>>,
+    /// Pixels held by `ImageBitmap`s.
+    pub bitmaps: Rc<Cell<usize>>,
     /// Frame documents installed.
     pub frames: Rc<Cell<usize>>,
+    /// The `blob:` loads answered in the current pump of the top document (every document
+    /// of the tab is pumped inside it).
+    pub pump: Rc<Cell<PumpBudget>>,
+    /// The last stamp given to a queued `blob:` load anywhere in the tab.
+    pub seq: Rc<Cell<u64>>,
+}
+
+/// One pump's share of `LOADS_PER_PUMP` and `BYTES_PER_PUMP`, for the whole tab. A load the
+/// budget turns away waits, and the oldest one turned away (by stamp) goes first in the next
+/// pump: until it has gone, nothing newer is answered, so no document starves.
+#[derive(Clone, Copy)]
+pub(crate) struct PumpBudget {
+    loads: usize,
+    bytes: usize,
+    /// Stamp of the load that must go first in this pump (`u64::MAX`: none).
+    gate: u64,
+    /// The oldest stamp turned away in this pump (the next pump's `gate`).
+    refused: u64,
+}
+
+impl Default for PumpBudget {
+    fn default() -> Self {
+        PumpBudget { loads: 0, bytes: 0, gate: u64::MAX, refused: u64::MAX }
+    }
+}
+
+impl PumpBudget {
+    /// A new pump of the top document.
+    fn next_pump(self) -> PumpBudget {
+        PumpBudget { gate: self.refused, ..PumpBudget::default() }
+    }
+
+    /// Answer the load stamped `stamp` handing over `len` bytes, if it may go now (the first
+    /// load of a pump always may, so a single large one is never stuck); otherwise remember
+    /// it was turned away.
+    fn take(&mut self, stamp: u64, len: usize) -> bool {
+        let fits = stamp <= self.gate && (self.loads == 0 || (self.loads < LOADS_PER_PUMP && self.bytes.saturating_add(len) <= BYTES_PER_PUMP));
+        if !fits {
+            self.refused = self.refused.min(stamp);
+            return false;
+        }
+        self.loads += 1;
+        self.bytes = self.bytes.saturating_add(len);
+        if stamp == self.gate {
+            self.gate = u64::MAX;
+        }
+        true
+    }
+}
+
+/// A queue of `blob:` loads, each stamped with the tab's next number when queued.
+pub(crate) struct Stamped<T> {
+    items: VecDeque<((T, Option<BlobEntry>), u64)>,
+    seq: Rc<Cell<u64>>,
+}
+
+impl<T> Default for Stamped<T> {
+    fn default() -> Self {
+        Stamped { items: VecDeque::new(), seq: Rc::default() }
+    }
+}
+
+impl<T> Stamped<T> {
+    pub fn push_back(&mut self, item: (T, Option<BlobEntry>)) {
+        let s = self.seq.get() + 1;
+        self.seq.set(s);
+        self.items.push_back((item, s));
+    }
+
+    pub fn retain(&mut self, mut f: impl FnMut(&(T, Option<BlobEntry>)) -> bool) {
+        self.items.retain(|e| f(&e.0));
+    }
+
+    pub fn len(&self) -> usize {
+        self.items.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.items.is_empty()
+    }
+
+    fn front(&self) -> Option<(&(T, Option<BlobEntry>), u64)> {
+        self.items.front().map(|e| (&e.0, e.1))
+    }
+
+    fn pop_front(&mut self) -> Option<(T, Option<BlobEntry>)> {
+        self.items.pop_front().map(|e| e.0)
+    }
 }
 
 /// One unit of a shared count, given back when dropped.
@@ -211,13 +301,15 @@ pub(crate) type Registry = Rc<RefCell<BlobMap>>;
 #[derive(Default)]
 pub(crate) struct FrameQueue {
     map: HashMap<NodeId, (u64, String, Option<BlobEntry>)>,
-    seq: u64,
+    /// The tab's stamps (`TabShare::seq`).
+    seq: Rc<Cell<u64>>,
 }
 
 impl FrameQueue {
     pub fn push(&mut self, node: NodeId, url: String, found: Option<BlobEntry>) {
-        self.seq += 1;
-        self.map.insert(node, (self.seq, url, found));
+        let s = self.seq.get() + 1;
+        self.seq.set(s);
+        self.map.insert(node, (s, url, found));
     }
 
     pub fn remove(&mut self, node: NodeId) {
@@ -242,8 +334,9 @@ impl FrameQueue {
         self.map.remove(&node).map(|(_, url, found)| (node, url, found))
     }
 
-    fn front_len(&self) -> usize {
-        self.map.values().min_by_key(|e| e.0).and_then(|e| e.2.as_ref()).map_or(0, |e| e.bytes().len())
+    /// The oldest entry's stamp and length.
+    fn front(&self) -> Option<(u64, usize)> {
+        self.map.values().min_by_key(|e| e.0).map(|e| (e.0, e.2.as_ref().map_or(0, |b| b.bytes().len())))
     }
 }
 
@@ -262,14 +355,14 @@ pub(crate) struct BlobState {
     next_held: u32,
     prune_at: usize,
     /// Element loads of `blob:` addresses, resolved when they started, for the next `pump`.
-    pub loads: VecDeque<(ResourceRequest, Option<BlobEntry>)>,
+    pub loads: Stamped<ResourceRequest>,
     /// Resolved images waiting for a decode slot, and the addresses being decoded (each
     /// holding one of the tab's decode slots).
     images_wait: VecDeque<ResourceRequest>,
     images_out: HashMap<String, Counted>,
     /// Script requests, resolved when script made them (by request id until the effects of
     /// that script task are applied).
-    pub fetches: VecDeque<(ScriptFetch, Option<BlobEntry>)>,
+    pub fetches: Stamped<ScriptFetch>,
     pub resolved: HashMap<u32, Option<BlobEntry>>,
     pub frames: FrameQueue,
     /// Addresses named by elements that script changed or inserted, resolved at that moment:
@@ -285,17 +378,17 @@ impl Default for BlobState {
             registry: Rc::new(RefCell::new(BlobMap::new(share.urls.clone()))),
             parent: None,
             opaque: false,
-            share,
             held: HashMap::new(),
             next_held: 1,
             prune_at: 64,
-            loads: VecDeque::new(),
+            loads: Stamped { items: VecDeque::new(), seq: share.seq.clone() },
             images_wait: VecDeque::new(),
             images_out: HashMap::new(),
-            fetches: VecDeque::new(),
+            fetches: Stamped { items: VecDeque::new(), seq: share.seq.clone() },
             resolved: HashMap::new(),
-            frames: FrameQueue::default(),
+            frames: FrameQueue { map: HashMap::new(), seq: share.seq.clone() },
             pins: Vec::new(),
+            share,
         }
     }
 }
@@ -304,6 +397,9 @@ impl BlobState {
     /// Count this (new, still empty) document's use against `share`, a tab's counters.
     pub fn join_tab(&mut self, share: TabShare) {
         self.registry = Rc::new(RefCell::new(BlobMap::new(share.urls.clone())));
+        self.loads.seq = share.seq.clone();
+        self.fetches.seq = share.seq.clone();
+        self.frames.seq = share.seq.clone();
         self.share = share;
     }
 
@@ -429,23 +525,31 @@ impl Page {
     /// per-pump bounds). Returns true if there were any.
     pub(crate) fn serve_blobs(&mut self) -> bool {
         let mut did = false;
-        // every kind of load shares one budget per pump: (loads answered, bytes handed over)
-        let mut budget = (0usize, 0usize);
-        let fits = |b: (usize, usize), len: usize| b.0 == 0 || (b.0 < LOADS_PER_PUMP && b.1 + len <= BYTES_PER_PUMP);
+        // every kind of load of every document of the tab shares one budget per pump of the
+        // top document (the frames' documents are pumped inside it)
+        let share = self.blob.share.pump.clone();
+        if self.frame_depth == 0 {
+            share.set(share.get().next_pump());
+        }
+        let take = |stamp: u64, len: usize| {
+            let mut b = share.get();
+            let ok = b.take(stamp, len);
+            share.set(b);
+            ok
+        };
         loop {
-            let len = match self.blob.loads.front() {
+            let (len, stamp) = match self.blob.loads.front() {
                 None => break,
                 // an image is only handed on (its bytes are not touched here)
-                Some((r, found)) => match found {
-                    Some(e) if r.kind != ResKind::Image && e.bytes().len() <= MAX_PARSED_BLOB => e.bytes().len(),
-                    _ => 0,
+                Some(((r, found), stamp)) => match found {
+                    Some(e) if r.kind != ResKind::Image && e.bytes().len() <= MAX_PARSED_BLOB => (e.bytes().len(), stamp),
+                    _ => (0, stamp),
                 },
             };
-            if !fits(budget, len) {
+            if !take(stamp, len) {
                 break;
             }
             let Some((r, found)) = self.blob.loads.pop_front() else { break };
-            budget = (budget.0 + 1, budget.1 + len);
             did = true;
             // what the page would parse on its own thread has a size bound; images are
             // bounded by what the decoder is given
@@ -476,16 +580,14 @@ impl Page {
         }
         did |= self.hand_out_images();
         loop {
-            let Some((_, found)) = self.blob.fetches.front() else { break };
-            if !fits(budget, found.as_ref().map_or(0, |e| e.bytes().len())) {
+            let Some(((_, found), stamp)) = self.blob.fetches.front() else { break };
+            if !take(stamp, found.as_ref().map_or(0, |e| e.bytes().len())) {
                 break;
             }
             let Some((f, found)) = self.blob.fetches.pop_front() else { break };
-            budget.0 += 1;
             did = true;
             let result = found.map(|e| {
                 let body = e.bytes().to_vec();
-                budget.1 += body.len();
                 let mut headers = Vec::new();
                 if !e.mime.is_empty() {
                     headers.push(("content-type".to_string(), e.mime.clone()));
@@ -496,12 +598,11 @@ impl Page {
             self.fetch_done(f.id, result);
         }
         for _ in 0..FRAMES_PER_PUMP {
-            let len = self.blob.frames.front_len();
-            if self.blob.frames.is_empty() || !fits(budget, len.min(MAX_PARSED_BLOB + 1)) {
+            let Some((stamp, len)) = self.blob.frames.front() else { break };
+            if !take(stamp, len.min(MAX_PARSED_BLOB + 1)) {
                 break;
             }
             let Some((node, url, found)) = self.blob.frames.pop() else { break };
-            budget = (budget.0 + 1, budget.1 + len.min(MAX_PARSED_BLOB + 1));
             did = true;
             match found.filter(|e| e.bytes().len() <= MAX_PARSED_BLOB) {
                 Some(e) => {

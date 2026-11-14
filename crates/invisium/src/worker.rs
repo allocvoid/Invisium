@@ -9,10 +9,11 @@
 
 use crate::dom::NO_NODE;
 use crate::page::{FetchResult, PageSocket, ScriptFetch, SocketEvent, SocketRequest, UrlJoin};
-use crate::script::natives_worker::{Channel, WorkerSide};
+use crate::script::natives_worker::{Channel, WorkerSide, MAX_PORTS};
 use crate::script::{ConsoleMessage, ScriptEngine, StopHandle};
-/// A message's structured clone (the embedder carries it between threads).
-pub use invisium_js::CloneData;
+/// A message between engines: a structured clone and the MessagePorts it carries (the
+/// embedder carries it between threads and may ask only its `byte_size`).
+pub use crate::script::natives_worker::Message as CloneData;
 use std::collections::{HashSet, VecDeque};
 /// The page side's names, for the embedder (`Page::take_worker_requests`).
 pub use crate::page::workers::{WorkerId, WorkerRequest};
@@ -154,6 +155,12 @@ impl WorkerScope {
                 self.run_start(s);
             }
         }
+        // many entangled ports held: the ones script let go of are released first
+        if !self.done() && self.eng.port_count() >= MAX_PORTS / 2 {
+            self.enter();
+            self.eng.port_pressure();
+            self.collect();
+        }
         while let Some((id, r)) = self.local.pop_front() {
             if self.done() {
                 break;
@@ -202,6 +209,29 @@ impl WorkerScope {
     pub fn message(&mut self, data: CloneData) {
         if !self.closed {
             self.inbox.push_back(data);
+        }
+    }
+
+    /// Whether the owning page is shown (its tab in front and its window visible). While it
+    /// is not, the worker's `requestAnimationFrame` callbacks wait, as the page's own do. The
+    /// embedder passes it before each `pump` (default: shown).
+    pub fn set_page_shown(&mut self, shown: bool) {
+        let resume = {
+            let mut st = self.eng.state().borrow_mut();
+            match st.worker.as_mut() {
+                Some(w) if w.shown != shown => {
+                    w.shown = shown;
+                    shown.then_some(w.resume)
+                }
+                _ => None,
+            }
+        };
+        if let Some(f) = resume {
+            if !self.done() {
+                self.enter();
+                self.eng.call_hook(f, "requestAnimationFrame");
+                self.collect();
+            }
         }
     }
 
@@ -357,14 +387,14 @@ impl WorkerScope {
                     self.out.errors.append(&mut w.errors);
                     // what fits in this pump's output, in order (the first always goes)
                     while let Some(p) = w.posts.front() {
-                        let size = p.data.byte_size();
+                        let size = p.byte_size();
                         if !self.out.posts.is_empty() && (self.out.posts.len() >= PUMP_MAX_POSTS || self.out_bytes + size > PUMP_MAX_BYTES) {
                             break;
                         }
                         let Some(p) = w.posts.pop_front() else { break };
                         w.post_bytes = w.post_bytes.saturating_sub(size);
                         self.out_bytes += size;
-                        self.out.posts.push(p.data);
+                        self.out.posts.push(p);
                     }
                 }
                 closing = w.closing;

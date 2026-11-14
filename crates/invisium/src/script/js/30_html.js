@@ -133,6 +133,7 @@ function ceUpgrade(el, def) {
   def.stack.pop();
   if (!ok) return;
   el[CE_STATE] = 'custom';
+  n.ceDefined(el);
   if (def.attrChanged && def.observed.length) {
     var names = n.attrNames(el);
     for (var i = 0; i < names.length; i++) {
@@ -190,7 +191,7 @@ class CustomElementRegistry {
     CE.count++;
     if (CE.count === 1) n.ceEnable(ceReact);
     if (!def.builtin) {
-      var existing = n.byTag(document, name);
+      var existing = n.byTagDeep ? n.byTagDeep(name) : n.byTag(document, name);
       for (var i = 0; i < existing.length; i++) ceUpgrade(existing[i], def);
     }
     var waiting = CE.waiting[name];
@@ -225,6 +226,7 @@ class HTMLElement extends Element {
     } else {
       el = n.createElement(def.name);
       hide(el, CE_STATE, 'custom');
+      n.ceDefined(el);
     }
     Object.setPrototypeOf(el, new.target.prototype);
     return el;
@@ -241,7 +243,7 @@ class HTMLElement extends Element {
   get contentEditable() { return n.getAttr(this, 'contenteditable') || 'inherit'; }
   set contentEditable(v) { n.setAttr(this, 'contenteditable', String(v)); }
   click() {
-    var ev = new MouseEvent('click', { bubbles: true, cancelable: true });
+    var ev = new MouseEvent('click', { bubbles: true, cancelable: true, composed: true });
     if (dispatch(this, ev)) activate(this);
   }
   focus() { setFocus(this); }
@@ -300,17 +302,27 @@ class HTMLImageElement extends HTMLElement {
   get complete() { return n.imgState(this)[0] !== 1; }
   get naturalWidth() { var s = n.imgState(this); return s[0] === 2 ? s[1] : 0; }
   get naturalHeight() { var s = n.imgState(this); return s[0] === 2 ? s[2] : 0; }
-  // settles as the load does; a new address before then rejects it
+  // settles as the load does; a new address (or the same one tried again, or none) before
+  // then rejects it at once
   decode() {
     var self = this, s = n.imgState(this);
     return new Promise(function (resolve, reject) {
       var fail = function () { reject(new DOMException('The source image cannot be decoded.', 'EncodingError')); };
       if (s[0] === 2) { resolve(); return; }
       if (s[0] !== 1) { fail(); return; }
-      var done = function (ev) {
+      var list = IMG_DECODES.get(self);
+      if (!list) { list = []; IMG_DECODES.set(self, list); }
+      var cleanup = function () {
         self.removeEventListener('load', done); self.removeEventListener('error', done);
-        if (ev.type === 'load' && n.imgState(self)[3] === s[3]) resolve(); else fail();
+        var i = list.indexOf(entry);
+        if (i >= 0) list.splice(i, 1);
       };
+      var entry = { load: s[4], abort: function () { cleanup(); fail(); } };
+      var done = function (ev) {
+        cleanup();
+        if (ev.type === 'load' && n.imgState(self)[4] === s[4]) resolve(); else fail();
+      };
+      list.push(entry);
       self.addEventListener('load', done); self.addEventListener('error', done);
     });
   }
@@ -322,6 +334,20 @@ class HTMLImageElement extends HTMLElement {
   get x() { return Math.round(n.rect(this)[0]); }
   get y() { return Math.round(n.rect(this)[1]); }
 }
+// Pending decode() promises by image. An attribute change that starts another load of the
+// element (every attribute change passes through these two natives) rejects them.
+var IMG_DECODES = new WeakMap();
+['setAttr', 'removeAttr'].forEach(function (k) {
+  var f = n[k];
+  n[k] = function (el) {
+    var r = f.apply(this, arguments), list = IMG_DECODES.get(el);
+    if (list && list.length) {
+      var now = n.imgState(el)[4];
+      list.slice().forEach(function (d) { if (d.load !== now) d.abort(); });
+    }
+    return r;
+  };
+});
 reflectUrl(HTMLImageElement.prototype, 'src', 'src');
 strs(HTMLImageElement.prototype, 'alt srcset sizes crossOrigin useMap loading decoding referrerPolicy name');
 bools(HTMLImageElement.prototype, 'isMap');
@@ -499,14 +525,29 @@ bools(HTMLLinkElement.prototype, 'disabled');
 var SHEET = Symbol('sheet');
 // Just enough CSSOM for libraries that add rules one by one: rules live in the element's text.
 class CSSStyleSheet {
-  constructor(owner) { hide(this, '_owner', owner); hide(this, '_rules', []); this.disabled = false; }
+  // `new CSSStyleSheet()` from a page makes a constructed sheet: its text lives in detached
+  // `<style>` holders, one for each tree that adopted it (`adoptedStyleSheets`, 43_shadow.js)
+  constructor(owner) {
+    var made = !(owner instanceof Node);
+    hide(this, '_owner', made ? null : owner); hide(this, '_rules', []); this.disabled = false;
+    hide(this, '_holders', made ? [] : null);
+  }
   get ownerNode() { return this._owner; }
   get cssRules() { return this._rules; }
   get rules() { return this._rules; }
-  _flush() {
+  _text() {
     var s = '';
     for (var i = 0; i < this._rules.length; i++) s += this._rules[i].cssText + '\n';
-    n.setText(this._owner, s);
+    return s;
+  }
+  _flush() {
+    var s = this._text();
+    if (this._owner) { n.setText(this._owner, s); return; }
+    for (var i = 0; i < this._holders.length; i++) { n.setText(this._holders[i].el, s); n.adoptedChanged(this._holders[i].el); }
+  }
+  replace(text) {
+    try { this.replaceSync(text); } catch (e) { return Promise.reject(e); }
+    return Promise.resolve(this);
   }
   insertRule(text, index) {
     index = index === undefined ? 0 : index;
@@ -686,8 +727,24 @@ var HTML_CLASSES = {};
   bools(HTML_CLASSES.HTMLDialogElement.prototype, 'open');
   methods(HTML_CLASSES.HTMLDialogElement.prototype, {
     show: function () { n.setAttr(this, 'open', ''); },
-    showModal: function () { n.setAttr(this, 'open', ''); },
-    close: function () { n.removeAttr(this, 'open'); trusted(this, 'close'); }
+    showModal: function () {
+      if (n.hasAttr(this, 'open')) throw new DOMException("Failed to execute 'showModal' on 'HTMLDialogElement': The element already has an 'open' attribute.", 'InvalidStateError');
+      if (!this.isConnected) throw new DOMException("Failed to execute 'showModal' on 'HTMLDialogElement': The element is not in a Document.", 'InvalidStateError');
+      if (!n.topLayer(this, true)) { console.warn('showModal(): too many modal dialogs are open; this one stays closed'); return; }
+      n.setAttr(this, 'open', '');
+    },
+    close: function (rv) {
+      if (!n.hasAttr(this, 'open')) return;
+      if (rv !== undefined) this.returnValue = rv;
+      n.removeAttr(this, 'open');
+      n.topLayer(this, false);
+      trusted(this, 'close', { bubbles: false, cancelable: false });
+    }
+  });
+  Object.defineProperty(HTML_CLASSES.HTMLDialogElement.prototype, 'returnValue', {
+    get: function () { return this._returnValue === undefined ? '' : this._returnValue; },
+    set: function (v) { this._returnValue = String(v); },
+    configurable: true
   });
   strs(HTML_CLASSES.HTMLSourceElement.prototype, 'srcset sizes media type');
   reflectUrl(HTML_CLASSES.HTMLSourceElement.prototype, 'src', 'src');

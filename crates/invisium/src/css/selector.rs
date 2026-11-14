@@ -10,6 +10,10 @@ pub enum Combinator {
     Child,
     NextSibling,
     SubsequentSibling,
+    /// `::slotted()`: from a slotted node to the slot it is assigned to.
+    Slot,
+    /// `::part()`: from an element in a shadow tree to that tree's host.
+    Part,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -54,12 +58,24 @@ pub enum Pseudo {
     Disabled,
     Enabled,
     Target,
+    /// `:modal`: a dialog opened with `showModal()` (it is in the top layer).
+    Modal,
     Not(Vec<Selector>),
     Is(Vec<Selector>),
     /// `:where()`: like `:is()` but contributes no specificity.
     Where(Vec<Selector>),
     /// `:has()`: each entry is a relative selector with its leading combinator.
     Has(Vec<(Combinator, Selector)>),
+    /// `:host` / `:host(<compound>)`: the shadow host, seen from inside its shadow tree.
+    Host(Option<Vec<Selector>>),
+    /// `:host-context(<compound>)`: the host, when it or a shadow-including ancestor matches.
+    HostContext(Vec<Selector>),
+    /// `:defined`: built-in elements and custom elements whose definition has run.
+    Defined,
+    /// `:dir(ltr)` (false) / `:dir(rtl)` (true): the element's directionality.
+    Dir(bool),
+    /// `:lang(...)`: language ranges, lowercased.
+    Lang(Vec<Box<str>>),
     Always,
     Never,
 }
@@ -69,6 +85,8 @@ pub enum PseudoElement {
     None,
     Before,
     After,
+    /// `::backdrop` of a top-layer element.
+    Backdrop,
     /// A pseudo-element we do not render (`::selection`, `::placeholder`, scrollbar parts, ...).
     Other,
 }
@@ -144,6 +162,9 @@ struct P<'a> {
     i: usize,
     parent: Option<&'a [Selector]>,
     used_amp: bool,
+    /// What a `::slotted()` / `::part()` pseudo-element stands for: the compound it adds and the
+    /// combinator that joins it to the compound it was written on.
+    shadow_pe: Option<(Compound, Combinator)>,
 }
 
 impl<'a> P<'a> {
@@ -245,6 +266,7 @@ impl<'a> P<'a> {
                     *pe = match l.as_str() {
                         "before" => PseudoElement::Before,
                         "after" => PseudoElement::After,
+                        "backdrop" => PseudoElement::Backdrop,
                         _ => PseudoElement::Other,
                     };
                     return Some(());
@@ -267,7 +289,10 @@ impl<'a> P<'a> {
                     "disabled" => Pseudo::Disabled,
                     "enabled" => Pseudo::Enabled,
                     "target" => Pseudo::Target,
-                    "defined" | "read-write" | "valid" | "optional" => Pseudo::Always,
+                    "host" => Pseudo::Host(None),
+                    "defined" => Pseudo::Defined,
+                    "modal" => Pseudo::Modal,
+                    "read-write" | "valid" | "optional" => Pseudo::Always,
                     // :visited never matches: history must not be observable from styles
                     _ => Pseudo::Never,
                 };
@@ -280,6 +305,35 @@ impl<'a> P<'a> {
                 let inner = self.args();
                 if double {
                     *pe = PseudoElement::Other;
+                    match l.as_str() {
+                        "slotted" => {
+                            // one compound selector inside
+                            let mut q = P { t: inner, i: 0, parent: None, used_amp: false, shadow_pe: None };
+                            q.skip_ws();
+                            let mut inner_pe = PseudoElement::None;
+                            let c = q.compound(&mut inner_pe)?;
+                            q.skip_ws();
+                            if q.peek().is_some() || inner_pe != PseudoElement::None {
+                                return None;
+                            }
+                            self.shadow_pe = Some((c, Combinator::Slot));
+                        }
+                        "part" => {
+                            let mut c = Compound::default();
+                            for t in inner {
+                                match t {
+                                    Tok::Ident(name) => c.attrs.push(AttrSel { name: Atom::new("part"), op: AttrOp::Includes, value: name.as_str().into(), ci: false }),
+                                    Tok::Whitespace => {}
+                                    _ => return None,
+                                }
+                            }
+                            if c.attrs.is_empty() {
+                                return None;
+                            }
+                            self.shadow_pe = Some((c, Combinator::Part));
+                        }
+                        _ => {}
+                    }
                     return Some(());
                 }
                 let p = match l.as_str() {
@@ -290,6 +344,8 @@ impl<'a> P<'a> {
                     "not" => Pseudo::Not(parse_selector_list(inner, self.parent)),
                     "is" | "matches" | "-webkit-any" | "-moz-any" => Pseudo::Is(parse_selector_list(inner, self.parent)),
                     "where" => Pseudo::Where(parse_selector_list(inner, self.parent)),
+                    "host" => Pseudo::Host(Some(parse_selector_list(inner, None))),
+                    "host-context" => Pseudo::HostContext(parse_selector_list(inner, None)),
                     "has" => {
                         let mut rel = Vec::new();
                         for part in split_commas(inner) {
@@ -318,7 +374,35 @@ impl<'a> P<'a> {
                         }
                         Pseudo::Has(rel)
                     }
-                    "lang" | "dir" => Pseudo::Always,
+                    "dir" => {
+                        let words: Vec<&Tok> = inner.iter().filter(|t| !matches!(t, Tok::Whitespace)).collect();
+                        match words.as_slice() {
+                            [Tok::Ident(d)] if d.eq_ignore_ascii_case("ltr") => Pseudo::Dir(false),
+                            [Tok::Ident(d)] if d.eq_ignore_ascii_case("rtl") => Pseudo::Dir(true),
+                            _ => Pseudo::Never,
+                        }
+                    }
+                    "lang" => {
+                        let mut ranges: Vec<Box<str>> = Vec::new();
+                        for part in split_commas(inner) {
+                            let mut s = String::new();
+                            for t in part {
+                                match t {
+                                    Tok::Ident(v) | Tok::Str(v) => s.push_str(v),
+                                    Tok::Delim(c) => s.push(*c),
+                                    Tok::Whitespace => {}
+                                    _ => return None,
+                                }
+                            }
+                            if !s.is_empty() {
+                                ranges.push(s.to_ascii_lowercase().into());
+                            }
+                        }
+                        if ranges.is_empty() {
+                            return None;
+                        }
+                        Pseudo::Lang(ranges)
+                    }
                     _ => Pseudo::Never,
                 };
                 comp.pseudos.push(p);
@@ -423,6 +507,7 @@ fn compound_specificity(c: &Compound) -> u32 {
             Pseudo::Not(l) | Pseudo::Is(l) => s += l.iter().map(|x| x.specificity).max().unwrap_or(0),
             Pseudo::Has(l) => s += l.iter().map(|x| x.1.specificity).max().unwrap_or(0),
             Pseudo::Where(_) => {}
+            Pseudo::Host(Some(l)) | Pseudo::HostContext(l) => s += (1 << 8) + l.iter().map(|x| x.specificity).max().unwrap_or(0),
             _ => s += 1 << 8,
         }
     }
@@ -432,15 +517,20 @@ fn compound_specificity(c: &Compound) -> u32 {
 fn compound_dynamic(c: &Compound) -> bool {
     c.pseudos.iter().any(|p| match p {
         Pseudo::Hover | Pseudo::Active | Pseudo::Focus | Pseudo::FocusWithin => true,
-        Pseudo::Not(l) | Pseudo::Is(l) | Pseudo::Where(l) => l.iter().any(|s| s.dynamic),
+        Pseudo::Not(l) | Pseudo::Is(l) | Pseudo::Where(l) | Pseudo::Host(Some(l)) | Pseudo::HostContext(l) => l.iter().any(|s| s.dynamic),
         Pseudo::Has(l) => l.iter().any(|s| s.1.dynamic),
         _ => false,
     })
 }
 
+/// Does this compound contain `:host` or `:host-context()`?
+pub fn compound_is_host(c: &Compound) -> bool {
+    c.pseudos.iter().any(|p| matches!(p, Pseudo::Host(_) | Pseudo::HostContext(_)))
+}
+
 /// Parse one complex selector (no top-level commas).
 pub fn parse_complex(toks: &[Tok], parent: Option<&[Selector]>) -> Option<Selector> {
-    let mut p = P { t: toks, i: 0, parent, used_amp: false };
+    let mut p = P { t: toks, i: 0, parent, used_amp: false, shadow_pe: None };
     let mut compounds: Vec<Compound> = Vec::new(); // left to right
     let mut combs: Vec<Combinator> = Vec::new();
     let mut pe = PseudoElement::None;
@@ -503,6 +593,18 @@ pub fn parse_complex(toks: &[Tok], parent: Option<&[Selector]>) -> Option<Select
     if compounds.is_empty() {
         return None;
     }
+    // `::slotted(x)` / `::part(x)`: the subject is an element in another tree, joined to the
+    // compound the pseudo-element was written on (written alone, that compound is `*`)
+    let mut shadow_spec = 0;
+    if let Some((c, comb)) = p.shadow_pe.take() {
+        if pe != PseudoElement::Other {
+            return None; // `::slotted(x)::before` and the like
+        }
+        pe = PseudoElement::None;
+        compounds.push(c);
+        combs.push(comb);
+        shadow_spec = 1;
+    }
     // Nested rule without `&`: implicitly descends from the parent rule's subject.
     if let Some(parent) = parent {
         if !p.used_amp || leading.is_some() {
@@ -513,7 +615,8 @@ pub fn parse_complex(toks: &[Tok], parent: Option<&[Selector]>) -> Option<Select
         }
     }
     let specificity = compounds.iter().map(compound_specificity).sum::<u32>()
-        + if matches!(pe, PseudoElement::Before | PseudoElement::After | PseudoElement::Other) { 1 } else { 0 };
+        + if matches!(pe, PseudoElement::Before | PseudoElement::After | PseudoElement::Backdrop | PseudoElement::Other) { 1 } else { 0 }
+        + shadow_spec;
     let dynamic = compounds.iter().any(compound_dynamic);
     compounds.reverse();
     combs.reverse();
@@ -633,6 +736,7 @@ fn match_pseudo(p: &Pseudo, node: NodeId, ctx: &MatchCtx) -> bool {
         Pseudo::Disabled => is_form_control(doc.tag(node)) && doc.attr(node, a::DISABLED).is_some(),
         Pseudo::Enabled => is_form_control(doc.tag(node)) && doc.attr(node, a::DISABLED).is_none(),
         Pseudo::Target => ctx.target == node,
+        Pseudo::Modal => doc.is_modal(node),
         Pseudo::Not(list) => !list.iter().any(|s| matches(s, node, ctx)),
         Pseudo::Is(list) | Pseudo::Where(list) => list.iter().any(|s| matches(s, node, ctx)),
         Pseudo::Has(list) => list.iter().any(|(comb, s)| match comb {
@@ -652,10 +756,90 @@ fn match_pseudo(p: &Pseudo, node: NodeId, ctx: &MatchCtx) -> bool {
                 }
                 false
             }
+            Combinator::Slot | Combinator::Part => false,
         }),
+        Pseudo::Host(None) => doc.shadow.root_of.contains_key(&node),
+        Pseudo::Host(Some(list)) => doc.shadow.root_of.contains_key(&node) && list.iter().any(|s| matches(s, node, ctx)),
+        Pseudo::HostContext(list) => {
+            if !doc.shadow.root_of.contains_key(&node) {
+                return false;
+            }
+            std::iter::once(node)
+                .chain(doc.composed_ancestors(node))
+                .any(|n| doc.is_element(n) && !doc.is_shadow_root(n) && list.iter().any(|s| matches(s, n, ctx)))
+        }
+        Pseudo::Defined => !doc.is_undefined_custom(node),
+        Pseudo::Dir(rtl) => is_rtl(doc, node) == *rtl,
+        Pseudo::Lang(ranges) => {
+            match std::iter::once(node).chain(doc.composed_ancestors(node)).find_map(|n| doc.attr(n, a::LANG)) {
+                Some(l) => {
+                    let l = l.trim().to_ascii_lowercase();
+                    !l.is_empty() && ranges.iter().any(|r| lang_matches(&l, r))
+                }
+                None => false,
+            }
+        }
         Pseudo::Always => true,
         Pseudo::Never => false,
     }
+}
+
+/// Extended filtering of a language tag by a range (both lowercase): `en` matches `en` and
+/// `en-gb`; `*` matches any tag; a `*` subtag in the range matches any one subtag.
+fn lang_matches(tag: &str, range: &str) -> bool {
+    if range == "*" {
+        return true;
+    }
+    let mut t = tag.split('-');
+    for want in range.split('-') {
+        match t.next() {
+            Some(have) if want == "*" || have == want => {}
+            _ => return false,
+        }
+    }
+    true
+}
+
+/// Directionality of an element: the nearest `dir` attribute (`auto` and `<bdi>`: the first
+/// strong character of the text), else left to right.
+fn is_rtl(doc: &Document, node: NodeId) -> bool {
+    // (composed ancestors are bounded by the number of nodes)
+    for n in std::iter::once(node).chain(doc.composed_ancestors(node)) {
+        if doc.is_element(n) {
+            let dir = doc.attr(n, a::DIR).map(|d| d.trim().to_ascii_lowercase());
+            match dir.as_deref() {
+                Some("rtl") => return true,
+                Some("ltr") => return false,
+                Some("auto") => return first_strong_rtl(doc, n),
+                _ if dir.is_none() && doc.tag(n).as_str() == "bdi" => return first_strong_rtl(doc, n),
+                _ => {}
+            }
+        }
+    }
+    false
+}
+
+/// Is the first strong character of `n`'s text right-to-left? Text nodes are read in order
+/// without copying, and the search gives up (left to right) after 256 characters.
+fn first_strong_rtl(doc: &Document, n: NodeId) -> bool {
+    let mut seen = 0;
+    for t in doc.descendants(n) {
+        let Some(text) = doc.text(t) else { continue };
+        for c in text.chars() {
+            let u = c as u32;
+            if (0x0590..=0x08FF).contains(&u) || (0xFB1D..=0xFDFF).contains(&u) || (0xFE70..=0xFEFF).contains(&u) {
+                return true;
+            }
+            if c.is_alphabetic() {
+                return false;
+            }
+            seen += 1;
+            if seen >= 256 {
+                return false;
+            }
+        }
+    }
+    false
 }
 
 fn match_compound(c: &Compound, node: NodeId, ctx: &MatchCtx) -> bool {
@@ -701,20 +885,37 @@ fn match_from(sel: &Selector, i: usize, node: NodeId, scope: NodeId, ctx: &Match
         return true;
     }
     let doc = ctx.doc;
+    // Seen from inside a shadow tree, the host is the parent of the tree's top: only a `:host`
+    // compound can match it there; other compounds never match the host or the root.
+    let host_next = compound_is_host(&sel.compounds[i + 1]);
     match sel.combs[i] {
         Combinator::Child => {
             let p = doc.parent(node);
-            p != NO_NODE && p != scope && doc.is_element(p) && match_from(sel, i + 1, p, scope, ctx)
+            if p != NO_NODE && doc.is_shadow_root(p) {
+                return host_next && match_from(sel, i + 1, doc.shadow_host(p), scope, ctx);
+            }
+            p != NO_NODE && p != scope && doc.is_element(p) && !host_next && match_from(sel, i + 1, p, scope, ctx)
         }
         Combinator::Descendant => {
             let mut p = doc.parent(node);
             while p != NO_NODE && p != scope && doc.is_element(p) {
-                if match_from(sel, i + 1, p, scope, ctx) {
+                if doc.is_shadow_root(p) {
+                    return host_next && match_from(sel, i + 1, doc.shadow_host(p), scope, ctx);
+                }
+                if !host_next && match_from(sel, i + 1, p, scope, ctx) {
                     return true;
                 }
                 p = doc.parent(p);
             }
             false
+        }
+        Combinator::Slot => {
+            let s = doc.assigned_slot(node);
+            s != NO_NODE && match_from(sel, i + 1, s, scope, ctx)
+        }
+        Combinator::Part => {
+            let h = doc.shadow_host(doc.scope_of(node));
+            h != NO_NODE && match_from(sel, i + 1, h, scope, ctx)
         }
         Combinator::NextSibling => {
             let s = doc.prev_element(node);

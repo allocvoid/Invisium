@@ -7,7 +7,7 @@ use crate::page::workers::{WorkerId, WorkerRequest};
 use crate::page::FetchResult;
 use crate::script::StopHandle;
 use crate::worker::{WorkerError, WorkerScope};
-use invisium_js::CloneData;
+use crate::worker::CloneData;
 use std::collections::HashMap;
 use std::sync::mpsc::{channel, Receiver, RecvTimeoutError, Sender};
 use std::time::{Duration, Instant};

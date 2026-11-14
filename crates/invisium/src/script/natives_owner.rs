@@ -119,9 +119,10 @@ fn n_worker_post(rt: &mut Runtime, cx: &Cx, args: &[Value]) -> NRes {
         None => super::natives_clone::CLONE_LIMIT,
     };
     let chan = super::natives_clone::Channel { worker: id, to_worker: true };
-    match super::natives_clone::clone_out(rt, cx, arg(args, 1), arg(args, 2), tok, chan, limit) {
-        Ok((d, keys)) => {
-            cx.st.borrow_mut().page.worker_post(id, d, keys);
+    match super::natives_clone::clone_out(rt, cx, arg(args, 1), arg(args, 2), tok, chan, limit, 0) {
+        Ok(d) => {
+            let key = cx.st.borrow().clone.ports.key;
+            cx.st.borrow_mut().page.worker_post(id, d, key);
             Ok(Value::Null)
         }
         Err((name, text)) => Ok(err_pair(rt, name, &text)),

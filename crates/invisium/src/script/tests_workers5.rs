@@ -123,6 +123,37 @@ fn transfer_lists_that_cannot_be_honoured_detach_nothing() {
     assert_eq!(t.log, vec!["log: DataCloneError 65536", "log: DataCloneError 8", "log: DataCloneError 8"]);
 }
 
+#[test]
+fn the_same_buffer_twice_in_a_transfer_list_detaches_nothing() {
+    let t = T::new(&page(
+        "var w = new Worker('w.js'), a = new ArrayBuffer(8), b = new ArrayBuffer(16);
+         try { w.postMessage({ a: a, b: b }, [b, a, a]); console.log('sent'); } catch (e) { console.log(e.name, a.byteLength, b.byteLength); }
+         try { w.postMessage(a, { transfer: [a, a] }); console.log('sent'); } catch (e) { console.log(e.name, a.byteLength); }
+         w.postMessage(a, [a]); console.log('then sent', a.byteLength);",
+    ));
+    assert_eq!(t.log, vec!["log: DataCloneError 8 16", "log: DataCloneError 8", "log: then sent 0"]);
+}
+
+#[test]
+fn many_large_blobs_are_refused_before_the_one_over_the_bound_is_copied() {
+    use crate::script::natives_clone::{CLONE_LIMIT, COPIED};
+    const MIB130: usize = 130 << 20;
+    COPIED.with(|c| c.set(0));
+    // four Blobs of 130 MiB (one buffer underneath, to keep the test small) make 520 MiB,
+    // over the 512 MiB a clone's stand-ins may hold
+    let t = T::new(&page(
+        "var w = new Worker('w.js'), big = new ArrayBuffer(130 * 1024 * 1024), bs = [];
+         for (var i = 0; i < 4; i++) { var b = new Blob([]); b._buf = big; bs.push(b); }
+         try { w.postMessage(bs); console.log('sent'); } catch (e) { console.log(e.name, e.message); }
+         w.postMessage(new Blob(['small'])); console.log('next sent');",
+    ));
+    assert_eq!(t.log, vec![format!("log: RangeError The value is too large to clone (over {CLONE_LIMIT} bytes)."), "log: next sent".to_string()]);
+    // The three Blobs that fit were copied into stand-ins (390 MiB, needed to send them);
+    // the fourth was refused on its length alone, so the refusal cost no copy of it (before,
+    // its 130 MiB were copied and then thrown away). Then the small one.
+    assert_eq!(COPIED.with(|c| c.get()), 3 * MIB130 + 5);
+}
+
 /// Runs `src` in a worker on its own thread, raises its stop handle after 100 ms and
 /// returns how long the scope took to come back from then.
 fn time_to_stop(src: &str) -> Duration {

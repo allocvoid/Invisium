@@ -9,9 +9,12 @@ mod build;
 mod flex;
 mod grid;
 mod inline;
+mod overflow;
 mod table;
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod tests_overflow;
 
 use crate::atom::a;
 use crate::dom::{Document, NodeId};
@@ -143,11 +146,16 @@ pub struct LayoutTree {
     pub glyph_base: u32,
     pub gen_text: Vec<String>,
     pub root: BoxId,
-    /// Extent of the laid-out document (scrollable area).
+    /// Extent of the laid-out document: the viewport's scrollable overflow (overflow.rs).
     pub width: f32,
     pub height: f32,
     /// `position: sticky` boxes with the position layout gave them, parents before children.
     pub sticky: Vec<StickyBox>,
+    /// Scrollable overflow size of every clipping box, measured from its padding box.
+    pub scroll_sizes: HashMap<BoxId, (f32, f32)>,
+    /// Whether the user may scroll the viewport on each axis (`overflow` of the root, or of the
+    /// body when the root's is `visible`, is not hidden or clip). Scripts may scroll it anyway.
+    pub user_scroll: (bool, bool),
 }
 
 /// A `position: sticky` box and where it sits when nothing makes it stick.
@@ -160,7 +168,7 @@ pub struct StickyBox {
 
 impl LayoutTree {
     pub fn empty() -> LayoutTree {
-        LayoutTree { boxes: Vec::new(), fragments: Vec::new(), glyphs: Vec::new(), glyph_base: 0, gen_text: Vec::new(), root: NO_BOX, width: 0.0, height: 0.0, sticky: Vec::new() }
+        LayoutTree { boxes: Vec::new(), fragments: Vec::new(), glyphs: Vec::new(), glyph_base: 0, gen_text: Vec::new(), root: NO_BOX, width: 0.0, height: 0.0, sticky: Vec::new(), scroll_sizes: HashMap::new(), user_scroll: (true, true) }
     }
 
     pub fn children(&self, id: BoxId) -> BoxChildren<'_> {
@@ -688,14 +696,19 @@ impl<'a> Layout<'a> {
             mn = mn.min(m);
             mx = mx.min(m);
         }
+        // A picture whose width or max-width is a percentage can be squeezed to nothing: its
+        // min-content contribution is zero (CSS Sizing 3, compressible replaced elements), but
+        // still no less than its min-width (applied below). `Size::Calc` only exists for a
+        // calc() that contains a percentage; one of plain lengths is folded to `Size::Px`.
+        // Clipping (`overflow`) does not change a box's contribution, only the automatic minimum
+        // size of a flex or grid item, which flex.rs and grid.rs apply themselves.
+        if self.bx(id).kind == BoxKind::Replaced && (matches!(st.width, Size::Pct(_) | Size::Calc(_)) || matches!(st.max_width, Size::Pct(_) | Size::Calc(_))) {
+            mn = 0.0;
+        }
         if let Size::Px(m) = st.min_width {
             let m = Self::content_size(&st, m, e.pb_w());
             mn = mn.max(m);
             mx = mx.max(m);
-        }
-        // scrollable / clipped boxes can shrink below their content
-        if st.overflow_x != Overflow::Visible && self.bx(id).kind != BoxKind::Replaced {
-            mn = 0.0;
         }
         (mn + extra, mx.max(mn) + extra)
     }
@@ -1253,6 +1266,11 @@ impl<'a> Layout<'a> {
                 // containing block rectangle, relative to the cb box origin (or the viewport)
                 let (cbx, cby, cbw, cbh) = if fixed {
                     (0.0, 0.0, self.vw, self.vh)
+                } else if cb == self.tree.root && self.bx(cb).flags & F_POSITIONED == 0 {
+                    // no positioned ancestor: the initial containing block, the viewport-sized
+                    // rectangle at the document origin (not the root element's box)
+                    let b = self.bx(cb);
+                    (-b.x, -b.y, self.vw, self.vh)
                 } else {
                     let b = self.bx(cb);
                     let bs = self.styles.style(b.style);
@@ -1362,31 +1380,6 @@ impl<'a> Layout<'a> {
         (x, y)
     }
 
-    /// Compute the scrollable extent of the document.
-    fn extent(&self, id: BoxId, ox: f32, oy: f32, max: &mut (f32, f32)) {
-        let b = self.bx(id);
-        if b.flags & F_FIXED != 0 {
-            return;
-        }
-        let x = ox + b.x;
-        let y = oy + b.y;
-        if !matches!(b.kind, BoxKind::Inline | BoxKind::Text | BoxKind::Break) {
-            let st = self.styles.style(b.style);
-            if st.display != Display::None && (b.w > 0.0 || b.h > 0.0) {
-                max.0 = max.0.max(x + b.w);
-                max.1 = max.1.max(y + b.h + b.margin[2].max(0.0));
-            }
-            if b.flags & F_CLIP != 0 && id != self.tree.root {
-                return;
-            }
-        }
-        let mut c = b.first_child;
-        while c != NO_BOX {
-            self.extent(c, x, y, max);
-            c = self.bx(c).next;
-        }
-    }
-
     /// Drop fragments orphaned by re-layout so the final tree holds only live ones.
     fn compact_fragments(&mut self) {
         let mut out: Vec<Fragment> = Vec::with_capacity(self.tree.fragments.len() / 2 + 16);
@@ -1434,11 +1427,8 @@ pub fn layout_document(input: LayoutInput) -> LayoutTree {
     }
     let (rx, ry) = (l.bx(root).x, l.bx(root).y);
     l.positioned_pass(root, root, 0.0, 0.0, rx, ry);
-    let mut max = (vw, 0.0f32);
-    l.extent(root, 0.0, 0.0, &mut max);
     l.compact_fragments();
-    l.tree.width = max.0;
-    l.tree.height = max.1;
+    overflow::compute(&mut l.tree, l.styles, l.doc, vw);
     l.tree.boxes.shrink_to_fit();
     l.tree.glyph_base = l.tree.glyphs.len() as u32;
     for (i, b) in l.tree.boxes.iter().enumerate() {
@@ -1492,6 +1482,27 @@ impl LayoutTree {
         let mut seq = 0u32;
         self.hit(styles, self.root, 0.0, 0.0, px, py, scroll_x, scroll_y, 0, &mut seq, &mut best, false);
         best.map(|b| b.2)
+    }
+
+    /// Hit-test only the subtree of `root` (a modal dialog, which sits in the top layer: its
+    /// ancestors do not move or clip it). A point outside it lands on `root` itself (the backdrop).
+    pub fn hit_test_within(&self, styles: &StyleStore, root: BoxId, px: f32, py: f32, scroll_x: f32, scroll_y: f32) -> BoxId {
+        let Some(rb) = self.boxes.get(root as usize) else { return NO_BOX };
+        let (mut ox, mut oy) = if rb.parent == NO_BOX { (0.0, 0.0) } else { self.abs_pos(rb.parent) };
+        let mut anc_fixed = false;
+        let mut a = rb.parent;
+        while a != NO_BOX {
+            anc_fixed |= self.boxes[a as usize].flags & F_FIXED != 0;
+            a = self.boxes[a as usize].parent;
+        }
+        if anc_fixed {
+            ox += scroll_x;
+            oy += scroll_y;
+        }
+        let mut best: Option<(i32, u32, BoxId)> = None;
+        let mut seq = 0u32;
+        self.hit(styles, root, ox, oy, px, py, scroll_x, scroll_y, 0, &mut seq, &mut best, anc_fixed);
+        best.map_or(root, |b| b.2)
     }
 
     #[allow(clippy::too_many_arguments)]

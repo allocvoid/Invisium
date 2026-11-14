@@ -165,7 +165,7 @@ impl Parser<'_> {
             Esc::Char(c) => self.add(Node::Char(c), false),
             Esc::Set(mut set) => {
                 set.normalize();
-                self.add_class(set, false)
+                self.add_class(set, false)?
             }
         };
         Ok((node, true))
@@ -330,7 +330,7 @@ impl Parser<'_> {
                 }
             }
         }
-        Ok(self.add_class(set.finish(), negate))
+        self.add_class(set.finish(), negate)
     }
 
     fn class_atom(&mut self) -> Result<Esc, SyntaxError> {

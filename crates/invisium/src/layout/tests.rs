@@ -296,6 +296,7 @@ fn paints_a_display_list() {
             form_values: &forms,
             focus: NO_NODE,
             caret_on: false,
+            fields: None,
             viewport_w: 400.0,
             viewport_h: 600.0,
         },

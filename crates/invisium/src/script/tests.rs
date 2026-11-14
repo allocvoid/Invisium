@@ -357,7 +357,8 @@ fn form_values_events_and_submit() {
         </script>",
     );
     assert_eq!(t.errors(), Vec::<&String>::new(), "console: {:?}", t.log);
-    t.p.click(10.0, 10.0, false);
+    // (to the right of the text: the caret goes to the end)
+    t.p.click(190.0, 10.0, false);
     assert!(t.p.has_text_focus());
     t.p.text_input("!");
     let a = t.p.enter();
@@ -2335,7 +2336,7 @@ fn an_image_from_a_blob_address_can_be_drawn_on_a_canvas_once_loaded() {
         var other = new Image();
         other.onload = function () {
             ctx.drawImage(other, 2, 0);
-            console.log('other ' + Array.from(ctx.getImageData(2, 0, 2, 1).data).join(','));
+            try { ctx.getImageData(2, 0, 2, 1); console.log('other read'); } catch (e) { console.log('other ' + e.name); }
         };
         other.src = 'https://other.test/secret.png';
         </script>"#,
@@ -2344,7 +2345,8 @@ fn an_image_from_a_blob_address_can_be_drawn_on_a_canvas_once_loaded() {
     let reqs = t.p.take_requests();
     let blob = reqs.iter().find(|r| r.local.is_some()).expect("the blob image").url.clone();
     let px = vec![255, 0, 0, 255, 0, 255, 0, 255];
-    // what the embedder decoded: the page keeps the pixels of its own image, not another origin's
+    // what the embedder decoded: the page may read its own image; another origin's is drawn
+    // but taints the canvas
     t.p.image_pixels(&blob, 2, 1, px.clone());
     t.p.image_pixels("https://other.test/secret.png", 2, 1, px);
     answer_image(&mut t, &blob, Some((2.0, 1.0)));
@@ -2353,7 +2355,7 @@ fn an_image_from_a_blob_address_can_be_drawn_on_a_canvas_once_loaded() {
     assert_eq!(t.errors(), Vec::<&String>::new(), "console: {:?}", t.log);
     let logs = t.logs();
     assert!(logs.contains(&"drawn 255,0,0,255,0,255,0,255"), "{logs:?}");
-    assert!(logs.contains(&"other 0,0,0,0,0,0,0,0"), "{logs:?}");
+    assert!(logs.contains(&"other SecurityError"), "{logs:?}");
 }
 
 #[test]

@@ -7,6 +7,8 @@
 //! `--settle MS` is how long timers may keep running once the network is quiet (default 1500),
 //! `--js` runs the page's scripts, `--console` prints what they log, `--eval <code>` runs
 //! one more script after the page has loaded (for diagnosing a page; implies nothing else).
+//! `--pointer "x,y d u d2 u w300"` moves and clicks, `--keys "t:text ctrl+shift+left ctrl+c"`
+//! then presses keys in the focused field (see `edit_keys.rs`).
 
 use crate::internal::{self, Info, Internal};
 use crate::loader::{self, NetEvent, Sink};
@@ -180,10 +182,8 @@ pub fn run(args: &[String]) -> i32 {
     let mut workers = new_pool(nav);
 
     // ── subresources and scripts ──
-    let mut outstanding = 0usize;
     let mut handles = Vec::new();
-    let (mut sheets, mut images, mut scripts, mut fetches, mut blocked, mut failed) = (0u32, 0u32, 0u32, 0u32, 0u32, 0u32);
-    let mut web_fonts = 0u32;
+    let mut counts = Counts::default();
     let mut console: Vec<invisium::script::ConsoleMessage> = Vec::new();
     // how long to keep running timers once the network is quiet (pages with intervals never settle)
     let mut settle_left = Duration::from_millis(arg_value(args, "--settle", 1500));
@@ -232,7 +232,7 @@ pub fn run(args: &[String]) -> i32 {
                     // (the old page's workers stop with their pool)
                     workers = new_pool(nav);
                     handles.clear();
-                    outstanding = 0;
+                    counts.outstanding = 0;
                     page = Page::new(&url, &html, loader::url_join(), viewport, cfg.clone());
                     page.set_cookie_access(loader::cookie_access(net.clone()));
                     page.set_fonts(fonts.clone());
@@ -243,10 +243,10 @@ pub fn run(args: &[String]) -> i32 {
             }
         }
         let new = loader::fetch_subresources(&net, &sink, 1, nav, &mut page, served_local);
-        outstanding += new.len();
+        counts.outstanding += new.len();
         handles.extend(new);
         let mut wait = deadline.saturating_duration_since(Instant::now());
-        if outstanding == 0 {
+        if counts.outstanding == 0 {
             // layout may reveal more (background images); stop when it asks for nothing new
             page.update(&mut fonts.borrow_mut());
             let more = loader::fetch_subresources(&net, &sink, 1, nav, &mut page, served_local);
@@ -276,11 +276,11 @@ pub fn run(args: &[String]) -> i32 {
                     _ => break,
                 }
             }
-            outstanding += more.len();
+            counts.outstanding += more.len();
             handles.extend(more);
         }
         if wait.is_zero() {
-            eprintln!("timed out with {outstanding} resources still loading");
+            eprintln!("timed out with {} resources still loading", counts.outstanding);
             break;
         }
         // wake for the next timer even if no network result arrives
@@ -292,141 +292,18 @@ pub fn run(args: &[String]) -> i32 {
         if scripting && page.wants_frame() {
             wait = wait.min(Duration::from_millis(16));
         }
-        let mut count_failure = |e: &invisium_net::NetError| {
-            if loader::is_blocked(e) {
-                blocked += 1;
-            } else {
-                failed += 1;
-            }
-        };
         match rx.recv_timeout(wait) {
             Ok(ev) if event_nav(&ev) != nav => {} // belongs to a page that has been left
-            Ok(NetEvent::Sheet { page: pid, req, result, .. }) => {
-                let Some(page) = page.page_by_id(pid) else { continue };
-                outstanding = outstanding.saturating_sub(1);
-                match result {
-                    Ok(resp) if resp.status < 400 => {
-                        sheets += 1;
-                        page.stylesheet_loaded(req, &invisium::page::decode_text(&resp.body, resp.charset.as_deref()));
-                    }
-                    Ok(_) => {
-                        failed += 1;
-                        page.resource_failed(req);
-                    }
-                    Err(e) => {
-                        count_failure(&e);
-                        page.resource_failed(req);
-                    }
-                }
-            }
-            Ok(NetEvent::Script { page: pid, req, result, .. }) => {
-                let Some(page) = page.page_by_id(pid) else { continue };
-                outstanding = outstanding.saturating_sub(1);
-                match result {
-                    Ok(resp) if resp.status < 400 => {
-                        scripts += 1;
-                        let mut source = invisium::page::decode_text(&resp.body, resp.charset.as_deref());
-                        if let Some((find, with)) = &patch {
-                            if source.contains(find.as_str()) {
-                                eprintln!("patched a script ({} bytes)", source.len());
-                                source = source.replace(find.as_str(), with);
-                            }
-                        }
-                        page.script_loaded(req, &source);
-                    }
-                    Ok(_) => {
-                        failed += 1;
-                        page.resource_failed(req);
-                    }
-                    Err(e) => {
-                        count_failure(&e);
-                        page.resource_failed(req);
-                    }
-                }
-            }
-            Ok(NetEvent::Fetch { page: pid, id, result, .. }) => {
-                let Some(page) = page.page_by_id(pid) else { continue };
-                outstanding = outstanding.saturating_sub(1);
-                if let Err(e) = &result {
-                    count_failure(e);
-                } else {
-                    fetches += 1;
-                }
-                page.fetch_done(id, loader::fetch_result(result));
-            }
-            Ok(NetEvent::Socket { page: pid, id, event, .. }) => {
-                let Some(page) = page.page_by_id(pid) else { continue };
-                page.socket_event(id, loader::socket_event(event));
-            }
-            Ok(NetEvent::Image { page: pid, url, result, .. }) => {
-                let Some(page) = page.page_by_id(pid) else { continue };
-                // a page's own image (`blob:`) was only decoded: no request was counted for it
-                if !loader::is_object_address(&url) {
-                    outstanding = outstanding.saturating_sub(1);
-                }
-                match result {
-                    Ok(img) => {
-                        images += 1;
-                        let id = renderer.create_image(img.width, img.height, &img.rgba);
-                        loader::image_arrived(page, &url, img, id);
-                    }
-                    Err(e) => {
-                        count_failure(&e);
-                        page.image_failed(&url);
-                    }
-                }
-            }
-            Ok(NetEvent::Font { page: pid, req, result, .. }) => {
-                let Some(page) = page.page_by_id(pid) else { continue };
-                outstanding = outstanding.saturating_sub(1);
-                match result {
-                    Ok(resp) if resp.status < 400 => {
-                        if page.font_loaded(req, &resp.body, &mut fonts.borrow_mut()) {
-                            web_fonts += 1;
-                        }
-                    }
-                    Ok(_) => {
-                        failed += 1;
-                        page.resource_failed(req);
-                    }
-                    Err(e) => {
-                        count_failure(&e);
-                        page.resource_failed(req);
-                    }
-                }
-            }
-            Ok(NetEvent::Frame { page: pid, node, result, .. }) => {
-                outstanding = outstanding.saturating_sub(1);
-                let Some(owner) = page.page_by_id(pid) else { continue };
-                match result {
-                    Ok(resp) => {
-                        let html = loader::document_html(&resp);
-                        owner.frame_loaded(node, resp.url.as_str(), &html, resp.served_local);
-                    }
-                    Err(e) => {
-                        count_failure(&e);
-                        owner.frame_failed(node);
-                    }
-                }
-            }
-            // not asked for here (see `load_document`): nothing is ever saved in screenshot mode
-            Ok(NetEvent::Document { .. }) | Ok(NetEvent::Download { .. }) => {}
-            // what the workers said is handed over at the top of the loop
-            Ok(NetEvent::Workers { .. }) => {}
+            Ok(ev) => counts.take(ev, &mut page, &mut |w, h, px| renderer.create_image(w, h, px), &fonts, &patch),
             Err(mpsc::RecvTimeoutError::Timeout) => {} // a timer is due, or the deadline passed (checked above)
             Err(mpsc::RecvTimeoutError::Disconnected) => break,
         }
     }
-    drop(handles);
-    // the workers stop now; their threads get a moment to end before the process does
-    if workers.live() > 0 {
-        eprintln!("{} worker(s) were still running when the run ended and were stopped (--settle <ms> waits longer)", workers.live());
-    }
-    drop(workers);
-    let until = Instant::now() + Duration::from_millis(500);
-    while crate::workers::LIVE_THREADS.load(std::sync::atomic::Ordering::SeqCst) > 0 && Instant::now() < until {
-        std::thread::sleep(Duration::from_millis(2));
-    }
+    // What follows (`--scroll`, `--pointer`) acts on the loaded page the way a user would. The
+    // page keeps running meanwhile as it would on screen: its workers keep running and hear what
+    // it posts, and what it fetches arrives (so the answer to a click can come back).
+    let mut live = Live { workers, handles, counts, served_local, nav };
+    let env = Env { net: &net, sink: &sink, rx: &rx, fonts: &fonts, patch: &patch, scripting, started };
     if let (true, Some(code)) = (scripting, pre.as_ref()) {
         page.update(&mut fonts.borrow_mut());
         page.eval(code);
@@ -447,14 +324,8 @@ pub fn run(args: &[String]) -> i32 {
         page.update(&mut fonts.borrow_mut());
         if scripting {
             // scroll listeners and the animations they start get a second to run
-            let until = Instant::now() + Duration::from_millis(arg_value(args, "--after", 1000));
-            while Instant::now() < until {
-                page.pump(now_ms(Instant::now()));
-                page.frame(now_ms(Instant::now()));
-                page.update(&mut fonts.borrow_mut());
-                std::thread::sleep(Duration::from_millis(16));
-            }
-            console.extend(page.take_console());
+            let pause = Duration::from_millis(arg_value(args, "--after", 1000));
+            live.run_for(pause, &mut page, &env, &mut |w, h, px| renderer.create_image(w, h, px), &mut console);
             page.update(&mut fonts.borrow_mut());
         }
     }
@@ -467,6 +338,10 @@ pub fn run(args: &[String]) -> i32 {
             let mut pause = 50;
             if step == "d" {
                 page.press(at.0, at.1, invisium::page::PointerButton::Primary);
+            } else if let Some(n) = step.strip_prefix('d').and_then(|n| n.parse::<u8>().ok()) {
+                // `d2`, `d3`: the second or third press of a double or triple click
+                page.set_click_count(n);
+                page.press(at.0, at.1, invisium::page::PointerButton::Primary);
             } else if step == "u" {
                 page.release(at.0, at.1, invisium::page::PointerButton::Primary, false);
             } else if let Some(ms) = step.strip_prefix('w').and_then(|n| n.parse::<u64>().ok()) {
@@ -475,17 +350,22 @@ pub fn run(args: &[String]) -> i32 {
                 at = (x.parse().unwrap_or(0.0), y.parse().unwrap_or(0.0));
                 page.mouse_move(at.0, at.1);
             }
-            let until = Instant::now() + Duration::from_millis(pause);
-            while Instant::now() < until {
-                page.pump(now_ms(Instant::now()));
-                page.frame(now_ms(Instant::now()));
-                page.update(&mut fonts.borrow_mut());
-                std::thread::sleep(Duration::from_millis(16));
-            }
+            live.run_for(Duration::from_millis(pause), &mut page, &env, &mut |w, h, px| renderer.create_image(w, h, px), &mut console);
         }
+        page.update(&mut fonts.borrow_mut());
+    }
+    // `--keys "<keys>"` (the language of `edit_keys.rs`): keys and text for the field that has
+    // the keyboard, after any --pointer steps; the clipboard is one in memory.
+    if let Some(spec) = args.iter().position(|a| a == "--keys").and_then(|i| args.get(i + 1)) {
+        let mut clip: Option<String> = None;
+        crate::edit_keys::play_on_page(&mut page, spec, &mut clip, &mut |page| {
+            live.run_for(Duration::from_millis(50), page, &env, &mut |w, h, px| renderer.create_image(w, h, px), &mut console);
+        });
         console.extend(page.take_console());
         page.update(&mut fonts.borrow_mut());
     }
+    // the workers stop now; their threads get a moment to end before the process does
+    let counts = live.finish();
     // the diagnostic script sees the page as it will be drawn (after any scrolling)
     if let (true, Some(code)) = (scripting, eval.as_ref()) {
         page.update(&mut fonts.borrow_mut());
@@ -534,9 +414,10 @@ pub fn run(args: &[String]) -> i32 {
         let m = page.memory();
         let g = renderer.stats();
         let n = net.stats();
+        let c = &counts;
         eprintln!("title: {}", page.title);
         eprintln!("url: {url}");
-        eprintln!("loaded in {} ms: {sheets} stylesheets, {images} images, {scripts} scripts, {fetches} script requests, {blocked} blocked, {failed} failed", started.elapsed().as_millis());
+        eprintln!("loaded in {} ms: {} stylesheets, {} images, {} scripts, {} script requests, {} blocked, {} failed", started.elapsed().as_millis(), c.sheets, c.images, c.scripts, c.fetches, c.blocked, c.failed);
         eprintln!("document: {} nodes, {} boxes, {} unique styles, height {:.0}px", m.nodes, m.boxes, m.unique_styles, doc_h);
         eprintln!(
             "memory: dom {} KB, styles {} KB, layout {} KB, display list {} KB ({} items)",
@@ -556,7 +437,7 @@ pub fn run(args: &[String]) -> i32 {
             g.last_frame_draw_calls
         );
         eprintln!("network: {} requests, {} blocked, {} KB received", n.requests, n.blocked, n.bytes_received / 1024);
-        eprintln!("web fonts: {web_fonts} loaded, {} KB", fonts.borrow().web_font_bytes() / 1024);
+        eprintln!("web fonts: {} loaded, {} KB", c.web_fonts, fonts.borrow().web_font_bytes() / 1024);
         let fs = FontSystem::face_stats();
         eprintln!(
             "font faces: {} in the process ({} web, {} dropped), web {} KB, files mapped {} KB",
@@ -614,4 +495,279 @@ pub fn run(args: &[String]) -> i32 {
     }
     println!("wrote {out}");
     0
+}
+
+/// What the network brought, for the `--dump` statistics.
+#[derive(Default)]
+struct Counts {
+    /// Requests asked for whose result has not come in.
+    outstanding: usize,
+    sheets: u32,
+    images: u32,
+    scripts: u32,
+    fetches: u32,
+    blocked: u32,
+    failed: u32,
+    web_fonts: u32,
+}
+
+impl Counts {
+    fn failure(&mut self, e: &invisium_net::NetError) {
+        if loader::is_blocked(e) {
+            self.blocked += 1;
+        } else {
+            self.failed += 1;
+        }
+    }
+
+    /// Hand one network result of the current navigation to the document that asked for it.
+    fn take(&mut self, ev: NetEvent, page: &mut Page, upload: &mut Upload, fonts: &FontsCell, patch: &Option<(String, String)>) {
+        match ev {
+            NetEvent::Sheet { page: pid, req, result, .. } => {
+                let Some(page) = page.page_by_id(pid) else { return };
+                self.outstanding = self.outstanding.saturating_sub(1);
+                match result {
+                    Ok(resp) if resp.status < 400 => {
+                        self.sheets += 1;
+                        page.stylesheet_loaded(req, &invisium::page::decode_text(&resp.body, resp.charset.as_deref()));
+                    }
+                    Ok(_) => {
+                        self.failed += 1;
+                        page.resource_failed(req);
+                    }
+                    Err(e) => {
+                        self.failure(&e);
+                        page.resource_failed(req);
+                    }
+                }
+            }
+            NetEvent::Script { page: pid, req, result, .. } => {
+                let Some(page) = page.page_by_id(pid) else { return };
+                self.outstanding = self.outstanding.saturating_sub(1);
+                match result {
+                    Ok(resp) if resp.status < 400 => {
+                        self.scripts += 1;
+                        let mut source = invisium::page::decode_text(&resp.body, resp.charset.as_deref());
+                        if let Some((find, with)) = patch {
+                            if source.contains(find.as_str()) {
+                                eprintln!("patched a script ({} bytes)", source.len());
+                                source = source.replace(find.as_str(), with);
+                            }
+                        }
+                        page.script_loaded(req, &source);
+                    }
+                    Ok(_) => {
+                        self.failed += 1;
+                        page.resource_failed(req);
+                    }
+                    Err(e) => {
+                        self.failure(&e);
+                        page.resource_failed(req);
+                    }
+                }
+            }
+            NetEvent::Fetch { page: pid, id, result, .. } => {
+                let Some(page) = page.page_by_id(pid) else { return };
+                self.outstanding = self.outstanding.saturating_sub(1);
+                if let Err(e) = &result {
+                    self.failure(e);
+                } else {
+                    self.fetches += 1;
+                }
+                page.fetch_done(id, loader::fetch_result(result));
+            }
+            NetEvent::Socket { page: pid, id, event, .. } => {
+                let Some(page) = page.page_by_id(pid) else { return };
+                page.socket_event(id, loader::socket_event(event));
+            }
+            NetEvent::Image { page: pid, url, result, .. } => {
+                let Some(page) = page.page_by_id(pid) else { return };
+                // a page's own image (`blob:`) was only decoded: no request was counted for it
+                if !loader::is_object_address(&url) {
+                    self.outstanding = self.outstanding.saturating_sub(1);
+                }
+                match result {
+                    Ok(img) => {
+                        self.images += 1;
+                        let id = upload(img.width, img.height, &img.rgba);
+                        loader::image_arrived(page, &url, img, id);
+                    }
+                    Err(e) => {
+                        self.failure(&e);
+                        page.image_failed(&url);
+                    }
+                }
+            }
+            NetEvent::Font { page: pid, req, result, .. } => {
+                let Some(page) = page.page_by_id(pid) else { return };
+                self.outstanding = self.outstanding.saturating_sub(1);
+                match result {
+                    Ok(resp) if resp.status < 400 => {
+                        if page.font_loaded(req, &resp.body, &mut fonts.borrow_mut()) {
+                            self.web_fonts += 1;
+                        }
+                    }
+                    Ok(_) => {
+                        self.failed += 1;
+                        page.resource_failed(req);
+                    }
+                    Err(e) => {
+                        self.failure(&e);
+                        page.resource_failed(req);
+                    }
+                }
+            }
+            NetEvent::Frame { page: pid, node, result, .. } => {
+                self.outstanding = self.outstanding.saturating_sub(1);
+                let Some(owner) = page.page_by_id(pid) else { return };
+                match result {
+                    Ok(resp) => {
+                        let html = loader::document_html(&resp);
+                        owner.frame_loaded(node, resp.url.as_str(), &html, resp.served_local);
+                    }
+                    Err(e) => {
+                        self.failure(&e);
+                        owner.frame_failed(node);
+                    }
+                }
+            }
+            // not asked for here (see `load_document`): nothing is ever saved in screenshot mode
+            NetEvent::Document { .. } | NetEvent::Download { .. } => {}
+            // what the workers said is handed over by `WorkerPool::deliver`
+            NetEvent::Workers { .. } => {}
+        }
+    }
+}
+
+type FontsCell = std::rc::Rc<std::cell::RefCell<FontSystem>>;
+/// Puts an image's pixels on the GPU: (width, height, RGBA) -> its id.
+type Upload<'a> = dyn FnMut(u32, u32, &[u8]) -> invisium::draw::ImageId + 'a;
+
+/// What the page's event loop needs from the run and does not change.
+struct Env<'a> {
+    net: &'a NetService,
+    sink: &'a Sink,
+    rx: &'a mpsc::Receiver<NetEvent>,
+    fonts: &'a FontsCell,
+    patch: &'a Option<(String, String)>,
+    scripting: bool,
+    started: Instant,
+}
+
+/// The loaded page's connections to the outside, kept open while the run acts on the page.
+struct Live {
+    workers: WorkerPool,
+    /// Requests in flight (dropping one cancels it).
+    handles: Vec<invisium_net::RequestHandle>,
+    counts: Counts,
+    served_local: bool,
+    nav: u64,
+}
+
+impl Live {
+    /// Let the page run for `pause` as it would on screen: what its workers said, timers, a frame
+    /// every 16 ms, its posts to workers, its new requests and the network results that are in.
+    fn run_for(&mut self, pause: Duration, page: &mut Page, env: &Env, upload: &mut Upload, console: &mut Vec<invisium::script::ConsoleMessage>) {
+        let until = Instant::now() + pause;
+        let now_ms = |t: Instant| t.duration_since(env.started).as_secs_f64() * 1000.0;
+        loop {
+            if env.scripting {
+                let d = self.workers.deliver(page);
+                console.extend(d.console);
+                for _ in 0..16 {
+                    if !page.pump(now_ms(Instant::now())) {
+                        break;
+                    }
+                }
+                page.frame(now_ms(Instant::now()));
+                console.extend(page.take_console());
+                self.workers.sync(page, self.served_local);
+                // the page is not left while the run acts on it
+                if page.take_action().is_some() {
+                    eprintln!("page asked to navigate or download; not followed while acting on it");
+                }
+            }
+            let new = loader::fetch_subresources(env.net, env.sink, 1, self.nav, page, self.served_local);
+            self.counts.outstanding += new.len();
+            self.handles.extend(new);
+            page.update(&mut env.fonts.borrow_mut());
+            let left = until.saturating_duration_since(Instant::now());
+            // wait for news for up to a frame, then take everything that is in
+            let mut wait = left.min(Duration::from_millis(16));
+            loop {
+                match env.rx.recv_timeout(wait) {
+                    Ok(ev) if event_nav(&ev) != self.nav => {}
+                    Ok(ev) => self.counts.take(ev, page, upload, env.fonts, env.patch),
+                    Err(_) => break,
+                }
+                wait = Duration::ZERO;
+            }
+            if left.is_zero() {
+                break;
+            }
+        }
+        console.extend(page.take_console());
+    }
+
+    /// Stop the workers; their threads get a moment to end before the process does.
+    fn finish(self) -> Counts {
+        drop(self.handles);
+        if self.workers.live() > 0 {
+            eprintln!("{} worker(s) were still running when the run ended and were stopped (--settle <ms> waits longer)", self.workers.live());
+        }
+        drop(self.workers);
+        let until = Instant::now() + Duration::from_millis(500);
+        while crate::workers::LIVE_THREADS.load(std::sync::atomic::Ordering::SeqCst) > 0 && Instant::now() < until {
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        self.counts
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // A page whose worker answers what a click posts, the way a game's engine answers a move.
+    const PAGE: &str = r#"<!doctype html><title>start</title><body style="margin:0">
+<div id="b" style="width:100px;height:100px"></div>
+<script>
+var src = 'onmessage = function (e) { postMessage("reply to " + e.data); };';
+var w = new Worker(URL.createObjectURL(new Blob([src], { type: 'text/javascript' })));
+w.onmessage = function (e) { document.title = e.data; };
+document.getElementById('b').addEventListener('click', function () { document.title = 'posted'; w.postMessage('move'); });
+</script></body>"#;
+
+    #[test]
+    fn a_click_after_loading_reaches_the_worker_and_its_answer_comes_back() {
+        let net = Arc::new(NetService::new(Settings::default().net_config()));
+        let (tx, rx) = mpsc::channel::<NetEvent>();
+        let tx = std::sync::Mutex::new(tx);
+        let sink: Sink = Arc::new(move |e| {
+            let _ = tx.lock().unwrap_or_else(|e| e.into_inner()).send(e);
+        });
+        let fonts: FontsCell = std::rc::Rc::new(std::cell::RefCell::new(FontSystem::new()));
+        let cfg = PageConfig { dark: false, load_images: false, scripting: true };
+        let mut page = Page::new("https://example.test/", PAGE, loader::url_join(), (400.0, 300.0), cfg);
+        page.set_fonts(fonts.clone());
+        let workers = WorkerPool::new(net.clone(), crate::workers::sink_wake(&sink, 1, 1), WorkerStops::default());
+        let mut live = Live { workers, handles: Vec::new(), counts: Counts::default(), served_local: false, nav: 1 };
+        let patch = None;
+        let env = Env { net: &net, sink: &sink, rx: &rx, fonts: &fonts, patch: &patch, scripting: true, started: Instant::now() };
+        let mut upload = |_: u32, _: u32, _: &[u8]| 0;
+        let mut console = Vec::new();
+        // the page loads and starts its worker
+        live.run_for(Duration::from_millis(200), &mut page, &env, &mut upload, &mut console);
+        assert_eq!(page.title, "start", "console: {console:?}");
+        // then the user clicks, and the run goes on as a user would wait
+        page.mouse_move(50.0, 50.0);
+        page.press(50.0, 50.0, invisium::page::PointerButton::Primary);
+        page.release(50.0, 50.0, invisium::page::PointerButton::Primary, false);
+        let until = Instant::now() + Duration::from_secs(10);
+        while page.title != "reply to move" && Instant::now() < until {
+            live.run_for(Duration::from_millis(20), &mut page, &env, &mut upload, &mut console);
+        }
+        assert_eq!(page.title, "reply to move", "console: {console:?}");
+        live.finish();
+    }
 }

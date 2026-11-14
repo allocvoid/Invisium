@@ -8,11 +8,12 @@
 //! address hears nothing.
 
 use super::blobs::{is_blob, TabShare};
-use super::Page;
+use super::frames::origin_of;
+use super::{Page, ResKind};
 use crate::dom::NodeId;
 use crate::paint::PaintImage;
 use std::cell::Cell;
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::rc::Rc;
 
 pub(crate) const PENDING: u8 = 1;
@@ -20,6 +21,23 @@ pub(crate) const LOADED: u8 = 2;
 pub(crate) const BROKEN: u8 = 3;
 /// Decoded pixels a page keeps for `drawImage`, all together.
 const PIXEL_BUDGET: usize = 64 << 20;
+/// Addresses one document asks for as CORS requests (`<img crossorigin>`).
+const MAX_CORS_URLS: usize = 4096;
+
+/// The decoded pixels of a picture (straight-alpha RGBA8, top row first) and whether the page
+/// may read them: `clean` is false for a picture of another origin fetched without that
+/// origin's permission (drawing it taints a 2D canvas, WebGL refuses it).
+pub(crate) struct Pic {
+    pub w: u32,
+    pub h: u32,
+    pub px: Vec<u8>,
+    pub clean: bool,
+}
+
+/// Is this an address of bytes the page made itself (`blob:`, `data:`)?
+pub(crate) fn is_own_address(url: &str) -> bool {
+    is_blob(url) || url.as_bytes().get(..5).is_some_and(|b| b.eq_ignore_ascii_case(b"data:"))
+}
 
 /// `error` events one element may hear per second; more wait for the next second (a page
 /// whose `onerror` sets another address that fails cannot make the browser spin).
@@ -55,11 +73,23 @@ pub(crate) struct ImgState {
     failed: HashMap<String, f64>,
     /// Decoded pixels of images the page may read, oldest first; their size, and the size of
     /// what the whole tab keeps (`TabShare::pixels`).
-    pixels: HashMap<String, Rc<(u32, u32, Vec<u8>)>>,
+    pixels: HashMap<String, Rc<Pic>>,
     order: VecDeque<String>,
     pixel_bytes: usize,
     tab_pixels: Rc<Cell<usize>>,
+    /// Addresses asked for as CORS requests (an element with `crossorigin` named them).
+    pub cors_urls: HashSet<String>,
+    /// The pixels of the document's live `ImageBitmap`s by id, what they hold, and what all
+    /// bitmaps of the tab hold (`TabShare::bitmaps`).
+    bitmaps: HashMap<u32, Rc<Pic>>,
+    next_bitmap: u32,
+    bitmap_bytes: usize,
+    tab_bitmaps: Rc<Cell<usize>>,
 }
+
+/// Pixels the `ImageBitmap`s of one tab may hold together, and how many it may have.
+pub(crate) const BITMAP_BUDGET: usize = 256 << 20;
+const MAX_BITMAPS: usize = 65_536;
 
 impl ImgState {
     /// Images whose pixels this document keeps (for tests).
@@ -73,12 +103,51 @@ impl ImgState {
         self.tab_pixels.set(self.tab_pixels.get().saturating_sub(self.pixel_bytes));
         self.tab_pixels = share.pixels.clone();
         self.tab_pixels.set(self.tab_pixels.get() + self.pixel_bytes);
+        self.tab_bitmaps.set(self.tab_bitmaps.get().saturating_sub(self.bitmap_bytes));
+        self.tab_bitmaps = share.bitmaps.clone();
+        self.tab_bitmaps.set(self.tab_bitmaps.get() + self.bitmap_bytes);
+    }
+
+    /// Keep the pixels of a new `ImageBitmap`; `None` if the tab's bitmaps hold too much.
+    pub fn add_bitmap(&mut self, pic: Pic) -> Option<u32> {
+        let n = pic.px.len();
+        if self.bitmaps.len() >= MAX_BITMAPS || self.tab_bitmaps.get() + n > BITMAP_BUDGET {
+            return None;
+        }
+        self.next_bitmap = self.next_bitmap.wrapping_add(1).max(1);
+        while self.bitmaps.contains_key(&self.next_bitmap) {
+            self.next_bitmap = self.next_bitmap.wrapping_add(1).max(1);
+        }
+        self.bitmap_bytes += n;
+        self.tab_bitmaps.set(self.tab_bitmaps.get() + n);
+        self.bitmaps.insert(self.next_bitmap, Rc::new(pic));
+        Some(self.next_bitmap)
+    }
+
+    /// The pixels of a live bitmap.
+    pub fn bitmap(&self, id: u32) -> Option<Rc<Pic>> {
+        self.bitmaps.get(&id).cloned()
+    }
+
+    /// A bitmap was closed or collected: its pixels go.
+    pub fn close_bitmap(&mut self, id: u32) {
+        if let Some(p) = self.bitmaps.remove(&id) {
+            self.bitmap_bytes -= p.px.len();
+            self.tab_bitmaps.set(self.tab_bitmaps.get().saturating_sub(p.px.len()));
+        }
+    }
+
+    /// Bytes this document's bitmaps hold (for tests).
+    #[cfg(test)]
+    pub fn bitmap_bytes(&self) -> usize {
+        self.bitmap_bytes
     }
 }
 
 impl Drop for ImgState {
     fn drop(&mut self) {
         self.tab_pixels.set(self.tab_pixels.get().saturating_sub(self.pixel_bytes));
+        self.tab_bitmaps.set(self.tab_bitmaps.get().saturating_sub(self.bitmap_bytes));
     }
 }
 
@@ -106,6 +175,11 @@ impl Page {
             return;
         }
         self.new_load(n, url.clone());
+        if retry {
+            // script set the address of a broken image again: a new attempt, now
+            self.img.failed.remove(&url);
+            self.requested_images.remove(&url);
+        }
         let now = self.clock_ms;
         match self.img.failed.get(&url) {
             Some(&t) if now - t < FAILED_FOR_MS && now >= t => {
@@ -123,11 +197,35 @@ impl Page {
             self.image_settled(n, None);
             return;
         }
+        // an element with `crossorigin` asks for another origin's picture as a CORS request
+        // (a new one if the address was only had without; that picture stays unreadable)
+        let cors = self.image_cors_mode(n).filter(|_| !is_own_address(&url) && self.doc_origin().is_none_or(|o| origin_of(&self.join, &url) != o));
+        let fresh = cors.is_some() && !self.img.cors_urls.contains(&url) && self.img.cors_urls.len() < MAX_CORS_URLS;
+        if fresh {
+            self.img.cors_urls.insert(url.clone());
+            self.requested_images.remove(&url);
+        }
         self.request_image(url.clone(), n);
-        // decoded before for another element (or an earlier `src`)
-        if let Some(img) = self.bg_images.get(&url).copied() {
+        if fresh {
+            if let (Some(mode), Some(r)) = (cors, self.requests.iter_mut().rev().find(|r| r.url == url && r.kind == ResKind::Image)) {
+                r.cors = Some(mode);
+            }
+        }
+        // decoded before for another element (or an earlier `src`); a CORS load waits for its
+        // own answer
+        if let Some(img) = self.bg_images.get(&url).copied().filter(|_| !fresh) {
             self.image_settled(n, Some((img.width, img.height)));
         }
+    }
+
+    /// The CORS mode an image element's `crossorigin` asks for: 0 = `anonymous` (and any other
+    /// value), 1 = `use-credentials`; `None` without the attribute.
+    fn image_cors_mode(&self, n: NodeId) -> Option<u8> {
+        if self.doc.tag(n) != crate::atom::a::IMG {
+            return None;
+        }
+        let v = self.doc.attr(n, crate::atom::Atom::new("crossorigin"))?;
+        Some(u8::from(v.trim().eq_ignore_ascii_case("use-credentials")))
     }
 
     /// Script gave image element `n` an address (or took it away): its load starts now, so
@@ -248,34 +346,84 @@ impl Page {
         told
     }
 
+    /// This document's origin, or `None` if it is opaque (a sandboxed frame, a `data:` or
+    /// other address without a host): then no address on the network is of its origin.
+    pub(crate) fn doc_origin(&self) -> Option<String> {
+        let o = self.origin();
+        (!self.blob.opaque && o != "null").then_some(o)
+    }
+
+    /// Do the embedder's scripts and canvases want decoded pixels at all? (Without scripting
+    /// nothing can read them; the embedder need not copy them.)
+    pub fn wants_image_pixels(&self) -> bool {
+        self.cfg.scripting
+    }
+
     /// The decoded pixels of an image (`width` x `height`, RGBA, top row first), for
-    /// `drawImage`. Only images whose bytes the page made itself (`blob:` and `data:`
-    /// addresses) are kept: reading another origin's image would read its data.
+    /// `drawImage`, patterns, textures and bitmaps, judged by its address alone: the page's
+    /// own bytes (`blob:`, `data:`) and its own origin may be read, other origins may not.
+    /// An embedder that knows where redirects led uses [`Page::image_pixels_from`].
     pub fn image_pixels(&mut self, url: &str, width: u32, height: u32, rgba: Vec<u8>) {
-        let own = is_blob(url) || url.as_bytes().get(..5).is_some_and(|b| b.eq_ignore_ascii_case(b"data:"));
-        if !own || rgba.len() != width as usize * height as usize * 4 || rgba.len() > PIXEL_BUDGET || self.img.pixels.contains_key(url) {
+        self.image_pixels_from(url, None, false, width, height, rgba);
+    }
+
+    /// The decoded pixels of the image at `url`, and how they were had: `final_url` is the
+    /// address the response came from after redirects (`None`: no redirect, or not fetched);
+    /// `cors` says the request was a CORS request the network stack let through (the server
+    /// allowed this document). The page may read the pixels if it made the bytes itself, if
+    /// the server allowed it, or if every address was of the document's own origin; other
+    /// pictures are kept too (they can be drawn), marked as not readable.
+    pub fn image_pixels_from(&mut self, url: &str, final_url: Option<&str>, cors: bool, width: u32, height: u32, rgba: Vec<u8>) {
+        let need = (width as u64).checked_mul(height as u64).and_then(|n| n.checked_mul(4));
+        if !self.cfg.scripting || need != Some(rgba.len() as u64) || rgba.len() > PIXEL_BUDGET {
             return;
+        }
+        // A CORS answer counts only for a document with a real origin: the request names the
+        // document's address origin, and a server allowing that did not allow an opaque one
+        // (`Origin: null`), so a sandboxed or `data:` document's CORS pictures stay unreadable.
+        let origin = self.doc_origin();
+        let clean = is_own_address(url)
+            || (cors && origin.is_some() && self.img.cors_urls.contains(url))
+            || origin.is_some_and(|o| origin_of(&self.join, url) == o && final_url.is_none_or(|f| origin_of(&self.join, f) == o));
+        if let Some(old) = self.img.pixels.get(url) {
+            // a readable copy replaces an unreadable one (a CORS answer after a plain one)
+            if old.clean || !clean {
+                return;
+            }
+            self.forget_pixels(url);
         }
         // the budget is the tab's: this document gives up its oldest pixels to make room, and
         // keeps nothing if the other documents of the tab hold the rest
-        let im = &mut self.img;
-        while im.tab_pixels.get() + rgba.len() > PIXEL_BUDGET {
-            let Some(old) = im.order.pop_front() else { return };
-            if let Some(p) = im.pixels.remove(&old) {
-                im.pixel_bytes -= p.2.len();
-                im.tab_pixels.set(im.tab_pixels.get().saturating_sub(p.2.len()));
-            }
+        while self.img.tab_pixels.get() + rgba.len() > PIXEL_BUDGET {
+            let Some(old) = self.img.order.front().cloned() else { return };
+            self.forget_pixels(&old);
         }
+        let im = &mut self.img;
         im.pixel_bytes += rgba.len();
         im.tab_pixels.set(im.tab_pixels.get() + rgba.len());
-        self.img.order.push_back(url.to_string());
-        self.img.pixels.insert(url.to_string(), Rc::new((width, height, rgba)));
+        im.order.push_back(url.to_string());
+        im.pixels.insert(url.to_string(), Rc::new(Pic { w: width, h: height, px: rgba, clean }));
     }
 
-    /// The pixels of image element `n` if it has loaded and the page may read them.
-    pub(crate) fn element_pixels(&self, n: NodeId) -> Option<Rc<(u32, u32, Vec<u8>)>> {
+    fn forget_pixels(&mut self, url: &str) {
+        let im = &mut self.img;
+        if im.order.front().is_some_and(|u| u == url) {
+            im.order.pop_front();
+        } else {
+            im.order.retain(|u| u != url);
+        }
+        if let Some(p) = im.pixels.remove(url) {
+            im.pixel_bytes -= p.px.len();
+            im.tab_pixels.set(im.tab_pixels.get().saturating_sub(p.px.len()));
+        }
+    }
+
+    /// The pixels of image element `n` if it has loaded (and they are still kept), with its
+    /// natural size (the pixels may be smaller: large pictures are decoded scaled down, and
+    /// SVG pictures larger).
+    pub(crate) fn element_pixels(&self, n: NodeId) -> Option<(Rc<Pic>, (f32, f32))> {
         let l = self.img.loads.get(&n).filter(|l| l.state == LOADED)?;
-        self.img.pixels.get(&l.url).cloned()
+        Some((self.img.pixels.get(&l.url).cloned()?, l.size))
     }
 
     /// Script's view of image element `n`: (state, natural width, natural height, address);
@@ -285,5 +433,11 @@ impl Page {
             Some(l) => (l.state, l.size.0, l.size.1, l.url.clone()),
             None => (0, 0.0, 0.0, String::new()),
         }
+    }
+
+    /// The number of element `n`'s current load (0 without one): a new address, or the same
+    /// one tried again, is a new load.
+    pub(crate) fn image_load_seq(&self, n: NodeId) -> u64 {
+        self.img.loads.get(&n).map_or(0, |l| l.seq)
     }
 }

@@ -8,7 +8,7 @@
 use super::{CookieAccess, FetchResult, ModuleEntry, Page, PageAction, PendingScript, ResKind, ScriptFetch};
 use crate::atom::{a, Atom};
 use crate::dom::{NodeId, NO_NODE};
-use crate::script::{ConsoleMessage, Effects, EventInit, ScriptEngine, INLINE_MODULE};
+use crate::script::{importmap, ConsoleLevel, ConsoleMessage, Effects, EventInit, ScriptEngine, INLINE_MODULE};
 
 /// Scripts this engine runs: classic JavaScript. Modules are skipped (and `nomodule` fallbacks
 /// run), as are data blocks such as JSON or templates.
@@ -31,6 +31,12 @@ impl Page {
         if self.doc.attr(n, a::TYPE).map_or(false, |t| t.trim().eq_ignore_ascii_case("module")) {
             if parser || !self.script.as_ref().map_or(false, |e| e.state().borrow().inert_scripts.contains(&n)) {
                 self.discover_module(n);
+            }
+            return;
+        }
+        if self.doc.attr(n, a::TYPE).map_or(false, |t| t.trim().eq_ignore_ascii_case("importmap")) {
+            if parser || !self.script.as_ref().map_or(false, |e| e.state().borrow().inert_scripts.contains(&n)) {
+                self.register_import_map(n);
             }
             return;
         }
@@ -127,6 +133,64 @@ impl Page {
         self.seen_scripts.insert(n);
     }
 
+    /// A `<script type="importmap">`: its rules join the page's import map. The page is parsed
+    /// before any script runs, so every map in the markup is in place before the first module
+    /// specifier resolves; a map inserted later is merged as the current standard says (rules
+    /// that would change a resolution already made are ignored, with a warning). An external
+    /// map (`src`) is not allowed: the element gets an `error` event.
+    fn register_import_map(&mut self, n: NodeId) {
+        if self.doc.attr(n, a::SRC).is_some() {
+            self.seen_scripts.insert(n);
+            self.loose_scripts.push(PendingScript { node: n, url: self.url.clone(), source: None, req: None, failed: true, seq: 0, deferred: false });
+            return;
+        }
+        let text = self.doc.text_content(n);
+        if text.trim().is_empty() {
+            return; // may still get its text
+        }
+        self.seen_scripts.insert(n);
+        // a script could insert maps without end: past the cap they are refused unread
+        self.import_map.maps = self.import_map.maps.saturating_add(1);
+        if self.import_map.maps > importmap::MAX_MAPS {
+            if self.import_map.maps == importmap::MAX_MAPS + 1 {
+                let text = format!("Uncaught TypeError: Import map ignored: a document may have at most {} import maps", importmap::MAX_MAPS);
+                self.console.push(ConsoleMessage { level: ConsoleLevel::Error, text });
+            }
+            return;
+        }
+        let join = self.join.clone();
+        let outcome = importmap::parse(&text, &self.base_url, &*join).and_then(|p| {
+            let mut warnings = p.warnings;
+            warnings.extend(self.import_map.merge(p.map)?);
+            Ok(warnings)
+        });
+        match outcome {
+            Ok(warnings) => {
+                for text in warnings.into_iter().take(100) {
+                    self.console.push(ConsoleMessage { level: ConsoleLevel::Warn, text });
+                }
+            }
+            Err(e) => self.console.push(ConsoleMessage { level: ConsoleLevel::Error, text: format!("Uncaught TypeError: {e}") }),
+        }
+    }
+
+    /// The module resolver: `spec` imported by the module or script at `referrer` (an inline
+    /// module, an inline script and `eval` code resolve against the document's base URL).
+    pub(crate) fn resolve_module(&mut self, spec: &str, referrer: &str) -> Option<String> {
+        let own = referrer.is_empty() || referrer.starts_with(INLINE_MODULE) || referrer == self.url || !referrer.contains(':');
+        let base = if own { self.base_url.clone() } else { referrer.to_string() };
+        let join = self.join.clone();
+        let url = self.import_map.resolve(spec, &base, &*join).ok()?;
+        // Where a module may come from, checked on the final address (a map may name any
+        // scheme): the web schemes, plus the document's own scheme for local (`file:`) and the
+        // browser's own (`invis:`) pages, which is what resolving relative to them gave before
+        // import maps. Everything else (`javascript:`, another local scheme) fails to resolve.
+        let scheme = |u: &str| u.split(':').next().unwrap_or("").to_ascii_lowercase();
+        let (to, doc) = (scheme(&url), scheme(&self.url));
+        let allowed = matches!(to.as_str(), "http" | "https" | "blob" | "data") || (to == doc && matches!(doc.as_str(), "file" | "invis"));
+        allowed.then_some(url)
+    }
+
     /// Make sure the source of the module at `url` is on its way (once).
     fn want_module(&mut self, url: String) {
         if self.module_fetching.contains(&url) || self.module_failed.contains(&url) || self.script.as_ref().map_or(false, |e| e.has_module(&url)) {
@@ -162,7 +226,13 @@ impl Page {
         for i in 0..self.module_queue.len() {
             if let Some(text) = self.module_queue[i].inline.take() {
                 let key = self.module_queue[i].key.clone();
-                for dep in self.script(|e| e.add_module(&key, &text)).unwrap_or_default() {
+                let base = self.base_url.clone();
+                let deps = self.script(|e| {
+                    let deps = e.add_module(&key, &text);
+                    e.set_module_meta_url(&key, &base);
+                    deps
+                });
+                for dep in deps.unwrap_or_default() {
                     self.want_module(dep);
                 }
             }
@@ -436,7 +506,8 @@ impl Page {
 
     fn run_pending(&mut self, s: PendingScript) {
         if s.failed {
-            if self.script.is_some() {
+            // an `onerror` attribute is script too: it gets its event even if nothing ran yet
+            if self.script.is_some() || self.doc.attr(s.node, Atom::new("onerror")).is_some() {
                 self.resource_event(s.node, false);
             }
             return;
@@ -467,6 +538,7 @@ impl Page {
         ran |= self.run_due_scripts();
         ran |= self.process_modules();
         ran |= self.pump_frames(now_ms);
+        ran |= self.route_ports();
         if self.script.is_none() {
             return ran;
         }

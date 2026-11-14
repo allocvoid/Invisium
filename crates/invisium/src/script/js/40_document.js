@@ -116,7 +116,7 @@ class Document extends Node {
   get defaultView() { return g; }
   get hidden() { return false; }
   get visibilityState() { return 'visible'; }
-  get activeElement() { return n.active() || n.special(2); }
+  get activeElement() { var a = n.active(); return a ? retarget(a, this) : n.special(2); }
   get currentScript() { return n.currentScript(); }
   get scripts() { return nodeList(n.byTag(this, 'script')); }
   get images() { return nodeList(n.byTag(this, 'img')); }
@@ -174,12 +174,9 @@ class Document extends Node {
     for (var i = 0; i < all.length; i++) if (n.getAttr(all[i], 'name') === name) out.push(all[i]);
     return nodeList(out);
   }
-  elementFromPoint(x, y) { return n.elementAt(+x || 0, +y || 0); }
-  elementsFromPoint(x, y) {
-    var out = [];
-    for (var e = n.elementAt(+x || 0, +y || 0); e && e.nodeType === 1; e = e.parentNode) out.push(e);
-    return out;
-  }
+  // (elements in shadow trees are answered as their outermost host, 43_shadow.js)
+  elementFromPoint(x, y) { return hitFor(this, n.elementAt(+x || 0, +y || 0)); }
+  elementsFromPoint(x, y) { return hitsFor(this, n.elementAt(+x || 0, +y || 0)); }
   getSelection() { return SELECTION; }
   hasFocus() { return true; }
   execCommand() { return false; }

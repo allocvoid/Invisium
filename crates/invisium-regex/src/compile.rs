@@ -10,7 +10,7 @@ use crate::{Flags, SyntaxError};
 use std::collections::HashMap;
 
 /// Cap on the memory of a compiled program.
-const MAX_PROGRAM_BYTES: usize = 1 << 20;
+pub(crate) const MAX_PROGRAM_BYTES: usize = 1 << 20;
 
 enum Task {
     /// Compile a node, reading forwards (`false`) or backwards (`true`).

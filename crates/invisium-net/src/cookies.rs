@@ -6,6 +6,7 @@ use std::collections::HashMap;
 
 const MAX_PER_PARTITION: usize = 1000;
 const MAX_COOKIE_BYTES: usize = 4096;
+const MAX_ATTRIBUTE_BYTES: usize = 1024;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum SameSite {
@@ -65,7 +66,10 @@ fn path_match(req: &str, cp: &str) -> bool {
 fn default_path(url: &Url) -> String {
     let p = url.path();
     match p.rfind('/') {
-        Some(i) if p.starts_with('/') && i > 0 => p[..i].to_string(),
+        // The same 1,024-byte bound as a `Path` attribute: the request address is chosen by
+        // pages and redirects, and the path is kept with every cookie. A longer directory
+        // falls back to "/", the default path of an address without one.
+        Some(i) if p.starts_with('/') && i > 0 && i <= MAX_ATTRIBUTE_BYTES => p[..i].to_string(),
         _ => "/".to_string(),
     }
 }
@@ -91,6 +95,13 @@ impl CookieJar {
 
     pub fn count(&self) -> usize {
         self.parts.values().map(Vec::len).sum()
+    }
+
+    /// The bytes held for the largest single cookie (name, value, domain, path), and in all.
+    #[cfg(test)]
+    pub(crate) fn held(&self) -> (usize, usize) {
+        let sizes = self.parts.values().flatten().map(|c| c.name.len() + c.value.len() + c.domain.len() + c.path.len());
+        sizes.fold((0, 0), |(m, t), s| (m.max(s), t + s))
     }
 
     /// Stores a cookie received in a `Set-Cookie` header.
@@ -157,7 +168,9 @@ impl CookieJar {
                     c.host_only = d == host;
                     c.domain = d;
                 }
-                "path" if v.starts_with('/') => c.path = v.to_string(),
+                // RFC 6265bis 5.6: an attribute value over 1024 bytes is ignored. Without this
+                // a path was the one unbounded part of a stored cookie.
+                "path" if v.starts_with('/') && v.len() <= MAX_ATTRIBUTE_BYTES => c.path = v.to_string(),
                 "secure" => c.secure = true,
                 "httponly" => c.http_only = true,
                 "samesite" => {

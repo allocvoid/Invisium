@@ -48,6 +48,24 @@ mod tests_download;
 #[cfg(test)]
 mod tests_frames;
 #[cfg(test)]
+mod tests_fuzz;
+#[cfg(test)]
+mod tests_fuzz_h2;
+#[cfg(test)]
+mod tests_fuzz_hpack;
+#[cfg(test)]
+mod tests_fuzz_h2conn;
+#[cfg(test)]
+mod tests_fuzz_http;
+#[cfg(test)]
+mod tests_fuzz_text;
+#[cfg(test)]
+mod tests_fuzz_body;
+#[cfg(test)]
+mod tests_fuzz_ws;
+#[cfg(test)]
+mod tests_fuzz_regress;
+#[cfg(test)]
 mod tests_h2conn;
 #[cfg(test)]
 mod tests_h2ctl;

@@ -142,6 +142,21 @@ fn marker_text(l: &Layout, node: NodeId, style: ListStyle) -> String {
     }
 }
 
+/// A `<body>` that is a child of the root element, when the root's `overflow` is `visible`:
+/// the body's `overflow` then applies to the viewport instead of the body (CSS Overflow 3).
+pub(crate) fn body_overflow_goes_to_viewport(l: &Layout, node: NodeId) -> bool {
+    let root = l.doc.document_element();
+    if l.doc.parent(node) != root {
+        return false;
+    }
+    let sid = l.styles.id_of(root);
+    if sid == NO_STYLE {
+        return false;
+    }
+    let rst = l.styles.style(sid);
+    rst.overflow_x == Overflow::Visible && rst.overflow_y == Overflow::Visible
+}
+
 fn box_flags(st: &ComputedStyle) -> u16 {
     let mut flags = 0;
     if st.is_out_of_flow() {
@@ -213,19 +228,33 @@ fn build_children(l: &mut Layout, pbox: BoxId, node: NodeId) {
         build_pseudo(l, pbox, node, psid, F_BEFORE);
     }
     let doc = l.doc;
-    let mut c = doc.node(node).first_child;
-    while c != NO_NODE {
-        match &doc.node(c).data {
-            NodeData::Text(t) => {
-                if !t.is_empty() && text_style != NO_STYLE {
-                    let b = push(l, new_box(BoxKind::Text, c, text_style, 0));
-                    append(l, pbox, b);
-                }
+    let child = |l: &mut Layout, c: NodeId| match &doc.node(c).data {
+        NodeData::Text(t) => {
+            if !t.is_empty() && text_style != NO_STYLE {
+                let b = push(l, new_box(BoxKind::Text, c, text_style, 0));
+                append(l, pbox, b);
             }
-            NodeData::Element(_) => build_element(l, pbox, c),
-            _ => {}
         }
-        c = doc.node(c).next;
+        NodeData::Element(_) => build_element(l, pbox, c),
+        _ => {}
+    };
+    match l.styles.slotting.clone() {
+        // with shadow trees, boxes follow the flattened tree (hosts show their shadow trees,
+        // slots the nodes assigned to them)
+        Some(sl) => {
+            let mut kids = Vec::new();
+            doc.flat_children(node, &sl, &mut kids);
+            for c in kids {
+                child(l, c);
+            }
+        }
+        None => {
+            let mut c = doc.node(node).first_child;
+            while c != NO_NODE {
+                child(l, c);
+                c = doc.node(c).next;
+            }
+        }
     }
     if let Some(&psid) = l.styles.after.get(&node) {
         build_pseudo(l, pbox, node, psid, F_AFTER);
@@ -256,6 +285,14 @@ fn build_element(l: &mut Layout, pbox: BoxId, node: NodeId) {
         return;
     }
     let mut flags = box_flags(&st);
+    if tag == a::BODY && body_overflow_goes_to_viewport(l, node) {
+        // the body's `overflow` belongs to the viewport: its own box neither clips nor starts
+        // a new formatting context for that reason (layout/overflow.rs measures the viewport)
+        flags &= !F_CLIP;
+        if !(st.is_out_of_flow() || st.float != Float::None) {
+            flags &= !F_BFC;
+        }
+    }
     let inline_level = st.display.is_inline_level();
     if is_replaced(tag) {
         if inline_level {

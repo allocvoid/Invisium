@@ -7,7 +7,7 @@ use crate::loader::NetEvent;
 use invisium::dom::NodeId;
 use invisium::draw::gl::{Rect4, Target as GlTarget, TexFormat};
 use invisium::draw::{DrawList, Glyph, ImageId, Rgba};
-use invisium::page::{PageMemory, PickedFile, PointerButton, PointerKind};
+use invisium::page::{EditKey, PageMemory, PickedFile, PointerButton, PointerKind, MAX_PASTE};
 
 /// Longest text one `ToPage::Text` carries (more is cut off, at a character).
 pub const MAX_TEXT: usize = 64 << 10;
@@ -26,6 +26,14 @@ pub fn bounded(m: ToPage) -> Option<ToPage> {
             }
             t.truncate(end);
             Some(ToPage::Text(t))
+        }
+        ToPage::Paste(mut t) if t.len() > MAX_PASTE => {
+            let mut end = MAX_PASTE;
+            while !t.is_char_boundary(end) {
+                end -= 1;
+            }
+            t.truncate(end);
+            Some(ToPage::Paste(t))
         }
         ToPage::Files { files, .. } if files.len() > MAX_FILES || files.iter().map(|f| f.bytes.len() as u64).sum::<u64>() > MAX_FILES_BYTES => None,
         m => Some(m),
@@ -97,6 +105,14 @@ pub enum ToPage {
     ScrollTo { x: f32, y: f32 },
     Text(String),
     Key(PageKey),
+    /// An editing key for the text field that has the keyboard (Ctrl: by words, or to the
+    /// very start / end; Shift: extend the selection).
+    EditKey { key: EditKey, ctrl: bool, shift: bool },
+    /// The clipboard's text, sent only as the direct result of the user's paste key in this
+    /// page (script can never ask for it). Cut to `MAX_PASTE`.
+    Paste(String),
+    /// How many clicks in a row the next `Pointer::Down` is (2: a word, 3: all / a line).
+    Clicks(u8),
     Caret(bool),
     Files { control: NodeId, files: Vec<PickedFile> },
     /// The browser's answer to a download of the page's own bytes (`Ask::Download` with a
@@ -204,6 +220,12 @@ pub enum FromPage {
     Stopped,
     /// The answer to `ToPage::FontSync`.
     FontSync(u64),
+    /// The tab's network results overflowed and its requests and sockets were stopped (said
+    /// of the tab, also when it shows no page yet).
+    NetOverflow,
+    /// Text the user copied or cut in a text field, for the clipboard (the window takes it
+    /// only right after input it sent; never from a password field).
+    Copy(String),
 }
 
 const _: fn() = || {

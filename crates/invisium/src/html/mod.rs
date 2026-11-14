@@ -776,6 +776,8 @@ impl<'a> Builder<'a> {
             }
         }
         self.ensure_body();
+        // `<template shadowrootmode>`: declarative shadow roots
+        self.doc.attach_declarative_shadow_roots();
         self.doc.shrink();
         self.doc
     }

@@ -8,6 +8,8 @@ summary, center, hr, menu, dir, legend, listing, xmp, plaintext, search, optgrou
 head, script, style, title, meta, link, base, template, noframes, noembed, param, source, track,
 datalist, area, rp, option, optgroup, [hidden], dialog:not([open]), input[type=hidden] { display: none }
 
+slot { display: contents }
+
 html { color: #000 }
 body { margin: 8px }
 p, dl { margin: 1em 0 }
@@ -80,6 +82,9 @@ details:not([open]) > *:not(summary) { display: none }
 summary { cursor: default }
 dialog[open] { display: block; position: absolute; left: 0; right: 0; margin: auto; width: fit-content;
   border: 2px solid #000; padding: 1em; background-color: #fff; color: #000 }
+dialog:modal { position: fixed; top: 0; bottom: 0; height: fit-content; overflow: auto;
+  max-width: calc(100% - 6px - 2em); max-height: calc(100% - 6px - 2em) }
+dialog:modal::backdrop { background: rgba(0, 0, 0, 0.1) }
 ruby rt { font-size: 50% }
 "#;
 

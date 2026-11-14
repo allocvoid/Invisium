@@ -17,6 +17,8 @@ pub mod paint;
 pub mod script;
 pub mod style;
 pub mod text;
+pub mod text_bounds;
+pub mod text_geom;
 pub mod worker;
 
 pub use invisium_draw as draw;

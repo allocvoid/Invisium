@@ -209,7 +209,9 @@ impl HostState {
         if !self.ce_active {
             return;
         }
-        let nodes: Vec<NodeId> = std::iter::once(root).chain(self.page.doc.descendants(root)).filter(|&n| self.is_custom_candidate(n)).collect();
+        // shadow-including: custom elements in a host's shadow tree connect with the host
+        let all: Vec<NodeId> = if self.page.doc.has_shadow_trees() { self.page.doc.shadow_including_descendants(root) } else { self.page.doc.descendants(root).collect() };
+        let nodes: Vec<NodeId> = std::iter::once(root).chain(all).filter(|&n| self.is_custom_candidate(n)).collect();
         for n in nodes {
             self.ce_queue.push(if connected { CeEvent::Connected(n) } else { CeEvent::Disconnected(n) });
         }

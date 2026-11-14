@@ -4,7 +4,7 @@
 use super::natives::{arg, def, Cx, NRes, Native};
 use super::natives_wasm::{
     decode, encode_or_fail, fail, fuel_end, fuel_start, has_v128, put_store, refresh_buffers, take_store, throw, trap_error, type_char, types_text, with_store,
-    Fail, Hooks, JsHost, MAX_MODULE_INPUT, TOO_MANY, V128_JS,
+    Fail, HostSig, Hooks, JsHost, MAX_MODULE_INPUT, TOO_MANY, V128_JS,
 };
 use invisium_js::{Runtime, Value};
 use invisium_wasm::{decode as decode_module, ExternKind, ExternType, Extern, InstantiateError};
@@ -30,17 +30,16 @@ fn kind_char(k: ExternKind) -> &'static str {
     }
 }
 
-/// `wasmHooks(callImport, takePending, fail, CompileError, LinkError, RuntimeError)`.
+/// `wasmHooks(takePending, fail, CompileError, LinkError, RuntimeError)`.
 fn n_hooks(rt: &mut Runtime, cx: &Cx, args: &[Value]) -> NRes {
     let h = Hooks {
-        call_import: arg(args, 0),
-        take_pending: arg(args, 1),
-        fail: arg(args, 2),
-        compile_error: arg(args, 3),
-        link_error: arg(args, 4),
-        runtime_error: arg(args, 5),
+        take_pending: arg(args, 0),
+        fail: arg(args, 1),
+        compile_error: arg(args, 2),
+        link_error: arg(args, 3),
+        runtime_error: arg(args, 4),
     };
-    for v in [h.call_import, h.take_pending, h.fail, h.compile_error, h.link_error, h.runtime_error] {
+    for v in [h.take_pending, h.fail, h.compile_error, h.link_error, h.runtime_error] {
         rt.root(v);
     }
     cx.wasm.borrow_mut().hooks = Some(h);
@@ -137,28 +136,31 @@ fn n_module_exports(rt: &mut Runtime, cx: &Cx, args: &[Value]) -> NRes {
     Ok(rt.array(&out))
 }
 
-/// `wasmHostFunc(m, i)`: a function for import `i` of module `m` that calls script:
-/// [function number, host id, parameter types, result types].
+/// `wasmHostFunc(m, i, caller)`: a function for import `i` of module `m` that calls script
+/// through `caller` (the binding's function for this import: it takes the encoded arguments
+/// and returns the encoded result(s) or `fail`): [function number, host id].
 fn n_host_func(rt: &mut Runtime, cx: &Cx, args: &[Value]) -> NRes {
     let m = module(rt, cx, arg(args, 0))?;
     let i = num(rt, arg(args, 1));
+    let caller = arg(args, 2);
     let ty = match m.imports().get(i as usize).map(|imp| &imp.ty) {
-        Some(ExternType::Func(t)) if i >= 0.0 => t.clone(),
+        Some(ExternType::Func(t)) if i >= 0.0 && rt.is_callable(caller) => t.clone(),
         _ => return Err(rt.throw_error("TypeError", "not a function import")),
     };
-    let (f, host) = with_store(rt, cx, |ws, s, _| {
+    let (f, host) = with_store(rt, cx, |ws, s, rt| {
         if ws.host_types.len() >= MAX_HOST_FUNCS || ws.funcs.full(ws.caps.funcs) {
             return fail('G', "too many WebAssembly imports for one document");
         }
         let host = ws.host_types.len() as u32;
-        ws.host_types.push(ty.clone());
         let f = s.host_func(ty.clone(), host);
         let cap = ws.caps.funcs;
-        ws.funcs.num(f, cap).map_or_else(|| fail('G', TOO_MANY), |n| Ok((n, host)))
+        let n = ws.funcs.num(f, cap).ok_or(Fail('G', TOO_MANY.into()))?;
+        // the callers live as long as the document, as the host functions do
+        rt.root(caller);
+        ws.host_types.push(HostSig { v128: has_v128(&ty), results: ty.results.clone(), caller });
+        Ok((n, host))
     })?;
-    let p = rt.string(&types_text(&ty.params));
-    let r = rt.string(&types_text(&ty.results));
-    Ok(rt.array(&[Value::Number(f as f64), Value::Number(host as f64), p, r]))
+    Ok(rt.array(&[Value::Number(f as f64), Value::Number(host as f64)]))
 }
 
 /// `wasmInstantiate(m, [kind, number, ...])`: links the imports (in the module's order) and
@@ -397,14 +399,14 @@ fn n_extern_cap(_: &mut Runtime, cx: &Cx, _: &[Value]) -> NRes {
 
 pub(crate) fn install(rt: &mut Runtime, n: Value, cx: &Rc<Cx>) {
     let table: &[(&str, u32, Native)] = &[
-        ("wasmHooks", 6, n_hooks),
+        ("wasmHooks", 5, n_hooks),
         ("wasmExternCap", 0, n_extern_cap),
         ("wasmInstanceRoom", 0, n_instance_room),
         ("wasmValidate", 1, n_validate),
         ("wasmCompile", 1, n_compile),
         ("wasmModuleImports", 1, n_module_imports),
         ("wasmModuleExports", 1, n_module_exports),
-        ("wasmHostFunc", 2, n_host_func),
+        ("wasmHostFunc", 3, n_host_func),
         ("wasmInstantiate", 2, n_instantiate),
         ("wasmInstanceExports", 1, n_instance_exports),
         ("wasmFuncType", 1, n_func_type),

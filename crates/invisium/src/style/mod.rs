@@ -12,9 +12,10 @@ pub use computed::*;
 use crate::atom::{a, Atom};
 use crate::css::parser::{parse_stylesheet, KeyframeRule, MediaEnv, MediaQueryList, Origin, Rule, Stylesheet};
 use crate::css::properties::{self, longhands, Declaration, Kw, PropId, UrlResolver, Value};
-use crate::css::selector::{matches, MatchCtx, PseudoElement, Selector};
+use crate::css::selector::{compound_is_host, matches, Combinator, MatchCtx, PseudoElement, Selector};
 use crate::css::tokenizer::tokenize_value;
 use crate::css::values::{named_color, parse_hex_color, Color, CssColor, Len, LenCtx, Size, TransformFn};
+use crate::dom::shadow::Slotting;
 use crate::dom::{Document, Element, NodeId, NO_NODE};
 use std::collections::hash_map::DefaultHasher;
 use std::collections::HashMap;
@@ -31,11 +32,15 @@ pub struct StyleStore {
     pub of_node: Vec<StyleId>,
     pub before: HashMap<NodeId, StyleId>,
     pub after: HashMap<NodeId, StyleId>,
+    /// `::backdrop` styles of top-layer elements.
+    pub backdrop: HashMap<NodeId, StyleId>,
     /// For elements with animated values laid over their style: the style without them.
     pub base: HashMap<NodeId, StyleId>,
     pub root_font_size: f32,
     pub vw: f32,
     pub vh: f32,
+    /// Slot assignment the styles were computed with (layout walks the same flattened tree).
+    pub slotting: Option<Rc<Slotting>>,
 }
 
 /// Values an animation lays over an element's style.
@@ -48,10 +53,12 @@ impl StyleStore {
             of_node: Vec::new(),
             before: HashMap::new(),
             after: HashMap::new(),
+            backdrop: HashMap::new(),
             base: HashMap::new(),
             root_font_size: 16.0,
             vw: 0.0,
             vh: 0.0,
+            slotting: None,
         }
     }
 
@@ -171,7 +178,65 @@ struct IRule {
     spec: u32,
     order: u32,
     ua: bool,
+    /// What the rule's subject is, for rules of shadow trees: `KIND_*`.
+    kind: u8,
 }
+
+/// An ordinary rule: its subject is in the sheet's own tree.
+const KIND_PLAIN: u8 = 0;
+/// `:host…`: the subject is the shadow tree's host.
+const KIND_HOST: u8 = 1;
+/// `::slotted(…)`: the subject is a node assigned to one of the tree's slots.
+const KIND_SLOTTED: u8 = 2;
+/// `::part(…)`: the subject is in the shadow tree of a host in the sheet's tree.
+const KIND_PART: u8 = 3;
+
+fn rule_kind(sel: &Selector) -> u8 {
+    match sel.combs.first() {
+        Some(Combinator::Slot) => KIND_SLOTTED,
+        Some(Combinator::Part) => KIND_PART,
+        _ if compound_is_host(&sel.compounds[0]) => KIND_HOST,
+        _ => KIND_PLAIN,
+    }
+}
+
+/// The rules of the shadow trees that have style sheets, one index per tree.
+#[derive(Default)]
+struct Scoped {
+    list: Vec<RuleIndex>,
+    /// shadow root -> its scope number (1-based position in `list`; 0 is the document)
+    pos: HashMap<NodeId, u32>,
+}
+
+/// The document's index and the shadow trees' indexes together.
+struct Ix<'a> {
+    doc: &'a RuleIndex,
+    sc: &'a Scoped,
+}
+
+impl<'a> Ix<'a> {
+    fn of(&self, scope: u32) -> &'a RuleIndex {
+        if scope == 0 {
+            self.doc
+        } else {
+            &self.sc.list[scope as usize - 1]
+        }
+    }
+    fn rule(&self, m: &Match) -> &'a IRule {
+        &self.of(m.scope).rules[m.rule as usize]
+    }
+    /// Scope number of the tree rooted at `root` (`NO_NODE`: the document); `NO_SCOPE` for a
+    /// shadow tree without sheets.
+    fn scope_no(&self, root: NodeId) -> u32 {
+        if root == NO_NODE {
+            0
+        } else {
+            self.sc.pos.get(&root).copied().unwrap_or(NO_SCOPE)
+        }
+    }
+}
+
+const NO_SCOPE: u32 = u32::MAX;
 
 #[derive(Default)]
 struct RuleIndex {
@@ -211,6 +276,7 @@ impl RuleIndex {
                             spec: sel.specificity,
                             order: idx,
                             ua: origin == Origin::UserAgent,
+                            kind: rule_kind(sel),
                         });
                         self.dynamic |= sel.dynamic;
                         let subject = &sel.compounds[0];
@@ -297,9 +363,14 @@ impl VarScope<'_> {
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 struct Match {
     author: bool,
+    /// Tree context: for normal declarations the outer tree wins over the inner one whatever
+    /// the specificity (`:host` and `::slotted` rules 0, the element's own tree 1, `::part` 2).
+    ctx: u8,
     spec: u32,
     order: u32,
     rule: u32,
+    /// Which index the rule is in (0: the document's).
+    scope: u32,
 }
 
 // ───────────────────────────── stylist ─────────────────────────────
@@ -307,6 +378,8 @@ struct Match {
 pub struct SheetEntry {
     pub sheet: Rc<Stylesheet>,
     pub media: MediaQueryList,
+    /// The shadow root whose tree the sheet styles; `NO_NODE` for the document.
+    pub scope: NodeId,
 }
 
 thread_local! {
@@ -330,7 +403,7 @@ pub struct StyleInput<'a> {
 #[derive(Default)]
 pub struct Stylist {
     pub sheets: Vec<SheetEntry>,
-    index: Option<(MediaEnv, bool, RuleIndex)>,
+    index: Option<(MediaEnv, bool, RuleIndex, Scoped)>,
 }
 
 struct Cx {
@@ -349,7 +422,7 @@ impl Stylist {
     }
 
     pub fn add_sheet(&mut self, sheet: Rc<Stylesheet>, media: MediaQueryList) {
-        self.sheets.push(SheetEntry { sheet, media });
+        self.sheets.push(SheetEntry { sheet, media, scope: NO_NODE });
         self.index = None;
     }
 
@@ -432,7 +505,7 @@ impl Stylist {
     }
 
     fn ensure_index(&mut self, env: MediaEnv, scripting: bool) {
-        if let Some((e, s, _)) = &self.index {
+        if let Some((e, s, _, _)) = &self.index {
             if *e == env && *s == scripting {
                 return;
             }
@@ -442,19 +515,50 @@ impl Stylist {
         if scripting {
             UA_SCRIPTING.with(|ua| idx.add_rules(&ua.rules, Origin::UserAgent, &env));
         }
+        let mut sc = Scoped::default();
         for entry in &self.sheets {
-            if entry.media.evaluate(&env) {
+            if !entry.media.evaluate(&env) {
+                continue;
+            }
+            if entry.scope == NO_NODE {
                 idx.add_rules(&entry.sheet.rules, entry.sheet.origin, &env);
+            } else {
+                let k = match sc.pos.get(&entry.scope) {
+                    Some(&k) => k,
+                    None => {
+                        sc.list.push(RuleIndex::default());
+                        let k = sc.list.len() as u32;
+                        sc.pos.insert(entry.scope, k);
+                        k
+                    }
+                };
+                sc.list[k as usize - 1].add_rules(&entry.sheet.rules, entry.sheet.origin, &env);
             }
         }
-        self.index = Some((env, scripting, idx));
+        // `@keyframes` and `@property` of shadow trees are looked up document-wide (a simplification)
+        for s in &mut sc.list {
+            for (k, v) in s.keyframes.drain() {
+                idx.keyframes.entry(k).or_insert(v);
+            }
+            for (k, v) in s.registered.drain() {
+                idx.registered.entry(k).or_insert(v);
+            }
+            idx.dynamic |= s.dynamic;
+        }
+        self.index = Some((env, scripting, idx, sc));
     }
 
     /// Compute styles for the whole document.
     pub fn compute(&mut self, input: &StyleInput) -> StyleStore {
         self.ensure_index(input.env, input.scripting);
-        let index = &self.index.as_ref().unwrap().2;
+        let built = self.index.as_ref().unwrap();
+        let ix = Ix { doc: &built.2, sc: &built.3 };
         let doc = input.doc;
+        // the flattened tree: hosts show their shadow trees, slots their assigned nodes
+        let slotting: Option<Rc<Slotting>> = if doc.has_shadow_trees() { Some(Rc::new(doc.slotting())) } else { None };
+        // shadow root -> the tree its host is in (`NO_NODE`: the document)
+        let mut host_tree: HashMap<NodeId, NodeId> = HashMap::new();
+        let mut kids: Vec<NodeId> = Vec::new();
         let (elem_index, elem_count) = sibling_indices(doc);
         let mctx = MatchCtx {
             doc,
@@ -470,28 +574,34 @@ impl Stylist {
             of_node: vec![NO_STYLE; doc.nodes.len()],
             before: HashMap::new(),
             after: HashMap::new(),
+            backdrop: HashMap::new(),
             base: HashMap::new(),
             root_font_size: 16.0,
             vw: input.env.width,
             vh: input.env.height,
+            slotting: slotting.clone(),
         };
         let root = doc.document_element();
         if root == NO_NODE {
             return store;
         }
         let mut cache: HashMap<u64, StyleId> = HashMap::with_capacity(512);
-        let mut stack: Vec<(NodeId, StyleId)> = vec![(root, NO_STYLE)];
+        // (element, parent style, root of the tree the element is in: `NO_NODE` for the document)
+        let mut stack: Vec<(NodeId, StyleId, NodeId)> = vec![(root, NO_STYLE, NO_NODE)];
         let mut matched: Vec<Match> = Vec::with_capacity(64);
         let mut before: Vec<Match> = Vec::new();
         let mut after: Vec<Match> = Vec::new();
+        let mut backdrop: Vec<Match> = Vec::new();
         let initial = ComputedStyle::initial();
 
-        while let Some((node, parent_sid)) = stack.pop() {
+        while let Some((node, parent_sid, tree)) = stack.pop() {
             let Some(el) = doc.element(node) else { continue };
             matched.clear();
             before.clear();
             after.clear();
-            collect(index, el, node, &mctx, &mut matched, &mut before, &mut after);
+            backdrop.clear();
+            let shadow = Shadowing::of(&ix, doc, node, tree, slotting.as_deref(), &host_tree);
+            collect(&ix, el, node, &shadow, &mctx, &mut matched, &mut before, &mut after, &mut backdrop);
             matched.sort_unstable();
 
             let hints = presentational_hints(doc, node, el);
@@ -503,7 +613,7 @@ impl Stylist {
             el.tag.0.hash(&mut h);
             is_root.hash(&mut h);
             for m in &matched {
-                index.rules[m.rule as usize].block.hash(&mut h);
+                (m.scope, ix.rule(m).block).hash(&mut h);
             }
             hints.hash(&mut h);
             inline.hash(&mut h);
@@ -515,7 +625,7 @@ impl Stylist {
                     let mut cx = Cx { root_fs: store.root_font_size, vw: input.env.width, vh: input.env.height };
                     let parent: &ComputedStyle =
                         if parent_sid == NO_STYLE { &initial } else { &store.styles[parent_sid as usize] };
-                    let st = cascade(index, parent, &matched, &hints, inline, is_root, false, &mut cx, input);
+                    let st = cascade(&ix, parent, &matched, &hints, inline, is_root, false, &mut cx, input);
                     let sid = store.push(st);
                     cache.insert(key, sid);
                     sid
@@ -541,6 +651,14 @@ impl Stylist {
             if store.styles[sid as usize].display == Display::None {
                 continue;
             }
+            // `::backdrop` exists only for an element in the top layer
+            if !backdrop.is_empty() && doc.is_modal(node) {
+                backdrop.sort_unstable();
+                let mut cx = Cx { root_fs: store.root_font_size, vw: input.env.width, vh: input.env.height };
+                let st = cascade(&ix, &store.styles[sid as usize], &backdrop[..], "", "", false, true, &mut cx, input);
+                let bsid = store.push(st);
+                store.backdrop.insert(node, bsid);
+            }
 
             for (list, is_before) in [(&mut before, true), (&mut after, false)] {
                 if list.is_empty() {
@@ -550,14 +668,14 @@ impl Stylist {
                 let mut h = DefaultHasher::new();
                 (0xBEF0u32, is_before, sid).hash(&mut h);
                 for m in list.iter() {
-                    index.rules[m.rule as usize].block.hash(&mut h);
+                    (m.scope, ix.rule(m).block).hash(&mut h);
                 }
                 let key = h.finish();
                 let psid = match cache.get(&key) {
                     Some(&p) => p,
                     None => {
                         let mut cx = Cx { root_fs: store.root_font_size, vw: input.env.width, vh: input.env.height };
-                        let st = cascade(index, &store.styles[sid as usize], &list[..], "", "", false, true, &mut cx, input);
+                        let st = cascade(&ix, &store.styles[sid as usize], &list[..], "", "", false, true, &mut cx, input);
                         let p = store.push(st);
                         cache.insert(key, p);
                         p
@@ -573,12 +691,33 @@ impl Stylist {
                 }
             }
 
-            let mut c = doc.node(node).last_child;
-            while c != NO_NODE {
-                if doc.is_element(c) {
-                    stack.push((c, sid));
+            match &slotting {
+                None => {
+                    let mut c = doc.node(node).last_child;
+                    while c != NO_NODE {
+                        if doc.is_element(c) {
+                            stack.push((c, sid, tree));
+                        }
+                        c = doc.node(c).prev;
+                    }
                 }
-                c = doc.node(c).prev;
+                Some(sl) => {
+                    // children in the flattened tree, and the tree each of them is in
+                    doc.flat_children(node, sl, &mut kids);
+                    let child_tree = if let Some(&r) = doc.shadow.root_of.get(&node) {
+                        host_tree.insert(r, tree);
+                        r
+                    } else if sl.assigned.contains_key(&node) && sl.slots.contains(&node) {
+                        host_tree.get(&tree).copied().unwrap_or(NO_NODE)
+                    } else {
+                        tree
+                    };
+                    for &c in kids.iter().rev() {
+                        if doc.is_element(c) {
+                            stack.push((c, sid, child_tree));
+                        }
+                    }
+                }
             }
         }
         // Custom-property maps are only needed while cascading.
@@ -595,44 +734,100 @@ impl Stylist {
     }
 }
 
+/// Where one element stands among shadow trees: which indexes' rules can reach it.
+struct Shadowing {
+    /// Scope number of the element's own tree (0: the document; `NO_SCOPE`: no sheets).
+    own: u32,
+    /// Scope number of the element's own shadow tree, when it is a host (`:host` rules).
+    host: u32,
+    /// Scope number of the tree of the slot the element is assigned to (`::slotted` rules).
+    slotted: u32,
+    /// Scope number of the tree around the host of the element's tree, when the element
+    /// carries `part` (`::part` rules).
+    part: u32,
+}
+
+impl Shadowing {
+    fn of(ix: &Ix, doc: &Document, node: NodeId, tree: NodeId, sl: Option<&Slotting>, host_tree: &HashMap<NodeId, NodeId>) -> Shadowing {
+        let mut s = Shadowing { own: ix.scope_no(tree), host: NO_SCOPE, slotted: NO_SCOPE, part: NO_SCOPE };
+        let Some(sl) = sl else { return s };
+        if let Some(&r) = doc.shadow.root_of.get(&node) {
+            s.host = ix.scope_no(r);
+        }
+        if let Some(&slot) = sl.slot_of.get(&node) {
+            s.slotted = ix.scope_no(doc.scope_of(slot));
+        }
+        if tree != NO_NODE && doc.attr(node, Atom::new("part")).is_some() {
+            s.part = ix.scope_no(host_tree.get(&tree).copied().unwrap_or(NO_NODE));
+        }
+        s
+    }
+}
+
 fn collect(
-    index: &RuleIndex,
+    ix: &Ix,
     el: &Element,
     node: NodeId,
+    sh: &Shadowing,
     ctx: &MatchCtx,
     matched: &mut Vec<Match>,
     before: &mut Vec<Match>,
     after: &mut Vec<Match>,
+    backdrop: &mut Vec<Match>,
 ) {
-    let mut test = |list: &Vec<u32>| {
+    // `kind`: the rules wanted; `ua_only`: the document's index seen from a shadow tree (its
+    // user-agent rules apply everywhere, its author rules only in the document)
+    let mut test = |scope: u32, list: &Vec<u32>, kind: u8, ua_only: bool, rank: u8| {
+        let index = ix.of(scope);
         for &ri in list {
             let r = &index.rules[ri as usize];
+            if r.kind != kind || (ua_only && !r.ua) {
+                continue;
+            }
             let sel = &r.selectors[r.sel as usize];
             if matches(sel, node, ctx) {
-                let m = Match { author: !r.ua, spec: r.spec, order: r.order, rule: ri };
+                let m = Match { author: !r.ua, ctx: rank, spec: r.spec, order: r.order, rule: ri, scope };
                 match sel.pseudo_element {
                     PseudoElement::None => matched.push(m),
                     PseudoElement::Before => before.push(m),
                     PseudoElement::After => after.push(m),
+                    PseudoElement::Backdrop => backdrop.push(m),
                     PseudoElement::Other => {}
                 }
             }
         }
     };
-    if !el.id.is_none() {
-        if let Some(l) = index.by_id.get(&el.id) {
-            test(l);
+    let mut all = |scope: u32, kind: u8, ua_only: bool, rank: u8| {
+        let index = ix.of(scope);
+        if !el.id.is_none() {
+            if let Some(l) = index.by_id.get(&el.id) {
+                test(scope, l, kind, ua_only, rank);
+            }
         }
-    }
-    for c in &el.classes {
-        if let Some(l) = index.by_class.get(c) {
-            test(l);
+        for c in &el.classes {
+            if let Some(l) = index.by_class.get(c) {
+                test(scope, l, kind, ua_only, rank);
+            }
         }
+        if let Some(l) = index.by_tag.get(&el.tag) {
+            test(scope, l, kind, ua_only, rank);
+        }
+        test(scope, &index.universal, kind, ua_only, rank);
+    };
+    // the element's own tree (user-agent rules reach into every tree)
+    all(0, KIND_PLAIN, sh.own != 0, 1);
+    if sh.own != 0 && sh.own != NO_SCOPE {
+        all(sh.own, KIND_PLAIN, false, 1);
     }
-    if let Some(l) = index.by_tag.get(&el.tag) {
-        test(l);
+    if sh.host != NO_SCOPE {
+        all(sh.host, KIND_HOST, false, 0);
     }
-    test(&index.universal);
+    if sh.slotted != NO_SCOPE {
+        all(sh.slotted, KIND_SLOTTED, false, 0);
+    }
+    if sh.part != NO_SCOPE {
+        all(sh.part, KIND_PART, false, 2);
+    }
 }
 
 // ───────────────────────────── var() substitution ─────────────────────────────
@@ -1025,6 +1220,18 @@ pub(crate) fn is_inherited(p: PropId) -> bool {
     )
 }
 
+fn sc_bit(p: PropId) -> u8 {
+    use computed::*;
+    match p {
+        PropId::Filter => SC_FILTER,
+        PropId::BackdropFilter => SC_BACKDROP,
+        PropId::Isolation => SC_ISOLATE,
+        PropId::WillChange => SC_WILL_CHANGE,
+        PropId::Contain => SC_CONTAIN,
+        _ => SC_BLEND,
+    }
+}
+
 fn copy_prop(d: &mut ComputedStyle, s: &ComputedStyle, p: PropId) {
     use PropId::*;
     match p {
@@ -1158,6 +1365,10 @@ fn copy_prop(d: &mut ComputedStyle, s: &ComputedStyle, p: PropId) {
         GridTemplateAreas => d.grid_template_areas = s.grid_template_areas.clone(),
         GridAreaName => d.grid_area = s.grid_area,
         MaskImage => d.masked = s.masked,
+        Filter | BackdropFilter | Isolation | WillChange | Contain | MixBlendMode => {
+            let bit = sc_bit(p);
+            d.stacking = (d.stacking & !bit) | (s.stacking & bit);
+        }
         BoxShadow => d.box_shadow = s.box_shadow.clone(),
         BorderCollapse => d.border_collapse = s.border_collapse,
         BorderSpacing => d.border_spacing = s.border_spacing,
@@ -1688,6 +1899,10 @@ fn apply(st: &mut ComputedStyle, parent: &ComputedStyle, prop: PropId, v: &Value
             }
         }
         MaskImage => st.masked = matches!(v, Value::Int(_)),
+        Filter | BackdropFilter | Isolation | WillChange | Contain | MixBlendMode => {
+            let bit = sc_bit(prop);
+            st.stacking = if matches!(v, Value::Int(_)) { st.stacking | bit } else { st.stacking & !bit };
+        }
         BoxShadow => {
             st.box_shadow = match v {
                 Value::Shadows(list) => {
@@ -1853,7 +2068,7 @@ fn blockify(d: Display) -> Display {
 
 #[allow(clippy::too_many_arguments)]
 fn cascade(
-    index: &RuleIndex,
+    ix: &Ix,
     parent: &ComputedStyle,
     matched: &[Match],
     hints: &str,
@@ -1874,7 +2089,7 @@ fn cascade(
     let mut ua_important: Vec<&Declaration> = Vec::new();
     let split = matched.partition_point(|m| !m.author);
     for m in &matched[..split] {
-        for d in index.rules[m.rule as usize].decls.iter() {
+        for d in ix.rule(m).decls.iter() {
             if d.important {
                 ua_important.push(d);
             } else {
@@ -1884,7 +2099,7 @@ fn cascade(
     }
     seq.extend(hint_decls.iter());
     for m in &matched[split..] {
-        for d in index.rules[m.rule as usize].decls.iter() {
+        for d in ix.rule(m).decls.iter() {
             if d.important {
                 important.push(d);
             } else {
@@ -1904,7 +2119,7 @@ fn cascade(
 
     // Custom properties first: they feed var() in everything else. Registered properties that
     // do not inherit stay with this element (`local`); the rest join the inherited chain.
-    let registered = &index.registered;
+    let registered = &ix.doc.registered;
     let mut own: Vec<(Atom, Rc<str>)> = Vec::new();
     let mut local: Vec<(Atom, Rc<str>)> = Vec::new();
     for d in &seq {

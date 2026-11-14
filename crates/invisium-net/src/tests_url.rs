@@ -34,6 +34,19 @@ fn parse_full_components() {
 }
 
 #[test]
+fn a_hostless_url_with_a_path_is_a_base() {
+    // bundlers compute asset paths with `new URL(path, "x:/")`
+    assert_eq!(u("x:/").join("/static/a.svg").unwrap().as_str(), "x:/static/a.svg");
+    assert_eq!(u("x:/a/b").join("../c?q#f").unwrap().as_str(), "x:/c?q#f");
+    assert_eq!(u("x:/a/b").join("//h/p").unwrap().as_str(), "x://h/p");
+    assert_eq!(u("x:/a/./b/../c").as_str(), "x:/a/c");
+    // an opaque path stays one, and is no base
+    assert_eq!(u("x:abc").as_str(), "x:abc");
+    assert!(u("x:abc").join("d").is_err());
+    assert!(u("data:text/plain,hi").join("d").is_err());
+}
+
+#[test]
 fn default_port_and_case_folding() {
     let x = u("https://WWW.Example.COM:443");
     assert_eq!(x.port(), None);

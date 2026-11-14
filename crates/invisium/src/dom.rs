@@ -3,6 +3,8 @@
 
 use crate::atom::{a, Atom};
 
+pub mod shadow;
+
 pub type NodeId = u32;
 pub const NO_NODE: NodeId = u32::MAX;
 
@@ -72,9 +74,16 @@ pub struct Document {
     pub nodes: Vec<Node>,
     /// True when the page has no doctype (affects a few layout quirks).
     pub quirks: bool,
+    /// Shadow roots, slots and custom-element states (`dom/shadow.rs`).
+    pub shadow: shadow::ShadowData,
+    /// The top layer: modal dialogs in the order they were shown (the last one is on top).
+    pub top_layer: Vec<NodeId>,
 }
 
 pub const DOCUMENT_NODE: NodeId = 0;
+
+/// Most elements the top layer holds at once; `showModal()` beyond that is refused.
+pub const MAX_TOP_LAYER: usize = 256;
 
 impl Default for Document {
     fn default() -> Self {
@@ -84,7 +93,7 @@ impl Default for Document {
 
 impl Document {
     pub fn new() -> Document {
-        let mut d = Document { nodes: Vec::with_capacity(256), quirks: true };
+        let mut d = Document { nodes: Vec::with_capacity(256), quirks: true, shadow: shadow::ShadowData::default(), top_layer: Vec::new() };
         d.push(NodeData::Document);
         d
     }
@@ -167,13 +176,18 @@ impl Document {
         false
     }
 
-    /// True if the node is attached to the document tree.
+    /// True if the node is attached to the document tree, also through shadow roots and their
+    /// hosts.
     pub fn is_connected(&self, node: NodeId) -> bool {
-        self.contains(DOCUMENT_NODE, node)
+        if self.shadow.info.is_empty() {
+            return self.contains(DOCUMENT_NODE, node);
+        }
+        self.composed_connected(node)
     }
 
     /// Detach every child of `parent`.
     pub fn remove_children(&mut self, parent: NodeId) {
+        self.shadow_changed();
         let mut c = self.nodes[parent as usize].first_child;
         while c != NO_NODE {
             let next = self.nodes[c as usize].next;
@@ -265,6 +279,8 @@ impl Document {
 
     #[inline]
     pub fn element_mut(&mut self, id: NodeId) -> Option<&mut Element> {
+        // (a `slot` or `name` attribute may change: cached slotting goes)
+        self.shadow_changed();
         match &mut self.nodes[id as usize].data {
             NodeData::Element(e) => Some(e),
             _ => None,
@@ -308,6 +324,7 @@ impl Document {
         if parent == NO_NODE {
             return;
         }
+        self.shadow_changed();
         if prev != NO_NODE {
             self.nodes[prev as usize].next = next;
         } else {
@@ -326,6 +343,7 @@ impl Document {
 
     pub fn append_child(&mut self, parent: NodeId, child: NodeId) {
         self.detach(child);
+        self.shadow_changed();
         let last = self.nodes[parent as usize].last_child;
         {
             let c = &mut self.nodes[child as usize];
@@ -347,6 +365,7 @@ impl Document {
             return self.append_child(parent, child);
         }
         self.detach(child);
+        self.shadow_changed();
         let prev = self.nodes[before as usize].prev;
         {
             let c = &mut self.nodes[child as usize];
@@ -455,6 +474,22 @@ impl Document {
             }
         }
         out
+    }
+
+    /// True if `node` is a modal element in the top layer (`:modal`).
+    pub fn is_modal(&self, node: NodeId) -> bool {
+        !self.top_layer.is_empty() && self.top_layer.contains(&node)
+    }
+
+    /// The top-most modal element that is still connected and open (`NO_NODE` if none); the
+    /// rest of the document is inert while it is shown.
+    pub fn top_modal(&self) -> NodeId {
+        self.top_layer
+            .iter()
+            .rev()
+            .copied()
+            .find(|&n| self.is_valid(n) && self.attr(n, a::OPEN).is_some() && self.is_connected(n))
+            .unwrap_or(NO_NODE)
     }
 
     /// Nearest ancestor-or-self element with the given tag.

@@ -144,6 +144,8 @@ props! {
         GridAutoRows = "grid-auto-rows", GridAutoColumns = "grid-auto-columns",
         GridTemplateAreas = "grid-template-areas", GridAreaName = "-invis-grid-area-name",
         MaskImage = "mask-image",
+        Filter = "filter", BackdropFilter = "backdrop-filter", Isolation = "isolation",
+        WillChange = "will-change", Contain = "contain", MixBlendMode = "mix-blend-mode",
         BoxShadow = "box-shadow", BorderCollapse = "border-collapse", BorderSpacing = "border-spacing",
         TableLayout = "table-layout", Content = "content", ObjectFit = "object-fit",
         AspectRatio = "aspect-ratio", Transform = "transform", Translate = "translate",
@@ -248,7 +250,8 @@ pub fn prop_from_name(name: &str) -> Option<PropId> {
                 | "transition" | "transition-property" | "transition-duration" | "transition-timing-function"
                 | "transition-delay" | "animation" | "animation-name" | "animation-duration"
                 | "animation-timing-function" | "animation-delay" | "animation-iteration-count"
-                | "animation-direction" | "animation-fill-mode" | "animation-play-state" => prop_lookup(stripped),
+                | "animation-direction" | "animation-fill-mode" | "animation-play-state" | "filter"
+                | "backdrop-filter" => prop_lookup(stripped),
                 _ => None,
             };
         }
@@ -1361,6 +1364,36 @@ pub fn parse_longhand(prop: PropId, toks: &[Tok], resolve: UrlResolver) -> Optio
             [Tok::Ident(i)] if !i.eq_ignore_ascii_case("auto") => Some(Value::Name(Atom::new(i))),
             _ => Some(Value::Kw(Kw::None)),
         },
+        // Not rendered; only whether they make the element a stacking context matters:
+        // `Int(1)` = it does, `none`/`auto`/`normal` = it does not.
+        Filter | BackdropFilter | Isolation | WillChange | Contain | MixBlendMode => {
+            let idents: Vec<&str> = toks
+                .iter()
+                .filter_map(|t| match t {
+                    Tok::Ident(i) => Some(&**i),
+                    _ => None,
+                })
+                .collect();
+            let any_fn = toks.iter().any(|t| matches!(t, Tok::Function(_) | Tok::Url(_)));
+            let has = |names: &[&str]| idents.iter().any(|i| names.iter().any(|n| i.eq_ignore_ascii_case(n)));
+            let creates = match prop {
+                Filter | BackdropFilter => any_fn,
+                Isolation => has(&["isolate"]),
+                WillChange => has(&[
+                    "opacity", "transform", "translate", "rotate", "scale", "filter", "backdrop-filter",
+                    "isolation", "mix-blend-mode", "perspective", "position", "contain", "mask", "clip-path",
+                ]),
+                Contain => has(&["layout", "paint", "strict", "content"]),
+                _ => !idents.is_empty() && !has(&["normal"]),
+            };
+            if creates {
+                Some(Value::Int(1))
+            } else if !idents.is_empty() {
+                Some(Value::Kw(Kw::None))
+            } else {
+                None
+            }
+        }
         MaskImage => {
             // Masks are not rendered yet; we only need to know whether one is set.
             if kw_in(toks, &[Kw::None]).is_some() {

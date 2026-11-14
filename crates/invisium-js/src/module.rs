@@ -40,6 +40,8 @@ pub(crate) struct ModuleRec {
     pub async_parents: Vec<usize>,
     /// Post-order position in the evaluation that reached it (async completion order).
     pub order: u32,
+    /// What `import.meta.url` shows when it is not `url` (an inline module: the document's).
+    pub meta_url: Option<String>,
 }
 
 /// `(specifier, referrer address) -> resolved address`.
@@ -302,6 +304,7 @@ impl Runtime {
             pending: 0,
             async_parents: Vec::new(),
             order: 0,
+            meta_url: None,
         };
         self.modules.list.push(rec);
         self.modules.by_url.insert(url.to_string(), self.modules.list.len() - 1);
@@ -320,6 +323,14 @@ impl Runtime {
 
     pub fn has_module(&self, url: &str) -> bool {
         self.modules.by_url.contains_key(url)
+    }
+
+    /// Makes `import.meta.url` of the module registered as `url` show `meta_url` (for modules
+    /// registered under a made-up key). Takes effect when the module is linked.
+    pub fn set_module_meta_url(&mut self, url: &str, meta_url: &str) {
+        if let Some(&i) = self.modules.by_url.get(url) {
+            self.modules.list[i].meta_url = Some(meta_url.to_string());
+        }
     }
 
     /// A function running a module's `init` or `body` code in its environment.

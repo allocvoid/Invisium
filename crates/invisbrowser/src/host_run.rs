@@ -303,8 +303,11 @@ impl PageHost {
                 }
                 match result {
                     Ok(img) => {
-                        if self.page_in(nav, page).is_some() {
-                            let own = loader::is_own_image(&url).then(|| (img.width, img.height, img.rgba.clone()));
+                        if let Some(p) = self.page_in(nav, page) {
+                            // the page keeps a copy of the pixels (how they were had decides
+                            // whether its scripts may read them)
+                            loader::keep_pixels(p, &url, &img);
+                            let own = None;
                             let key = self.key();
                             self.pending.insert(key, Pending::Image { nav, page, url, size: (img.orig_w, img.orig_h), own });
                             self.out.push(FromPage::Upload { key, width: img.width, height: img.height, rgba: img.rgba });

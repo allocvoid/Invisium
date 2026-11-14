@@ -135,9 +135,14 @@ fn own_font(tag: &str) -> Option<Vec<u8>> {
     Some(f)
 }
 
+/// Font rounds of different browsers reclaim from one process-wide table: tests that check
+/// what a round gave back run one at a time.
+static FONT_ROUNDS: Mutex<()> = Mutex::new(());
+
 #[test]
 fn font_faces_are_reclaimed_only_when_no_frame_names_them() {
     use invisium::text::FontSystem;
+    let _one = FONT_ROUNDS.lock().unwrap_or_else(|e| e.into_inner());
     let Some(font) = own_font("font_faces_are_reclaimed") else { return };
     let (mut b, _rx) = browser();
     let idx = tab_with(&mut b, "<p>text");
@@ -166,6 +171,125 @@ fn font_faces_are_reclaimed_only_when_no_frame_names_them() {
     assert!(b.font_upkeep(&mut || evicted += 1) >= 1);
     assert_eq!(evicted, 1);
     assert!(!FontSystem::retired_faces().contains(face));
+}
+
+/// A web face of the browser's font system for `scope`, given up at once (retired).
+fn retired_face(b: &Browser, scope: u32, font: &[u8]) -> invisium::text::FaceId {
+    let mut fs = b.fonts.borrow_mut();
+    assert!(fs.add_web_font(scope, "f", (400, 400), false, &[], font));
+    fs.set_scope(scope);
+    let f = fs.resolve_name("f", 400, false);
+    let face = fs.glyph(f, 'a').face;
+    fs.set_scope(0);
+    fs.drop_scope(scope);
+    face
+}
+
+/// The stand-in for a hung tab: a tab whose page thread runs a script that never ends, so it
+/// never answers a font round. Returns once it is busy.
+fn hung_thread_tab(b: &mut Browser) -> usize {
+    b.page_wake = Some(Arc::new(|| {}));
+    let idx = b.new_tab("invis://newtab");
+    assert!(b.tabs[idx].pages.is_thread());
+    let nav = b.next_nav;
+    b.next_nav += 1;
+    b.tabs[idx].nav = nav;
+    b.install(idx, nav, "https://example.test/busy".into(), "<script>for (;;) {}</script>".into(), false, false);
+    let since = std::time::Instant::now();
+    while !b.tabs[idx].pages.busy() {
+        assert!(since.elapsed() < Duration::from_secs(5), "the page never got busy");
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    std::thread::sleep(Duration::from_millis(50));
+    idx
+}
+
+/// Lets the font round under way look older than `FONT_ANSWER_WAIT`.
+fn age_font_round(b: &mut Browser) {
+    let r = b.font_round.as_mut().expect("a round");
+    r.started = r.started.checked_sub(crate::app_fonts::FONT_ANSWER_WAIT + Duration::from_secs(1)).unwrap_or(r.started);
+}
+
+#[test]
+fn a_silent_thread_without_a_known_safe_set_lets_nothing_be_reclaimed() {
+    use invisium::text::FontSystem;
+    let _one = FONT_ROUNDS.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(font) = own_font("silent_thread_unknown") else { return };
+    let (mut b, _rx) = browser();
+    // retired before the thread starts: reclaimable, were the thread's start known
+    let a = retired_face(&b, 0x7700_0103, &font);
+    let idx = hung_thread_tab(&mut b);
+    // the window never saw this thread start (unreachable through `make_pages` today)
+    let id = b.tabs[idx].id;
+    b.font_threads.remove(&id);
+    let mut evicted = 0;
+    b.font_tried = None;
+    assert_eq!(b.font_upkeep(&mut || evicted += 1), 0);
+    age_font_round(&mut b);
+    b.poll_pages();
+    assert_eq!(b.font_upkeep(&mut || evicted += 1), 0);
+    assert_eq!(evicted, 0);
+    assert!(FontSystem::retired_faces().contains(a), "nothing is given back while it is silent");
+    b.tabs[idx].pages.stop_script();
+}
+
+#[test]
+fn a_silent_page_thread_holds_back_only_the_faces_it_could_still_name() {
+    use invisium::text::FontSystem;
+    let _one = FONT_ROUNDS.lock().unwrap_or_else(|e| e.into_inner());
+    let (Some(font_a), Some(font_b)) = (own_font("silent_thread_a"), own_font("silent_thread_b")) else { return };
+    let (mut b, _rx) = browser();
+    // face A is retired before the page thread starts: the thread can never name it
+    let a = retired_face(&b, 0x7700_0101, &font_a);
+    let idx = hung_thread_tab(&mut b);
+    // face B is retired while it hangs: a frame of it naming B could still be on its way
+    let fb = retired_face(&b, 0x7700_0102, &font_b);
+    let mut evicted = 0;
+    b.font_tried = None;
+    assert_eq!(b.font_upkeep(&mut || evicted += 1), 0, "the round waits for the thread");
+    // no answer within the wait (made to have passed): the round goes on without it
+    age_font_round(&mut b);
+    b.poll_pages();
+    assert!(b.font_upkeep(&mut || evicted += 1) >= 1);
+    assert_eq!(evicted, 1);
+    let left = FontSystem::retired_faces();
+    assert!(!left.contains(a), "a face the silent thread cannot name is given back");
+    assert!(left.contains(fb), "a face it could still name stays retired");
+    // the next round: the thread is still silent (and not asked again): B stays
+    b.font_tried = None;
+    b.font_upkeep(&mut || evicted += 1);
+    b.font_tried = None;
+    b.font_upkeep(&mut || evicted += 1);
+    assert!(FontSystem::retired_faces().contains(fb));
+    // the script is stopped: the thread answers the round it owed, and B is given back
+    b.tabs[idx].pages.stop_script();
+    let since = std::time::Instant::now();
+    while FontSystem::retired_faces().contains(fb) {
+        assert!(since.elapsed() < Duration::from_secs(10), "B was never given back");
+        b.poll_pages();
+        b.font_tried = None;
+        b.font_upkeep(&mut || evicted += 1);
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
+#[test]
+fn a_network_overflow_is_said_of_the_tab_also_without_a_page() {
+    use crate::msg::FromPage;
+    let (mut b, _rx) = browser();
+    let idx = b.new_tab("invis://newtab");
+    let host = b.tabs[idx].pages.host().unwrap();
+    if let Some(lp) = host.page.take() {
+        host.drop_page(lp);
+    }
+    host.net_overflow();
+    let out = b.tabs[idx].pages.take_output();
+    assert!(out.iter().any(|m| matches!(m, FromPage::NetOverflow)));
+    b.notice = None;
+    for m in out {
+        b.from_page(idx, m);
+    }
+    assert_eq!(b.notice.as_ref().map(|n| n.0.as_str()), Some(crate::pagethread::NET_OVERFLOW_NOTICE));
 }
 
 #[test]

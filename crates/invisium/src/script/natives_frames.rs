@@ -26,10 +26,16 @@ fn n_frame_post(rt: &mut Runtime, cx: &Cx, args: &[Value]) -> NRes {
         return Ok(Value::Undefined);
     }
     let mut st = cx.st.borrow_mut();
+    let st = &mut *st;
+    // the ports `framePorts` took out of this engine go along
+    let ports = std::mem::take(&mut st.clone.ports.frame_ports);
+    let from = st.clone.ports.key;
     let page = &mut st.page;
     if page.outbox.len() < MAX_QUEUED {
         let origin = page.origin();
-        page.outbox.push(FrameMsg { to: kind, node, json, origin, target });
+        page.outbox.push(FrameMsg { to: kind, node, json, origin, target, ports, from });
+    } else {
+        page.frame_ports_lost(from, ports);
     }
     Ok(Value::Undefined)
 }

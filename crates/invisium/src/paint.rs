@@ -8,9 +8,32 @@ use crate::css::values::{BgSize, Color, GradientDir, Image, Len, LenCtx, RadialS
 use crate::dom::{Document, NodeId, NO_NODE};
 use crate::draw::{affine_mul, Affine, DrawList, ImageId, Item, Radii, Rect, Rgba, Stop, NO_RADII};
 use crate::layout::*;
-use crate::style::{is_translation, BgLayer, BorderStyle, ComputedStyle, ObjectFit, StyleStore, Visibility, DECO_LINE_THROUGH, DECO_OVERLINE, DECO_UNDERLINE};
+use crate::style::{is_translation, BgLayer, BorderStyle, ComputedStyle, ObjectFit, Position, StyleStore, Visibility, DECO_LINE_THROUGH, DECO_OVERLINE, DECO_UNDERLINE};
 use crate::text::{FontSystem, LGlyph};
 use std::collections::HashMap;
+
+#[path = "paint_field.rs"]
+mod field;
+#[cfg(test)]
+#[path = "paint_tests.rs"]
+mod tests;
+
+#[cfg(test)]
+#[path = "paint_tests2.rs"]
+mod tests2;
+
+#[cfg(test)]
+#[path = "paint_tests3.rs"]
+mod tests3;
+
+#[path = "paint_hit.rs"]
+mod hit;
+#[path = "paint_order.rs"]
+mod order;
+
+use hit::{HitEntry, MAX_HIT_ENTRIES, NO_ENV};
+pub use hit::HitList;
+pub use order::record_hits;
 
 #[derive(Clone, Copy, Debug)]
 pub struct PaintImage {
@@ -31,14 +54,31 @@ pub struct PaintInput<'a> {
     pub form_values: &'a HashMap<NodeId, String>,
     pub focus: NodeId,
     pub caret_on: bool,
+    /// Selection and scroll position of text fields that have been edited.
+    pub(crate) fields: Option<&'a HashMap<NodeId, crate::page::field::Field>>,
     pub viewport_w: f32,
     pub viewport_h: f32,
+}
+
+/// The `::backdrop` of a top-layer element: its style's background over the viewport.
+impl Painter<'_> {
+    fn backdrop(&mut self, id: BoxId, vw: f32, vh: f32) {
+        let node = self.tree.boxes[id as usize].node;
+        let Some(&sid) = self.styles.backdrop.get(&node) else { return };
+        let st = self.styles.rc(sid);
+        if st.display == crate::style::Display::None || st.visibility != Visibility::Visible {
+            return;
+        }
+        self.background(&st, Rect::new(0.0, 0.0, vw, vh), NO_RADII, st.opacity);
+    }
 }
 
 pub struct PaintOutput {
     pub list: DrawList,
     /// Colour of the canvas behind the document (the surface is cleared to this).
     pub canvas: Rgba,
+    /// What was painted where, in painting order, for hit testing.
+    pub hits: HitList,
 }
 
 #[inline]
@@ -54,15 +94,55 @@ enum Env {
     Xf(Affine),
 }
 
+/// A box painted in a stacking context's layers rather than in normal flow order.
 struct Deferred {
     id: BoxId,
     ox: f32,
     oy: f32,
     alpha: f32,
+    /// Its layer: `z-index` (0 for `auto`).
     z: i32,
-    clips: Vec<Env>,
+    /// The clips and transforms around it (a node of the env tree, `NO_ENV` for none).
+    env: u32,
+    fixed: bool,
+    /// It is a stacking context of its own. Otherwise (a positioned box with `z-index: auto`)
+    /// its positioned descendants belong to the enclosing stacking context.
+    sc: bool,
+}
+
+/// Where a stacking context's negative layer ends: list and hit indices right before its
+/// normal flow, with what is open in the list at that point (for negative contexts found only
+/// later, inside its `z-index: auto` boxes).
+struct NegMark {
+    at: usize,
+    hits_at: usize,
+    env: Vec<Env>,
     fixed: bool,
 }
+
+/// The phases of normal-flow painting inside a stacking context (or a box painted as if it
+/// were one: a float, an inline-block, a `z-index: auto` positioned box): block backgrounds,
+/// then floats, then inline content. Each phase collects its items and hit entries apart and
+/// they are joined in that order when the box is done.
+const BG: usize = 0;
+const FLOATS: usize = 1;
+const INLINE: usize = 2;
+
+struct Frame {
+    /// The phase lists not being written now (the current one is in `Painter::list`/`hits`).
+    slots: [(Vec<Item>, Vec<HitEntry>); 3],
+    cur: usize,
+    /// Clips and transforms opened inside the frame are written to a phase list only when that
+    /// phase gets something drawn: `base` is the env depth at the frame's start, `open[k]` the
+    /// env nodes open in phase `k`'s list (a prefix of what is open now).
+    base: usize,
+    open: [Vec<u32>; 3],
+    /// What the enclosing frame (or the item) was writing to.
+    saved: (Vec<Item>, Vec<HitEntry>),
+}
+
+/// Nesting of painted boxes beyond this is not painted (each level costs Rust stack: with the 32 MB of a page thread, in-flow nesting overflowed between 8,000 and 20,000 levels).
+const MAX_PAINT_DEPTH: u32 = 5000;
 
 struct Painter<'a> {
     doc: &'a Document,
@@ -76,11 +156,31 @@ struct Painter<'a> {
     form_values: &'a HashMap<NodeId, String>,
     focus: NodeId,
     caret_on: bool,
+    fields: Option<&'a HashMap<NodeId, crate::page::field::Field>>,
     clips: Vec<Env>,
+    /// The env-tree node of each entry of `clips`.
+    env_ids: Vec<u32>,
     cb_clip_len: usize,
     deferred: Vec<Deferred>,
     in_fixed: bool,
     skip_bg: BoxId,
+    /// Hit-test record: entries in painting order and the env tree.
+    hits: Vec<HitEntry>,
+    env_tree: Vec<(u32, Env)>,
+    frames: Vec<Frame>,
+    /// The box `paint_item` is painting, and whether it is a stacking context.
+    item_root: BoxId,
+    item_ctx: bool,
+    root_mark: Option<NegMark>,
+    /// Elements in the top layer (skipped where they are in the tree).
+    top_set: std::collections::HashSet<NodeId>,
+    modal: Option<(usize, usize, BoxId)>,
+    /// Nesting of `paint_box` calls.
+    depth: u32,
+    /// Build only the hit record (no drawing: nothing is shaped or decoded).
+    record_only: bool,
+    /// Hit entries recorded so far (bounded by `MAX_HIT_ENTRIES`).
+    recorded: usize,
 }
 
 fn radii_of(st: &ComputedStyle, w: f32, h: f32) -> Radii {
@@ -168,165 +268,6 @@ impl<'a> Painter<'a> {
         self.styles.len_ctx(st.font_size)
     }
 
-    fn push_clip(&mut self, rect: Rect, radii: Radii) {
-        self.clips.push(Env::Clip(rect, radii));
-        self.list.push_clip(rect, radii);
-    }
-
-    fn pop_clip(&mut self) {
-        self.clips.pop();
-        self.list.pop_clip();
-    }
-
-    fn push_xf(&mut self, m: Affine) {
-        self.clips.push(Env::Xf(m));
-        self.list.push_transform(m);
-    }
-
-    fn pop_xf(&mut self) {
-        self.clips.pop();
-        self.list.pop_transform();
-    }
-
-    /// Paint `id` as a stacking context. Precondition: no clip is open in the list.
-    fn paint_context(&mut self, d: Deferred) {
-        if d.fixed {
-            self.list.push(Item::PushFixed);
-        }
-        for e in &d.clips {
-            match e {
-                Env::Clip(r, rad) => self.list.push_clip(*r, *rad),
-                Env::Xf(m) => self.list.push_transform(*m),
-            }
-        }
-        let n_clips = d.clips.len();
-        self.clips = d.clips;
-        let saved_cb = std::mem::replace(&mut self.cb_clip_len, n_clips);
-        let saved_fixed = std::mem::replace(&mut self.in_fixed, d.fixed);
-        let saved_deferred = std::mem::take(&mut self.deferred);
-
-        self.paint_box(d.id, d.ox, d.oy, d.alpha);
-
-        let mut mine = std::mem::replace(&mut self.deferred, saved_deferred);
-        for e in self.clips.iter().take(n_clips).rev() {
-            match e {
-                Env::Clip(..) => self.list.pop_clip(),
-                Env::Xf(_) => self.list.pop_transform(),
-            }
-        }
-        self.clips.clear();
-        if d.fixed {
-            self.list.push(Item::PopFixed);
-        }
-        self.cb_clip_len = saved_cb;
-        self.in_fixed = saved_fixed;
-        mine.sort_by_key(|x| x.z);
-        for child in mine {
-            self.paint_context(child);
-        }
-    }
-
-    /// Paint a child box now, or queue it if it is positioned (painted above normal flow).
-    fn paint_child(&mut self, child: BoxId, x: f32, y: f32, alpha: f32) {
-        let b = &self.tree.boxes[child as usize];
-        if b.flags & (F_POSITIONED | F_OUT_OF_FLOW) != 0 && !matches!(b.kind, BoxKind::Inline | BoxKind::Text | BoxKind::Break) {
-            let st = self.styles.style(b.style);
-            let z = st.z_index.unwrap_or(0);
-            if z >= 0 {
-                let fixed = b.flags & F_FIXED != 0 || self.in_fixed;
-                let clips = if b.flags & F_FIXED != 0 {
-                    Vec::new()
-                } else if b.flags & F_OUT_OF_FLOW != 0 {
-                    self.clips[..self.cb_clip_len.min(self.clips.len())].to_vec()
-                } else {
-                    self.clips.clone()
-                };
-                self.deferred.push(Deferred { id: child, ox: x, oy: y, alpha, z, clips, fixed });
-                return;
-            }
-        }
-        self.paint_box(child, x, y, alpha);
-    }
-
-    fn paint_box(&mut self, id: BoxId, ox: f32, oy: f32, alpha: f32) {
-        let tree = self.tree;
-        let b = &tree.boxes[id as usize];
-        let st = self.styles.rc(b.style);
-        let alpha = alpha * st.opacity;
-        if alpha <= 0.003 {
-            return;
-        }
-        let (mut x, mut y) = (ox + b.x, oy + b.y);
-        let mut xf = false;
-        if let Some(m) = st.transform_matrix(b.w, b.h) {
-            if is_translation(&m) {
-                x += m[4];
-                y += m[5];
-            } else if !matches!(b.kind, BoxKind::Marker | BoxKind::Inline | BoxKind::Text | BoxKind::Break) {
-                if m[0] * m[3] - m[1] * m[2] == 0.0 {
-                    return; // collapsed to nothing (`scale(0)`)
-                }
-                // the matrix is about the box's own corner; the list wants document coordinates
-                let world = affine_mul(&affine_mul(&[1.0, 0.0, 0.0, 1.0, x, y], &m), &[1.0, 0.0, 0.0, 1.0, -x, -y]);
-                self.push_xf(world);
-                xf = true;
-            }
-        }
-        let visible = st.visibility == Visibility::Visible;
-        match b.kind {
-            BoxKind::Marker => {
-                if visible && b.r1 > b.r0 {
-                    self.list.glyphs(x, y + b.baseline, b.w, st.font_size, rgba(st.color, alpha), (b.r0, b.r1));
-                }
-                return;
-            }
-            BoxKind::Inline | BoxKind::Text | BoxKind::Break => {
-                let mut c = b.first_child;
-                while c != NO_BOX {
-                    self.paint_child(c, x, y, alpha);
-                    c = tree.boxes[c as usize].next;
-                }
-                return;
-            }
-            _ => {}
-        }
-        let rect = Rect::new(x, y, b.w, b.h);
-        if visible {
-            self.decorations(id, &st, rect, alpha);
-            if b.kind == BoxKind::Replaced {
-                self.replaced(id, &st, rect, alpha);
-            }
-        }
-        let clip = b.flags & F_CLIP != 0;
-        if clip {
-            let bw = &st.border_width;
-            let inner = Rect::new(x + bw[3], y + bw[0], (b.w - bw[1] - bw[3]).max(0.0), (b.h - bw[0] - bw[2]).max(0.0));
-            let rr = inner_radii(radii_of(&st, b.w, b.h), bw);
-            self.push_clip(inner, rr);
-        }
-        let saved_cb = self.cb_clip_len;
-        if b.flags & (F_POSITIONED | F_OUT_OF_FLOW) != 0 {
-            self.cb_clip_len = self.clips.len();
-        }
-        if b.flags & F_IFC != 0 {
-            self.fragments(id, x, y, alpha);
-            self.out_of_flow_in_inline(id, x, y, alpha);
-        } else {
-            let mut c = b.first_child;
-            while c != NO_BOX {
-                self.paint_child(c, x, y, alpha);
-                c = tree.boxes[c as usize].next;
-            }
-        }
-        self.cb_clip_len = saved_cb;
-        if clip {
-            self.pop_clip();
-        }
-        if xf {
-            self.pop_xf();
-        }
-    }
-
     /// Offset contributed by inline-box ancestors between `id` and the IFC root `root`.
     fn inline_offset(&self, id: BoxId, root: BoxId) -> (f32, f32) {
         let (mut dx, mut dy) = (0.0, 0.0);
@@ -346,6 +287,13 @@ impl<'a> Painter<'a> {
         for fi in b.r0 as usize..b.r1 as usize {
             let f = tree.fragments[fi];
             let fb = &tree.boxes[f.box_id as usize];
+            if f.kind != FragKind::Atomic {
+                self.slot(INLINE);
+                self.record_hit(f.box_id, Rect::new(x + f.x, y + f.y, f.w, f.h));
+                if self.record_only {
+                    continue;
+                }
+            }
             match f.kind {
                 FragKind::InlineBox => {
                     let st = self.styles.rc(fb.style);
@@ -797,52 +745,12 @@ impl<'a> Painter<'a> {
                 "range" | "color" => {}
                 _ => {
                     let value = self.form_values.get(&node).cloned().or_else(|| self.doc.attr(node, a::VALUE).map(|s| s.to_string())).unwrap_or_default();
-                    self.list.push_clip(content, NO_RADII);
-                    let mut end_x = content.x;
-                    if value.is_empty() {
-                        if let Some(ph) = self.doc.attr(node, a::PLACEHOLDER) {
-                            let ph = ph.to_string();
-                            self.text(&ph, st, content.x, baseline, rgba(st.color, alpha * 0.5));
-                        }
-                    } else {
-                        let shown = if input_type == "password" { "\u{2022}".repeat(value.chars().count()) } else { value };
-                        // keep the end of long values (and the caret) in view
-                        let w = self.text_width(&shown, st);
-                        let start = if w > content.w { content.x + content.w - w - 1.0 } else { content.x };
-                        self.text(&shown, st, start, baseline, color);
-                        end_x = start + w;
-                    }
-                    if self.focus == node && self.caret_on {
-                        self.list.rect(Rect::new(end_x.min(content.right() - 1.0), baseline - m.ascent, 1.0, m.ascent + m.descent), color);
-                    }
-                    self.list.pop_clip();
+                    self.text_field(node, &value, st, content, alpha);
                 }
             },
             a::TEXTAREA => {
                 let value = self.form_values.get(&node).cloned().unwrap_or_else(|| self.doc.text_content(node));
-                let lh = st.line_height_px(m.natural_line_height());
-                self.list.push_clip(content, NO_RADII);
-                let mut y = content.y + (lh - (m.ascent + m.descent)) / 2.0 + m.ascent;
-                let mut end = (content.x, y);
-                if value.is_empty() {
-                    if let Some(ph) = self.doc.attr(node, a::PLACEHOLDER) {
-                        let ph = ph.to_string();
-                        self.text(&ph, st, content.x, y, rgba(st.color, alpha * 0.5));
-                    }
-                } else {
-                    for line in value.split('\n') {
-                        let w = self.text(line, st, content.x, y, color);
-                        end = (content.x + w, y);
-                        y += lh;
-                        if y - m.ascent > content.bottom() {
-                            break;
-                        }
-                    }
-                }
-                if self.focus == node && self.caret_on {
-                    self.list.rect(Rect::new(end.0, end.1 - m.ascent, 1.0, m.ascent + m.descent), color);
-                }
-                self.list.pop_clip();
+                self.text_field(node, &value, st, content, alpha);
             }
             a::SELECT => {
                 let label = self.form_values.get(&node).cloned().unwrap_or_else(|| {
@@ -880,7 +788,7 @@ impl<'a> Painter<'a> {
 
 /// Paint the document. The returned list's `Glyphs` spans index `tree.glyphs`.
 pub fn paint(tree: &mut LayoutTree, input: PaintInput) -> PaintOutput {
-    let mut out = PaintOutput { list: DrawList::new(), canvas: Rgba::WHITE };
+    let mut out = PaintOutput { list: DrawList::new(), canvas: Rgba::WHITE, hits: HitList::default() };
     if tree.root == NO_BOX {
         return out;
     }
@@ -917,26 +825,10 @@ pub fn paint(tree: &mut LayoutTree, input: PaintInput) -> PaintOutput {
     }
 
     let tree_ref: &LayoutTree = tree;
-    let mut p = Painter {
-        doc: input.doc,
-        styles: input.styles,
-        tree: tree_ref,
-        fonts: input.fonts,
-        glyphs,
-        list: DrawList::new(),
-        images: input.images,
-        bg_images: input.bg_images,
-        form_values: input.form_values,
-        focus: input.focus,
-        caret_on: input.caret_on,
-        clips: Vec::new(),
-        cb_clip_len: 0,
-        deferred: Vec::new(),
-        in_fixed: false,
-        skip_bg: canvas_box,
-    };
+    let (vw, vh) = (input.viewport_w, input.viewport_h);
+    let mut p = Painter::new(tree_ref, input, glyphs, canvas_box, false);
     if canvas_style.background.is_some() {
-        let area = Rect::new(0.0, 0.0, tree_ref.width.max(input.viewport_w), tree_ref.height.max(input.viewport_h));
+        let area = Rect::new(0.0, 0.0, tree_ref.width.max(vw), tree_ref.height.max(vh));
         let ctx = p.ctx(&canvas_style);
         if let Some(layers) = &canvas_style.background {
             for layer in layers.iter().rev() {
@@ -944,9 +836,47 @@ pub fn paint(tree: &mut LayoutTree, input: PaintInput) -> PaintOutput {
             }
         }
     }
-    p.paint_context(Deferred { id: root, ox: 0.0, oy: 0.0, alpha: 1.0, z: 0, clips: Vec::new(), fixed: false });
-    let Painter { glyphs, list, .. } = p;
+    p.paint_context(Deferred { id: root, ox: 0.0, oy: 0.0, alpha: 1.0, z: 0, env: NO_ENV, fixed: false, sc: true });
+    p.top_layer(vw, vh);
+    let Painter { glyphs, list, hits, env_tree, modal, .. } = p;
     tree.glyphs = glyphs;
     out.list = list;
+    out.hits = HitList::new(hits, env_tree, modal);
     out
+}
+
+impl<'a> Painter<'a> {
+    fn new(tree: &'a LayoutTree, input: PaintInput<'a>, glyphs: Vec<LGlyph>, skip_bg: BoxId, record_only: bool) -> Painter<'a> {
+        Painter {
+            doc: input.doc,
+            styles: input.styles,
+            tree,
+            fonts: input.fonts,
+            glyphs,
+            list: DrawList::new(),
+            images: input.images,
+            bg_images: input.bg_images,
+            form_values: input.form_values,
+            focus: input.focus,
+            caret_on: input.caret_on,
+            fields: input.fields,
+            clips: Vec::new(),
+            env_ids: Vec::new(),
+            cb_clip_len: 0,
+            deferred: Vec::new(),
+            in_fixed: false,
+            skip_bg,
+            hits: Vec::new(),
+            env_tree: Vec::new(),
+            frames: Vec::new(),
+            item_root: NO_BOX,
+            item_ctx: false,
+            root_mark: None,
+            top_set: input.doc.top_layer.iter().copied().collect(),
+            modal: None,
+            depth: 0,
+            record_only,
+            recorded: 0,
+        }
+    }
 }

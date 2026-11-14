@@ -13,7 +13,7 @@ use crate::dom::{Document, NodeId, DOCUMENT_NODE, NO_NODE};
 use crate::draw::{DrawList, Glyph, Rgba};
 use crate::html;
 use crate::layout::{layout_document, BoxId, LayoutInput, LayoutTree, NO_BOX};
-use crate::paint::{paint, PaintImage, PaintInput};
+use crate::paint::{paint, record_hits, HitList, PaintImage, PaintInput};
 use crate::script::{ConsoleMessage, EventInit, PointerInput, ScriptEngine};
 use crate::style::{Cursor, SheetEntry, StyleInput, StyleStore, Stylist};
 use crate::text::FontSystem;
@@ -45,6 +45,17 @@ pub(crate) mod images;
 #[cfg(test)]
 #[path = "page_tests.rs"]
 mod bound_tests;
+#[path = "page_field.rs"]
+pub(crate) mod field;
+#[path = "page_edit.rs"]
+pub(crate) mod edit;
+#[path = "page_edit_input.rs"]
+pub(crate) mod edit_input;
+pub use edit::MAX_PASTE;
+pub use edit_input::EditKey;
+#[cfg(test)]
+#[path = "page_edit_tests.rs"]
+mod edit_tests;
 
 /// Resolves a reference against a base URL: `(base, reference) -> absolute`.
 pub type UrlJoin = Rc<dyn Fn(&str, &str) -> Option<String>>;
@@ -79,6 +90,11 @@ pub struct ResourceRequest {
     /// embedder only decodes these bytes (an image) and never fetches the address. It must
     /// answer with `image_ready` or `image_failed` (the page hands out only a few at a time).
     pub local: Option<LocalBody>,
+    /// An image asked for by an element with `crossorigin`: make it as a CORS request (the
+    /// network stack applies the cross-origin rules; refused, the image fails) and report a
+    /// success with `image_pixels_from(.., cors: true, ..)`. 0 = `anonymous` (cookies only to
+    /// the document's own origin), 1 = `use-credentials` (cookies to the other origin too).
+    pub cors: Option<u8>,
 }
 
 /// A network request started by page script (`fetch`, `XMLHttpRequest`). The embedder must
@@ -283,6 +299,9 @@ pub struct Page {
     pub(crate) tree: LayoutTree,
     pub(crate) list: DrawList,
     pub(crate) canvas: Rgba,
+    /// What the last paint drew where, in painting order (valid while the layout is unchanged).
+    hits: std::cell::RefCell<HitList>,
+    hits_valid: std::cell::Cell<bool>,
     pub(crate) slots: Vec<Slot>,
     /// request id -> URL of that stylesheet (its own base for relative URLs)
     pub(crate) sheet_urls: HashMap<u32, String>,
@@ -409,6 +428,8 @@ pub struct Page {
     /// Dynamic `import()` requests waiting for their graphs: (request id, address).
     pub(crate) imports: Vec<(u32, String)>,
     pub(crate) module_seq: u32,
+    /// The page's import map (all `<script type="importmap">` merged).
+    pub(crate) import_map: crate::script::importmap::ImportMap,
     /// `blob:` addresses of this document and loads of them (see `page_blobs.rs`).
     pub(crate) blob: blobs::BlobState,
     /// `<a download>` activation and rate bookkeeping (see `page_downloads.rs`).
@@ -419,6 +440,8 @@ pub struct Page {
     pub(crate) img: images::ImgState,
     /// The dedicated workers of this document's scripts (see `page_workers.rs`).
     pub(crate) workers: workers::PageWorkers,
+    /// Caret, selection and undo history of the text fields (see `page_edit.rs`).
+    pub(crate) edit: edit::EditState,
 }
 
 /// Decode a document's bytes to text. `charset` is the HTTP `Content-Type` charset, if any;
@@ -600,6 +623,8 @@ impl Page {
             tree: LayoutTree::empty(),
             list: DrawList::new(),
             canvas: Rgba::WHITE,
+            hits: Default::default(),
+            hits_valid: Default::default(),
             slots: Vec::new(),
             sheet_urls: HashMap::new(),
             requests: Vec::new(),
@@ -680,11 +705,13 @@ impl Page {
             module_failed: HashSet::new(),
             imports: Vec::new(),
             module_seq: 0,
+            import_map: Default::default(),
             blob: blobs::BlobState::default(),
             dl: downloads::DownloadState::default(),
             pending_downloads: Vec::new(),
             img: images::ImgState::default(),
             workers: workers::PageWorkers::default(),
+            edit: edit::EditState::default(),
         };
         // one set of budgets for this document and the documents framed in it
         let share = p.blob.share.clone();
@@ -695,7 +722,7 @@ impl Page {
     /// A page with nothing in it: what stays behind while the real page is with the script
     /// host. Cheap to make (no parsing, no allocation worth mentioning).
     pub(crate) fn hollow(join: UrlJoin) -> Page {
-        Page::blank("", join, (0.0, 0.0), PageConfig::default(), Document { nodes: Vec::new(), quirks: false })
+        Page::blank("", join, (0.0, 0.0), PageConfig::default(), Document { nodes: Vec::new(), quirks: false, shadow: Default::default(), top_layer: Vec::new() })
     }
 
     /// Share the font system with the page so that scripts get up-to-date geometry: when a
@@ -769,7 +796,7 @@ impl Page {
     fn request(&mut self, url: String, kind: ResKind) -> u32 {
         let id = self.next_req;
         self.next_req += 1;
-        let r = ResourceRequest { id, url, kind, local: None };
+        let r = ResourceRequest { id, url, kind, local: None, cors: None };
         // the page answers `blob:` addresses itself, on its next `pump`, with what the
         // address names now that the load starts
         if blobs::is_blob(&r.url) {
@@ -835,7 +862,8 @@ impl Page {
     }
 
     fn discover(&mut self) {
-        let nodes: Vec<NodeId> = self.doc.descendants(DOCUMENT_NODE).collect();
+        // (declarative shadow roots hold images and sheets too)
+        let nodes: Vec<NodeId> = self.doc.shadow_including_descendants(DOCUMENT_NODE);
         // <base href> first: it changes how everything else resolves
         for &n in &nodes {
             if self.doc.tag(n) == a::BASE {
@@ -867,7 +895,10 @@ impl Page {
     fn sheet_owners(&self) -> Vec<(NodeId, u64)> {
         use std::hash::{Hash, Hasher};
         let mut out = Vec::new();
-        for n in self.doc.descendants(DOCUMENT_NODE) {
+        // shadow trees have sheets of their own, and so do adopted constructed sheets
+        let mut nodes: Vec<NodeId> = if self.doc.has_shadow_trees() { self.doc.shadow_including_descendants(DOCUMENT_NODE) } else { self.doc.descendants(DOCUMENT_NODE).collect() };
+        nodes.extend(self.doc.shadow.adopted.values().flatten().copied());
+        for n in nodes {
             let mut h = std::collections::hash_map::DefaultHasher::new();
             match self.doc.tag(n) {
                 a::STYLE if self.doc.closest(n, a::SVG) == NO_NODE => {
@@ -1108,6 +1139,10 @@ impl Page {
             return false;
         }
         fonts.set_scope(self.font_scope);
+        if self.dirty_style || self.dirty_layout {
+            // fonts and sizes may change: laid-out field values are stale
+            self.edit.drop_line_caches();
+        }
         self.update_style_layout(fonts);
         if !self.frames.is_empty() {
             // a frame is laid out at the size this page's layout gives its element
@@ -1116,6 +1151,7 @@ impl Page {
             }
             fonts.set_scope(self.font_scope);
         }
+        self.fix_field_scroll(fonts);
         if self.dirty_paint {
             let _t = crate::draw::prof::span("paint");
             let t0 = std::time::Instant::now();
@@ -1130,12 +1166,15 @@ impl Page {
                     form_values: &self.form_values,
                     focus: self.focus,
                     caret_on: self.caret_on,
+                    fields: Some(&self.edit.fields),
                     viewport_w: self.viewport.0,
                     viewport_h: self.viewport.1,
                 },
             );
             self.list = out.list;
             self.canvas = out.canvas;
+            *self.hits.get_mut() = out.hits;
+            self.hits_valid.set(true);
             self.dirty_paint = false;
             self.glyph_buf.clear();
             if !self.frames.is_empty() {
@@ -1167,7 +1206,7 @@ impl Page {
                 self.font_rules.clear();
                 for s in &self.slots {
                     if let SlotState::Loaded { sheet, media } = &s.state {
-                        self.stylist.sheets.push(SheetEntry { sheet: sheet.clone(), media: media.clone() });
+                        self.stylist.sheets.push(SheetEntry { sheet: sheet.clone(), media: media.clone(), scope: self.doc.sheet_scope(s.owner) });
                         collect_font_rules(&sheet.rules, &mut self.font_rules);
                     }
                 }
@@ -1230,6 +1269,7 @@ impl Page {
                 image_sizes: &self.image_sizes,
             });
             self.dirty_layout = false;
+            self.hits_valid.set(false);
             self.dirty_paint = true;
             if !self.laid_out {
                 self.laid_out = true;
@@ -1338,6 +1378,8 @@ impl Page {
     pub fn hibernate(&mut self) {
         self.styles = StyleStore::empty();
         self.tree = LayoutTree::empty();
+        *self.hits.get_mut() = HitList::default();
+        self.hits_valid.set(false);
         self.list = DrawList::new();
         self.dirty_style = true;
     }
@@ -1408,7 +1450,11 @@ impl Page {
         self.scroll_to(x, y)
     }
 
+    /// Scroll as the user does: an axis whose viewport `overflow` is hidden does not move.
     pub fn scroll_to(&mut self, x: f32, y: f32) -> bool {
+        let (ux, uy) = self.tree.user_scroll;
+        let x = if ux { x } else { self.scroll.0 };
+        let y = if uy { y } else { self.scroll.1 };
         let changed = self.set_scroll(x, y);
         if changed && self.script.is_some() {
             self.fire(DOCUMENT_NODE, "scroll", EventInit::default());
@@ -1433,6 +1479,7 @@ impl Page {
         self.geom_changed = true;
         if !self.tree.sticky.is_empty() && !self.dirty_layout && !self.dirty_style {
             if self.tree.place_sticky(&self.styles, self.scroll, self.viewport) {
+                self.hits_valid.set(false);
                 self.dirty_paint = true;
             }
         }
@@ -1453,7 +1500,45 @@ impl Page {
         if !self.laid_out {
             return NO_BOX;
         }
-        self.tree.hit_test(&self.styles, x + self.scroll.0, y + self.scroll.1, self.scroll.0, self.scroll.1).unwrap_or(NO_BOX)
+        let (px, py, sx, sy) = (x + self.scroll.0, y + self.scroll.1, self.scroll.0, self.scroll.1);
+        // while a modal dialog is open the rest of the document is inert
+        let modal = self.doc.top_modal();
+        if !self.hits_valid.get() {
+            // the layout or what is drawn changed since the last paint: record it again now
+            // (once per change), without drawing anything
+            let mut fonts = FontSystem::new();
+            let hits = record_hits(
+                &self.tree,
+                PaintInput {
+                    doc: &self.doc,
+                    styles: &self.styles,
+                    fonts: &mut fonts,
+                    images: &self.images,
+                    bg_images: &self.bg_images,
+                    form_values: &self.form_values,
+                    focus: self.focus,
+                    caret_on: self.caret_on,
+                    fields: None,
+                    viewport_w: self.viewport.0,
+                    viewport_h: self.viewport.1,
+                },
+            );
+            *self.hits.borrow_mut() = hits;
+            self.hits_valid.set(true);
+        }
+        // what is drawn on top is what is hit
+        self.hits.borrow().hit(&self.tree, &self.styles, px, py, (sx, sy), modal != NO_NODE)
+    }
+
+    /// Something drawn moved without a new layout (an animated transform): the hit record
+    /// must be rebuilt before it is used again.
+    pub(crate) fn hits_moved(&self) {
+        self.hits_valid.set(false);
+    }
+
+    /// The hit record held now: (entries, clip/transform nodes, bytes).
+    pub fn hit_record_size(&self) -> (usize, usize, usize) {
+        self.hits.borrow().size()
     }
 
     /// The node drawn at a point of the viewport (`NO_NODE` if there is none).
@@ -1537,9 +1622,10 @@ impl Page {
                 _ => PointerKind::Default,
             });
             let mut n = if self.doc.is_element(node) { node } else { self.doc.parent(node) };
-            while n != NO_NODE && n != DOCUMENT_NODE {
+            while n != NO_NODE && n != DOCUMENT_NODE && chain.len() <= self.doc.nodes.len() {
                 chain.push(n);
-                n = self.doc.parent(n);
+                // (through shadow roots: a host is hovered when its shadow content is)
+                n = self.doc.composed_parent(n);
             }
         }
         if chain != self.hover {
@@ -1555,6 +1641,7 @@ impl Page {
             self.pointer.inside = true;
             self.pointer.moved = true;
         }
+        out.changed |= self.edit_drag(x, y);
         out
     }
 
@@ -1635,6 +1722,7 @@ impl Page {
             } else if self.doc.attr(control, a::DISABLED).is_none() && (self.is_text_control(control) || self.doc.tag(control) == a::SELECT) {
                 self.set_focus(control);
             }
+            self.edit_press(control, x, y);
         }
     }
 
@@ -1663,6 +1751,7 @@ impl Page {
         // a move that is still waiting happened while the button was down
         self.flush_pointer();
         self.pointer.buttons &= !button.mask();
+        self.edit_release();
         if self.script.is_some() {
             self.pointer.pos = (x, y);
             self.pointer.inside = true;
@@ -1714,6 +1803,7 @@ impl Page {
     pub(crate) fn release_outside_own(&mut self, button: PointerButton) -> bool {
         self.flush_pointer();
         self.pointer.buttons &= !button.mask();
+        self.edit_release();
         let down = self.pointer.pressed[button.index() as usize].take();
         if self.script.is_none() {
             return false;
@@ -1926,28 +2016,8 @@ impl Page {
         if !self.has_text_focus_own() {
             return PageAction::None;
         }
-        let node = self.focus;
-        let single = self.doc.tag(node) == a::INPUT;
-        let max = self.doc.attr(node, a::MAXLENGTH).and_then(|m| m.trim().parse::<usize>().ok()).unwrap_or(1 << 20);
-        let initial = self.current_value(node);
-        let v = self.form_values.entry(node).or_insert(initial);
-        for ch in text.chars() {
-            if ch.is_control() && !(ch == '\n' && !single) {
-                continue;
-            }
-            if v.chars().count() < max {
-                v.push(ch);
-            }
-        }
-        self.caret_on = true;
-        self.dirty_paint = true;
-        if self.script.is_some() {
-            self.fire(node, "input", EventInit { data: Some(text), ..EventInit::default() });
-            if let Some(action) = self.take_pending() {
-                return action;
-            }
-        }
-        PageAction::Redraw
+        // (see `page_edit.rs`)
+        self.type_text(text)
     }
 
     fn current_value(&self, node: NodeId) -> String {
@@ -1961,24 +2031,7 @@ impl Page {
     }
 
     fn backspace_own(&mut self) -> PageAction {
-        if !self.has_text_focus_own() {
-            return PageAction::None;
-        }
-        let node = self.focus;
-        self.dl.new_input();
-        if !self.fire(node, "keydown", EventInit { key: Some("Backspace"), ..EventInit::default() }) {
-            return PageAction::Redraw;
-        }
-        let mut v = self.current_value(node);
-        v.pop();
-        self.form_values.insert(node, v);
-        self.caret_on = true;
-        self.dirty_paint = true;
-        if self.script.is_some() {
-            self.fire(node, "input", EventInit::default());
-            self.fire(node, "keyup", EventInit { key: Some("Backspace"), ..EventInit::default() });
-        }
-        PageAction::Redraw
+        self.edit_key_own(EditKey::Backspace, false, false)
     }
 
     /// Enter pressed: submits the form of a focused single-line input, adds a line to a textarea.
@@ -2027,10 +2080,44 @@ impl Page {
         self.submit_now(form, submitter)
     }
 
+    /// Escape pressed: the top-most modal dialog hears a cancelable `cancel` and then closes.
+    pub fn escape(&mut self) -> PageAction {
+        let dialog = self.doc.top_modal();
+        if dialog == NO_NODE {
+            return PageAction::None;
+        }
+        if self.fire(dialog, "cancel", EventInit::default()) {
+            self.close_dialog(dialog);
+        }
+        if let Some(action) = self.take_pending() {
+            return action;
+        }
+        PageAction::Redraw
+    }
+
+    /// Close an open dialog the way `dialog.close()` does (it leaves the top layer).
+    fn close_dialog(&mut self, dialog: NodeId) {
+        match self.doc.element_mut(dialog) {
+            Some(el) if el.has_attr(a::OPEN) => el.remove_attr(a::OPEN),
+            _ => return,
+        }
+        self.doc.top_layer.retain(|&t| t != dialog);
+        self.dirty_style = true;
+        self.fire(dialog, "close", EventInit::default());
+    }
+
     /// Build the submission of `form` without asking script.
     fn submit_now(&mut self, form: NodeId, submitter: NodeId) -> PageAction {
         if form == NO_NODE || self.doc.tag(form) != a::FORM {
             return PageAction::None;
+        }
+        // `<form method="dialog">` closes its dialog instead of submitting anything
+        if self.doc.attr(form, a::METHOD).map_or(false, |m| m.trim().eq_ignore_ascii_case("dialog")) {
+            let dialog = self.doc.closest(form, a::DIALOG);
+            if dialog != NO_NODE {
+                self.close_dialog(dialog);
+            }
+            return PageAction::Redraw;
         }
         let mut pairs: Vec<(String, String)> = Vec::new();
         // entries of `pairs` that are files: (index, the file or `None` for "nothing chosen")

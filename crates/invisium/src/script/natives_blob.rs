@@ -151,13 +151,17 @@ pub(crate) fn pin_loads(st: &mut HostState, n: NodeId, deep: bool) {
     }
 }
 
-/// `imgState(img)`: `[state, naturalWidth, naturalHeight, address]` of an image element;
-/// state 0 = no address, 1 = loading, 2 = loaded, 3 = broken (see `page_images.rs`).
+/// `imgState(img)`: `[state, naturalWidth, naturalHeight, address, load]` of an image element;
+/// state 0 = no address, 1 = loading, 2 = loaded, 3 = broken (see `page_images.rs`); `load`
+/// numbers its current load (a new one for every new attempt).
 fn n_img_state(rt: &mut Runtime, cx: &Cx, args: &[Value]) -> NRes {
     let n = super::natives::node(rt, cx, arg(args, 0))?;
-    let (state, w, h, url) = cx.st.borrow().page.image_state(n);
+    let ((state, w, h, url), seq) = {
+        let st = cx.st.borrow();
+        (st.page.image_state(n), st.page.image_load_seq(n))
+    };
     let u = rt.string(&url);
-    Ok(rt.array(&[Value::Number(state as f64), Value::Number(w.round() as f64), Value::Number(h.round() as f64), u]))
+    Ok(rt.array(&[Value::Number(state as f64), Value::Number(w.round() as f64), Value::Number(h.round() as f64), u, Value::Number(seq as f64)]))
 }
 
 pub(crate) fn install(rt: &mut Runtime, n: Value, cx: &Rc<Cx>) {

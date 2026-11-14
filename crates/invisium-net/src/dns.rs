@@ -8,6 +8,8 @@ pub(crate) const TYPE_CNAME: u16 = 5;
 pub(crate) const TYPE_AAAA: u16 = 28;
 const CLASS_IN: u16 = 1;
 const MAX_JUMPS: usize = 16;
+/// CNAMEs kept from one answer (real chains are a few links long).
+const MAX_CNAMES: usize = 16;
 
 fn derr(msg: &str) -> NetError {
     NetError::Dns(msg.to_string())
@@ -142,7 +144,15 @@ pub(crate) fn decode_response(b: &[u8], qtype: u16) -> Result<Answer, NetError> 
                     out.addrs.push(IpAddr::V6(Ipv6Addr::from(o)));
                     out.min_ttl = out.min_ttl.min(ttl);
                 }
-                TYPE_CNAME => out.cnames.push(read_name(b, rd)?.0),
+                TYPE_CNAME => {
+                    // Still read (and checked) past the cap, but not kept: a 2-byte pointer
+                    // can stand for a 255-byte name, so keeping every one let a 64 KiB
+                    // message hold about a megabyte of names.
+                    let name = read_name(b, rd)?.0;
+                    if out.cnames.len() < MAX_CNAMES {
+                        out.cnames.push(name);
+                    }
+                }
                 _ => {}
             }
         }

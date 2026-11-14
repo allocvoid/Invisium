@@ -67,6 +67,7 @@ class Node extends EventTarget {
   }
   replaceChild(fresh, old) {
     if (!(old instanceof Node) || n.parent(old) !== this) throw new DOMException('The node to be replaced is not a child of this node', 'NotFoundError');
+    checkInsert(this, fresh);  // (before anything is removed)
     var next = n.next(old);
     if (next === fresh) next = n.next(fresh);
     n.remove(old);
@@ -142,6 +143,7 @@ var childNode = {
     if (!p) return;
     var next = n.next(this);
     var skip = Array.prototype.slice.call(arguments);
+    for (var i = 0; i < skip.length; i++) checkInsert(p, skip[i]);
     while (next && skip.indexOf(next) >= 0) next = n.next(next);
     n.remove(this);
     if (arguments.length) n.insert(p, gather(arguments), next);
@@ -155,6 +157,7 @@ var parentNode = {
   append: function () { if (arguments.length) n.insert(this, gather(arguments), null); },
   prepend: function () { if (arguments.length) n.insert(this, gather(arguments), n.first(this)); },
   replaceChildren: function () {
+    for (var i = 0; i < arguments.length; i++) checkInsert(this, arguments[i]);
     var c;
     while ((c = n.first(this))) n.remove(c);
     if (arguments.length) n.insert(this, gather(arguments), null);
@@ -218,8 +221,8 @@ class DocumentFragment extends Node {
 methods(DocumentFragment.prototype, parentNode);
 mixGetters(DocumentFragment.prototype, parentGetters);
 
-// A shadow root is a fragment that hangs off its host element. The layout engine does not
-// draw shadow trees yet: the root keeps its nodes for script (queries, events), nothing more.
+// A shadow root is a fragment that hangs off its host element (host, mode, slots and adopted
+// sheets are in 43_shadow.js).
 class ShadowRoot extends DocumentFragment {
   get innerHTML() {
     var s = '';
@@ -232,10 +235,6 @@ class ShadowRoot extends DocumentFragment {
     tmp.innerHTML = v;
     while (tmp.firstChild) this.appendChild(tmp.firstChild);
   }
-  get activeElement() { return null; }
-  get adoptedStyleSheets() { return []; }
-  set adoptedStyleSheets(v) {}
-  getRootNode() { return this; }
 }
 
 // ───────────────────────────── DOMTokenList ─────────────────────────────

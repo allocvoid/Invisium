@@ -225,6 +225,20 @@ fn place(l: &Layout, items: &[BoxId], ncols: usize, nrows_explicit: usize, areas
     out
 }
 
+/// The minimum contribution of an item whose min-content contribution is `mn`: a scroll
+/// container (`overflow-x` hidden, scroll or auto; not `clip`, and the inline axis decides)
+/// with an automatic width and minimum can shrink to its padding, borders and margins.
+fn auto_minimum(l: &mut Layout, id: BoxId, mn: f32) -> f32 {
+    let st = l.st(id);
+    let scrolls = !matches!(st.overflow_x, Overflow::Visible | Overflow::Clip);
+    if scrolls && l.bx(id).kind != BoxKind::Replaced && st.width.is_auto() && st.min_width.is_auto() {
+        let e = l.edges(&st, 0.0);
+        e.pb_w() + e.m_w()
+    } else {
+        mn
+    }
+}
+
 /// Resolve column widths. With `avail == None` (intrinsic sizing) flexible tracks take their
 /// content size. Returns (min-content widths, final widths).
 fn size_columns(l: &mut Layout, tracks: &[Track], placed: &[Placed], ctx: &LenCtx, avail: Option<f32>, gap: f32) -> (Vec<f32>, Vec<f32>) {
@@ -233,6 +247,8 @@ fn size_columns(l: &mut Layout, tracks: &[Track], placed: &[Placed], ctx: &LenCt
     let mut limit = vec![0.0f32; n];
     let mut content_min = vec![0.0f32; n];
     let mut content_max = vec![0.0f32; n];
+    // an `auto` minimum takes the items' automatic minimum size (see `auto_minimum`)
+    let mut auto_min = vec![0.0f32; n];
     for p in placed {
         if p.cs != 1 || p.col >= n {
             continue;
@@ -240,6 +256,8 @@ fn size_columns(l: &mut Layout, tracks: &[Track], placed: &[Placed], ctx: &LenCt
         let (mn, mx) = l.intrinsic_outer(p.id);
         content_min[p.col] = content_min[p.col].max(mn);
         content_max[p.col] = content_max[p.col].max(mx);
+        let am = auto_minimum(l, p.id, mn);
+        auto_min[p.col] = auto_min[p.col].max(am);
     }
     let mut fr = vec![0.0f32; n];
     for (i, t) in tracks.iter().enumerate() {
@@ -247,6 +265,7 @@ fn size_columns(l: &mut Layout, tracks: &[Track], placed: &[Placed], ctx: &LenCt
             TrackBreadth::Len(_) => breadth_px(&t.min, ctx, avail).unwrap_or(0.0),
             TrackBreadth::MaxContent => content_max[i],
             TrackBreadth::Fr(_) => 0.0,
+            TrackBreadth::Auto if avail.is_some() => auto_min[i],
             _ => content_min[i],
         };
         match &t.max {
@@ -277,6 +296,7 @@ fn size_columns(l: &mut Layout, tracks: &[Track], placed: &[Placed], ctx: &LenCt
         }
         let end = (p.col + p.cs).min(n);
         let (mn, _) = l.intrinsic_outer(p.id);
+        let mn = auto_minimum(l, p.id, mn);
         let has_fr = fr[p.col..end].iter().any(|f| *f > 0.0);
         let cur: f32 = limit[p.col..end].iter().sum::<f32>() + gap * (end - p.col - 1) as f32;
         if mn > cur && !has_fr {

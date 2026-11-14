@@ -125,13 +125,15 @@ fn posted_modules_reach_only_their_worker_and_go_when_it_ends() {
     let first = posts.remove(0);
     wa.message(first);
     assert_eq!(texts(&wa.pump(1.0)), vec!["messageerror"]);
-    // a message for `a` handed to `b`: b cannot claim the module, a still can
+    // a message for `a` handed to `b`: b cannot claim the module (and the message, used
+    // up, releases it)
     let stray = posts.pop().unwrap();
     wb.message(stray);
     assert_eq!(texts(&wb.pump(1.0)), vec!["messageerror"]);
+    assert_eq!(parked_on(to_a), MAX_PARKED - 1);
     wa.message(last);
     assert_eq!(texts(&wa.pump(2.0)), vec!["module true"]);
-    assert_eq!(parked_on(to_a), MAX_PARKED - 1);
+    assert_eq!(parked_on(to_a), MAX_PARKED - 2);
     // a's end drops what waits for it
     t.p.eval("a.terminate();");
     assert_eq!(parked_on(to_a), 0);

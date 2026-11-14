@@ -207,7 +207,12 @@ fn n_metrics(rt: &mut Runtime, cx: &Cx, args: &[Value]) -> NRes {
                 let b = st.box_of(n);
                 let bw = st.page.styles.style(st.page.tree.boxes[b as usize].style).border_width;
                 let (cw, ch) = if is_root { st.page.viewport } else { ((w - bw[1] - bw[3]).max(0.0), (h - bw[0] - bw[2]).max(0.0)) };
-                let (sw, sh) = if is_root { (st.page.tree.width.max(cw), st.page.tree.height.max(ch)) } else { (cw, ch) };
+                // a clipping box scrolls over its scrollable overflow (layout/overflow.rs)
+                let (sw, sh) = if is_root {
+                    (st.page.tree.width.max(cw), st.page.tree.height.max(ch))
+                } else {
+                    st.page.tree.scroll_sizes.get(&b).map_or((cw, ch), |s| (s.0.max(cw), s.1.max(ch)))
+                };
                 [x - ox, y - oy, w, h, bw[3], bw[0], cw, ch, sw, sh]
             }
         }
@@ -272,6 +277,21 @@ fn px(v: f32) -> String {
     format!("{r}px")
 }
 
+/// A specified length as `getComputedStyle` writes it; `auto` (and intrinsic sizes) as `kw`.
+fn size_text(v: &crate::css::values::Size, kw: &str) -> String {
+    use crate::css::values::Size;
+    match v {
+        Size::Px(p) => px(*p),
+        Size::Pct(p) => format!("{}%", (p * 1000.0).round() / 1000.0),
+        Size::MinContent => "min-content".into(),
+        Size::MaxContent => "max-content".into(),
+        Size::FitContent => "fit-content".into(),
+        // (the percentage part of a calc() would need the containing block)
+        Size::Calc(c) => px(c.eval(0.0)),
+        Size::Auto => kw.into(),
+    }
+}
+
 /// computed(node, property): the resolved value of the properties scripts usually ask for.
 fn n_computed(rt: &mut Runtime, cx: &Cx, args: &[Value]) -> NRes {
     let n = node(rt, cx, arg(args, 0))?;
@@ -331,6 +351,16 @@ fn n_computed(rt: &mut Runtime, cx: &Cx, args: &[Value]) -> NRes {
                 "border-right-width" => px(s.border_width[1]),
                 "border-bottom-width" => px(s.border_width[2]),
                 "border-left-width" => px(s.border_width[3]),
+                // keywords as browsers report them (iron-fit-behavior tells "not positioned"
+                // from `top: auto`, "no limit" from `max-height: none`)
+                "top" => size_text(&s.inset[0], "auto"),
+                "right" => size_text(&s.inset[1], "auto"),
+                "bottom" => size_text(&s.inset[2], "auto"),
+                "left" => size_text(&s.inset[3], "auto"),
+                "max-width" => size_text(&s.max_width, "none"),
+                "max-height" => size_text(&s.max_height, "none"),
+                "min-width" => size_text(&s.min_width, "auto"),
+                "min-height" => size_text(&s.min_height, "auto"),
                 _ => {
                     // custom properties: `--name`
                     let mut found = String::new();
@@ -392,6 +422,8 @@ fn n_set_value(rt: &mut Runtime, cx: &Cx, args: &[Value]) -> NRes {
     let v = rt.to_string_lossy(arg(args, 1));
     let mut st = cx.st.borrow_mut();
     st.page.form_values.insert(n, v);
+    // the caret goes to the end and the undo history is dropped (see `page_edit.rs`)
+    st.page.value_set_by_script(n);
     st.fx.dirty_paint = true;
     Ok(Value::Undefined)
 }

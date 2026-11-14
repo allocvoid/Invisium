@@ -238,11 +238,11 @@ pub(crate) fn preflight_passes(
     let method_ok = matches!(method, Method::Get | Method::Head | Method::Post)
         || methods.iter().any(|m| m == method.as_str())
         || (!include && methods.iter().any(|m| m == "*"));
-    let allowed: Vec<String> = tokens(headers, "access-control-allow-headers")
+    let allowed: std::collections::HashSet<String> = tokens(headers, "access-control-allow-headers")
         .iter()
         .map(|h| h.to_ascii_lowercase())
         .collect();
-    let wildcard = !include && allowed.iter().any(|h| h == "*");
+    let wildcard = !include && allowed.contains("*");
     method_ok
         && unsafe_names.iter().all(|n| allowed.contains(n) || (wildcard && n != "authorization"))
 }
@@ -254,11 +254,12 @@ const SAFE_RESPONSE: &[&str] = &[
 
 /// Rule 5: removes the response headers a script may not see. `cross` = cross-origin CORS hop.
 pub(crate) fn filter_response_headers(headers: &mut Headers, cross: bool, include: bool) {
-    let exposed: Vec<String> = tokens(headers, "access-control-expose-headers")
+    // A set: the server picks both the field count and the list length.
+    let exposed: std::collections::HashSet<String> = tokens(headers, "access-control-expose-headers")
         .iter()
         .map(|h| h.to_ascii_lowercase())
         .collect();
-    let all = !include && exposed.iter().any(|h| h == "*");
+    let all = !include && exposed.contains("*");
     headers.retain(|name| {
         let n = name.to_ascii_lowercase();
         n != "set-cookie"

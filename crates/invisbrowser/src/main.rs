@@ -9,6 +9,9 @@ mod app_nav;
 mod app_news;
 #[cfg(test)]
 mod app_tests;
+mod edit_keys;
+#[cfg(test)]
+mod edit_tests;
 mod filedialog;
 mod glproxy;
 mod glwire;

@@ -459,6 +459,100 @@ fn the_window_serves_a_tabs_queue_a_budget_at_a_time_in_order() {
     assert_eq!(in_flight.load(Ordering::SeqCst), 0);
 }
 
+#[test]
+fn all_tabs_share_one_gl_budget_a_turn_and_none_starves() {
+    use crate::glproxy::{serve_turn, FLOOR_BYTES, SERVE_BYTES};
+    use crate::glwire::WireCmd;
+    // five tabs, each with 10 MiB of buffer writes waiting (40 x 256 KiB)
+    const CMD: usize = 256 << 10;
+    let tabs = 5;
+    let mut servers: Vec<(GlServer, InFlight)> = (0..tabs)
+        .map(|_| {
+            let f = InFlight::default();
+            let mut s = GlServer::new(f.clone());
+            let calls = vec![GlCall::Run { ctx: 5, cmds: (0..40).map(|_| WireCmd::BufferWrite { id: 1, offset: 0, bytes: vec![0; CMD] }).collect() }];
+            f.fetch_add(calls.iter().map(crate::glproxy::call_bytes).sum(), Ordering::SeqCst);
+            s.queue(calls);
+            (s, f)
+        })
+        .collect();
+    let most = SERVE_BYTES + (CMD + 64) + tabs * (FLOOR_BYTES + CMD + 64);
+    let mut turns = 0;
+    while servers.iter().any(|s| s.0.backlog()) {
+        let before: Vec<usize> = servers.iter().map(|s| s.1.load(Ordering::SeqCst)).collect();
+        serve_turn(tabs, turns % tabs, &mut |idx, budget| {
+            if servers[idx].0.backlog() {
+                servers[idx].0.serve(None, budget, &mut |_| {});
+            }
+        });
+        let served: Vec<usize> = servers.iter().zip(&before).map(|(s, b)| b - s.1.load(Ordering::SeqCst)).collect();
+        // the whole window spends one budget a turn (plus a floor a tab) ...
+        assert!(served.iter().sum::<usize>() <= most, "turn {turns}: {served:?}");
+        // ... and every tab with work got some of it
+        for (i, b) in before.iter().enumerate() {
+            assert!(*b == 0 || served[i] > 0, "turn {turns}: tab {i} starved ({served:?})");
+        }
+        turns += 1;
+        assert!(turns < 1000, "the work never drained");
+    }
+    // 50 MiB at about 8 MiB a turn: several turns, not one
+    assert!(turns >= 5, "{turns} turns");
+    assert!(servers.iter().all(|s| s.1.load(Ordering::SeqCst) == 0));
+    // a floor is about a millisecond, and even a spent budget runs one call
+    assert!(Budget::floor().until <= Instant::now() + crate::glproxy::FLOOR_TIME);
+    let (s, f) = &mut servers[0];
+    let calls = vec![GlCall::Run { ctx: 5, cmds: (0..3).map(|_| WireCmd::Present).collect() }];
+    f.fetch_add(calls.iter().map(crate::glproxy::call_bytes).sum(), Ordering::SeqCst);
+    s.queue(calls);
+    s.serve(None, &mut Budget { until: Instant::now(), bytes: 0 }, &mut |_| {});
+    assert_eq!(f.load(Ordering::SeqCst), 2 * 64, "one command of three was served");
+}
+
+#[test]
+fn a_crashed_page_threads_gl_contexts_are_released_by_the_browser() {
+    let sink: crate::loader::Sink = Arc::new(|_| {});
+    let mut b = crate::app::Browser::with_settings(sink, Settings::default());
+    b.page_wake = Some(Arc::new(|| {}));
+    let (fake, dev) = fake_dev();
+    b.gl_device = Some(dev);
+    let idx = b.new_tab("invis://newtab");
+    assert!(b.tabs[idx].pages.is_thread());
+    // the page made two contexts on the window's device
+    b.from_page(idx, FromPage::Gl(vec![GlCall::Create { seq: 1 }, GlCall::Create { seq: 2 }]));
+    b.serve_gl();
+    assert_eq!(fake.borrow().log, ["create", "create"]);
+    // more work is queued, then the engine panics on the page thread
+    b.from_page(idx, FromPage::Gl(vec![GlCall::Run { ctx: 5, cmds: vec![crate::glwire::WireCmd::Present] }]));
+    b.to_page(idx, ToPage::Panic);
+    let since = Instant::now();
+    while !b.tabs[idx].title.contains("crashed") {
+        assert!(since.elapsed() < Duration::from_secs(10), "the crash never arrived");
+        b.poll_pages();
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    // both contexts went back to the device, and nothing of the tab waits for it
+    assert_eq!(fake.borrow().log.iter().filter(|l| *l == "destroy").count(), 2, "{:?}", fake.borrow().log);
+    assert!(!b.gl_backlog());
+    b.tabs[idx].pages.stop_script();
+}
+
+#[test]
+fn a_stopped_page_waiting_for_a_gl_answer_leaves_at_once() {
+    let stop = invisium::StopHandle::new();
+    let s2 = stop.clone();
+    let page = std::thread::spawn(move || {
+        let (mut p, _from, _answer, _in_flight) = proxy(s2);
+        // the window never answers
+        p.create()
+    });
+    std::thread::sleep(Duration::from_millis(100));
+    assert!(!page.is_finished());
+    let stopped = Instant::now();
+    stop.stop();
+    assert_eq!(page.join().unwrap(), None);
+    assert!(stopped.elapsed() < Duration::from_millis(500), "leaving took {:?}", stopped.elapsed());
+}
+
 // ---- a really busy page: a loop of native work the engine's own step budget does not end ----
 
 const BUSY: &str = "<title>busy</title><script>var s = 'x'.repeat(1 << 20); for (;;) { s.indexOf('y'); }</script>";
@@ -516,17 +610,16 @@ fn a_really_busy_page_gets_bounded_coalesced_input_and_one_frame_tick() {
 #[test]
 fn network_results_a_busy_page_does_not_take_are_bounded() {
     use crate::loader::DecodedImage;
-    use crate::msg::Ask;
-    use crate::pagethread::{MAX_QUEUED_NET, NET_OVERFLOW_NOTICE};
+    use crate::pagethread::MAX_QUEUED_NET;
     let mut t = busy_thread();
     let sink = t.sink();
     for i in 0..40 {
-        let img = DecodedImage { width: 1024, height: 1024, rgba: vec![0; 4 << 20], orig_w: 1024, orig_h: 1024 };
+        let img = DecodedImage { width: 1024, height: 1024, rgba: vec![0; 4 << 20], orig_w: 1024, orig_h: 1024, final_url: None, cors: false };
         sink(NetEvent::Image { tab: 7, nav: 1, page: 0, url: format!("https://example.test/{i}.png"), result: Ok(img) });
         assert!(t.net_queued() <= MAX_QUEUED_NET, "{} bytes waiting", t.net_queued());
     }
     t.stop();
-    wait_for(&mut t, Duration::from_secs(5), |m| matches!(m, FromPage::Action { ask: Ask::Notice(n), .. } if n == NET_OVERFLOW_NOTICE));
+    wait_for(&mut t, Duration::from_secs(5), |m| matches!(m, FromPage::NetOverflow));
     let since = Instant::now();
     while t.net_queued() > 0 {
         assert!(since.elapsed() < Duration::from_secs(5), "results were never taken");
@@ -539,7 +632,7 @@ fn network_results_a_busy_page_does_not_take_are_bounded() {
 #[test]
 fn a_result_with_a_body_for_navigation_1_is_not_applied_to_navigation_2() {
     use crate::loader::DecodedImage;
-    let pixels = || Ok(DecodedImage { width: 1, height: 1, rgba: vec![255, 0, 0, 255], orig_w: 1, orig_h: 1 });
+    let pixels = || Ok(DecodedImage { width: 1, height: 1, rgba: vec![255, 0, 0, 255], orig_w: 1, orig_h: 1, final_url: None, cors: false });
     let mut t = thread();
     t.send(load(1, "<p>one"));
     t.send(load(2, "<title>two</title><p>two"));

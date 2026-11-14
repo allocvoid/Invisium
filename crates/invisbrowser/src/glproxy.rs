@@ -9,8 +9,9 @@
 //! - the bytes between page and window are counted (`InFlight`: the page adds what it sends,
 //!   the window takes off what it served); over `MAX_IN_FLIGHT` the page thread waits for the
 //!   window (stop-aware, at most `IN_FLIGHT_WAIT`) instead of running more script;
-//! - the window serves a tab's queue under a budget (`Budget`: `SERVE_TIME`, `SERVE_BYTES`) and
-//!   keeps the rest for its next turn, in order;
+//! - the window serves all tabs' queues under one budget a turn (`serve_turn`: `SERVE_TIME`,
+//!   `SERVE_BYTES`, a small floor for each tab reached after it is spent) and keeps the rest
+//!   for its next turn, in order;
 //! - read-backs are bounded by the real target (the device checks) and by `MAX_READBACK`;
 //! - a tab holds at most `MAX_CONTEXTS` contexts (all tabs together: the device's memory cap).
 
@@ -40,11 +41,13 @@ pub const MAX_IN_FLIGHT: usize = 32 << 20;
 pub const IN_FLIGHT_WAIT: Duration = Duration::from_secs(10);
 /// Largest read-back a page may ask for.
 pub const MAX_READBACK: u64 = 64 << 20;
-/// What the window serves of one tab's queue per turn.
+/// What the window serves of all tabs' queues together per turn (`serve_turn`).
 pub const SERVE_TIME: Duration = Duration::from_millis(8);
 pub const SERVE_BYTES: usize = 8 << 20;
 /// Commands of one batch run in one go on the device (a longer run is split, in order).
 const RUN_CHUNK: usize = 1024;
+/// How often a page waiting for an answer looks at its stop handle.
+const STOP_LOOK: Duration = Duration::from_millis(10);
 /// What a call without a payload counts for.
 const CALL_BYTES: usize = 64;
 
@@ -164,12 +167,20 @@ impl ProxyGl {
         (self.wake)();
         let until = Instant::now() + ANSWER_WAIT;
         loop {
+            // a stopped page leaves at once (looked at every `STOP_LOOK`)
+            if self.stop.is_stopped() {
+                return None;
+            }
             let left = until.saturating_duration_since(Instant::now());
-            match self.answers.recv_timeout(left) {
+            if left.is_zero() {
+                return None;
+            }
+            match self.answers.recv_timeout(left.min(STOP_LOOK)) {
                 Ok(a) if answer_seq(&a) == seq => return Some(a),
                 // an answer to a question that timed out earlier
                 Ok(a) => self.late(a),
-                Err(RecvTimeoutError::Timeout) | Err(RecvTimeoutError::Disconnected) => return None,
+                Err(RecvTimeoutError::Timeout) => {}
+                Err(RecvTimeoutError::Disconnected) => return None,
             }
         }
     }
@@ -260,23 +271,59 @@ fn readback_too_big(rect: Rect4) -> bool {
     w.max(0) as u64 * h.max(0) as u64 * 16 > MAX_READBACK
 }
 
-/// What the window may still serve of a tab's queue in this turn.
+/// What the window may still serve of WebGL work in this turn.
 pub struct Budget {
     pub until: Instant,
     pub bytes: usize,
 }
 
 impl Budget {
+    /// The budget of one whole turn of the window, shared by all tabs (`serve_turn`).
     pub fn new() -> Budget {
         Budget { until: Instant::now() + SERVE_TIME, bytes: SERVE_BYTES }
     }
 
-    fn spent(&self) -> bool {
+    /// What a tab with work gets once the turn's shared budget is spent: one small chunk
+    /// (`FLOOR_TIME`, `FLOOR_BYTES`; `GlServer::serve` always runs at least one call), so no
+    /// tab starves.
+    pub fn floor() -> Budget {
+        Budget { until: Instant::now() + FLOOR_TIME, bytes: FLOOR_BYTES }
+    }
+
+    pub fn spent(&self) -> bool {
         self.bytes == 0 || Instant::now() >= self.until
     }
 
     fn take(&mut self, n: usize) {
         self.bytes = self.bytes.saturating_sub(n);
+    }
+}
+
+/// Bytes of work a tab gets in a turn after the shared budget is spent (with `CALL_BYTES` a
+/// command, 256 commands without a payload).
+pub const FLOOR_BYTES: usize = 16 << 10;
+/// Time a tab gets in a turn after the shared budget is spent.
+pub const FLOOR_TIME: Duration = Duration::from_millis(1);
+
+/// One turn of the window's WebGL work over tabs `0..n`, starting with tab `first` (the
+/// caller rotates it): all of them share one `Budget::new()`, and a tab reached after it is
+/// spent gets `Budget::floor()`. `serve(idx, budget)` serves tab `idx` if it has work, and
+/// every tab with work gets at least one call.
+///
+/// The bound of a turn: time, about `SERVE_TIME` (8 ms) plus about `FLOOR_TIME` (1 ms) for
+/// each further tab with work, each of those plus the device call under way when its budget
+/// ran out (one call, or a chunk of at most `RUN_CHUNK` commands, is never cut); bytes, at
+/// most `SERVE_BYTES` plus `FLOOR_BYTES` per further tab, each plus one command over (a
+/// command is never split).
+pub fn serve_turn(n: usize, first: usize, serve: &mut dyn FnMut(usize, &mut Budget)) {
+    let mut shared = Budget::new();
+    for k in 0..n {
+        let idx = (first + k) % n;
+        if shared.spent() {
+            serve(idx, &mut Budget::floor());
+        } else {
+            serve(idx, &mut shared);
+        }
     }
 }
 
@@ -305,9 +352,12 @@ impl GlServer {
         !self.queue.is_empty()
     }
 
-    /// Serve queued calls until the budget is spent; the rest waits for the next turn.
+    /// Serve queued calls until the budget is spent (at least one call, however small the
+    /// budget: a tab with work always moves on); the rest waits for the next turn.
     pub fn serve(&mut self, dev: Option<&GlDev>, budget: &mut Budget, answer: &mut dyn FnMut(GlAnswer)) {
-        while !budget.spent() {
+        let mut first = true;
+        while first || !budget.spent() {
+            first = false;
             let Some(call) = self.queue.pop_front() else { return };
             let n = match &call {
                 GlCall::Run { .. } => 0,
@@ -336,11 +386,22 @@ impl GlServer {
                     }
                 }
                 GlCall::Run { ctx, mut cmds } => {
-                    if cmds.len() > RUN_CHUNK {
-                        let rest = cmds.split_off(RUN_CHUNK);
+                    // a chunk of at most `RUN_CHUNK` commands and what is left of the budget's
+                    // bytes (at least one command)
+                    let mut take = 0;
+                    let mut bytes = 0;
+                    for w in cmds.iter().take(RUN_CHUNK) {
+                        let b = wire_bytes(w);
+                        if take > 0 && bytes + b > budget.bytes {
+                            break;
+                        }
+                        take += 1;
+                        bytes += b;
+                    }
+                    if cmds.len() > take {
+                        let rest = cmds.split_off(take);
                         self.queue.push_front(GlCall::Run { ctx, cmds: rest });
                     }
-                    let bytes: usize = cmds.iter().map(wire_bytes).sum();
                     // every command is converted (the uniform stream must stay in step) ...
                     let mut cmds: Vec<Cmd> = cmds.into_iter().map(|w| self.uniforms.from_wire(w)).collect();
                     // ... and run only on a context of this tab

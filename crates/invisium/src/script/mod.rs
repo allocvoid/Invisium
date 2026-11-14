@@ -6,6 +6,8 @@
 
 pub(crate) mod activity;
 mod host;
+pub(crate) mod importmap;
+mod importmap_json;
 mod natives;
 mod natives_anim;
 mod natives_canvas;
@@ -13,8 +15,10 @@ mod natives_frames;
 mod natives_sockets;
 mod natives_blob;
 mod natives_clone;
+mod natives_edit;
 mod natives_env;
 mod natives_owner;
+mod natives_shadow;
 pub(crate) mod natives_worker;
 mod natives_text;
 mod natives_wasm;
@@ -24,6 +28,10 @@ mod serialize;
 mod stop;
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod tests_comp;
+#[cfg(test)]
+mod tests_comp2;
 #[cfg(test)]
 mod tests_stop;
 #[cfg(test)]
@@ -54,6 +62,14 @@ mod tests_workers3;
 mod tests_workers4;
 #[cfg(test)]
 mod tests_workers5;
+#[cfg(test)]
+mod tests_modules;
+#[cfg(test)]
+mod tests_ports;
+#[cfg(test)]
+mod tests_scroll;
+#[cfg(test)]
+mod tests_ports2;
 
 pub use host::{ConsoleLevel, ConsoleMessage};
 pub use stop::StopHandle;
@@ -80,9 +96,12 @@ const BOOTSTRAP: &str = concat!(
     include_str!("js/10_nodes.js"),
     include_str!("js/20_element.js"),
     include_str!("js/30_html.js"),
+    include_str!("js/35_mutation.js"),
     include_str!("js/40_document.js"),
+    include_str!("js/43_shadow.js"),
     include_str!("js/41_url.js"),
     include_str!("js/42_location.js"),
+    include_str!("js/44_edit.js"),
     include_str!("js/45_fetch.js"),
     include_str!("js/46_streams.js"),
     include_str!("js/47_misc.js"),
@@ -122,6 +141,8 @@ pub(crate) struct EventInit<'a> {
     pub submitter: NodeId,
     /// Modifier keys that are down: `MOD_CTRL`, `MOD_SHIFT`, `MOD_ALT`.
     pub mods: u8,
+    /// `InputEvent.inputType` of `beforeinput` / `input`.
+    pub input_type: Option<&'a str>,
 }
 
 /// With profiling on (`INVIS_PROFILE`), say which piece of script work held the main thread
@@ -147,7 +168,7 @@ pub(crate) const MOD_ALT: u8 = 4;
 
 impl Default for EventInit<'_> {
     fn default() -> Self {
-        EventInit { x: 0.0, y: 0.0, button: 0, key: None, data: None, submitter: NO_NODE, mods: 0 }
+        EventInit { x: 0.0, y: 0.0, button: 0, key: None, data: None, submitter: NO_NODE, mods: 0, input_type: None }
     }
 }
 
@@ -260,21 +281,12 @@ impl ScriptEngine {
         // all behaviour lives on prototypes, so the wrapper class needs no property hooks
         let class = rt.register_plain_host_class("Node");
         let st: Shared = Rc::new(RefCell::new(HostState::new(join, true)));
-        // Module specifiers are addresses, resolved like any other reference on the page.
-        // Bare names ("lodash") would need an import map, which does not exist yet.
+        // Module specifiers resolve through the page's import maps (`page_script.rs`); a
+        // worker's page has none, so there only addresses resolve.
         let for_resolver = st.clone();
         rt.set_module_resolver(Box::new(move |spec: &str, referrer: &str| {
-            let relative = spec.starts_with('/') || spec.starts_with("./") || spec.starts_with("../");
-            let absolute = spec.contains("://") || spec.starts_with("data:");
-            if !relative && !absolute {
-                return None;
-            }
-            let st = for_resolver.borrow();
-            if referrer.is_empty() || referrer.starts_with(INLINE_MODULE) {
-                st.page.resolve(spec)
-            } else {
-                (st.page.join)(referrer, spec)
-            }
+            let mut st = for_resolver.try_borrow_mut().ok()?;
+            st.page.resolve_module(spec, referrer)
         }));
         let (gl_class, c2d_class) = natives_canvas::classes(&mut rt);
         let activity = (worker && activity::tracking()).then(activity::Activity::new);
@@ -290,6 +302,8 @@ impl ScriptEngine {
             natives_canvas::install(&mut rt, n, &cx);
             natives_frames::install(&mut rt, n, &cx);
             natives_owner::install(&mut rt, n, &cx);
+            natives_edit::install(&mut rt, n, &cx);
+            natives_shadow::install(&mut rt, n, &cx);
         }
         natives_sockets::install(&mut rt, n, &cx);
         natives_blob::install(&mut rt, n, &cx);
@@ -557,6 +571,11 @@ impl ScriptEngine {
         self.rt.has_module(url)
     }
 
+    /// `import.meta.url` of the module registered as `key` (an inline module: the page's base).
+    pub(crate) fn set_module_meta_url(&mut self, key: &str, url: &str) {
+        self.rt.set_module_meta_url(key, url);
+    }
+
     /// Link and run the module graph rooted at `url` (a `<script type="module">`).
     pub fn run_module(&mut self, url: &str) {
         if self.live().is_none() {
@@ -656,6 +675,11 @@ impl ScriptEngine {
             let v = self.rt.string(d);
             self.keep(v);
             let _ = self.rt.set(o, "data", v);
+        }
+        if let Some(it) = init.input_type {
+            let v = self.rt.string(it);
+            self.keep(v);
+            let _ = self.rt.set(o, "inputType", v);
         }
         if init.submitter != NO_NODE {
             let v = wrap(&mut self.rt, &self.cx, init.submitter);
@@ -800,15 +824,21 @@ impl ScriptEngine {
     /// A message from another document arrived: its data as JSON text, the sender's origin
     /// and the frame element it came through (`NO_NODE` = from the document this one is
     /// framed in).
-    pub fn frame_message(&mut self, json: &str, origin: &str, through: NodeId) {
+    pub fn frame_message(&mut self, json: &str, origin: &str, through: NodeId, ports: Vec<natives_worker::Carried>) {
         let Some(ex) = self.live() else { return };
+        let mut wakes = Vec::new();
+        let ids = natives_clone::ports::land_carried(&self.cx, ports, &mut wakes);
         let j = self.rt.string(json);
         self.keep(j);
         let o = self.rt.string(origin);
         self.keep(o);
+        let ids: Vec<Value> = ids.into_iter().map(|i| Value::Number(i as f64)).collect();
+        let l = self.rt.array(&ids);
+        self.keep(l);
         let n = wrap(&mut self.rt, &self.cx, through);
-        self.call_export(ex.message, &[j, o, n], "message listener");
+        self.call_export(ex.message, &[j, o, n, l], "message listener");
         self.release();
+        self.port_wake(wakes);
     }
 
     /// Something happened on one of the page's WebSockets.
@@ -967,16 +997,22 @@ impl ScriptEngine {
 
     /// A worker's engine: a message from its owner (`None`: one that could not be carried).
     /// A message that cannot be rebuilt here fires `messageerror`.
-    pub fn worker_inbox(&mut self, data: invisium_js::CloneData) {
+    pub fn worker_inbox(&mut self, data: crate::worker::CloneData) {
+        // (a message for one of its MessagePorts)
+        if data.port != 0 {
+            self.port_arrive(data);
+            return;
+        }
         let Some(ex) = self.live() else { return };
-        self.new_entry();
-        let r = self.rt.clone_in(data, &mut natives_clone::Host { cx: &self.cx });
-        let args = match r {
-            Ok(v) => [Value::Number(0.0), self.keep(v)],
-            Err(_) => [Value::Number(1.0), Value::Undefined],
+        let mut wakes = Vec::new();
+        let (v, ports) = self.port_receive(data, None, &mut wakes);
+        let args = match v {
+            Some(v) => [Value::Number(0.0), v, ports],
+            None => [Value::Number(1.0), Value::Undefined, ports],
         };
         self.call_export(ex.inbox, &args, "message listener");
         self.release();
+        self.port_wake(wakes);
     }
 
     /// A page's engine: something happened to its worker `id` (see `page_workers.rs`).
@@ -984,12 +1020,13 @@ impl ScriptEngine {
         use crate::page::workers::OwnerEvent as E;
         let Some(ex) = self.live() else { return };
         let mut args = vec![Value::Number(id as f64)];
+        let mut wakes = Vec::new();
         match event {
             E::Message(data) => {
-                self.new_entry();
-                match self.rt.clone_in(data, &mut natives_clone::Host { cx: &self.cx }) {
-                    Ok(v) => args.extend([Value::Number(0.0), self.keep(v)]),
-                    Err(_) => args.push(Value::Number(1.0)),
+                let (v, ports) = self.port_receive(data, None, &mut wakes);
+                match v {
+                    Some(v) => args.extend([Value::Number(0.0), v, ports]),
+                    None => args.extend([Value::Number(1.0), Value::Undefined, ports]),
                 }
             }
             E::Error(e) => {
@@ -1006,6 +1043,7 @@ impl ScriptEngine {
         }
         self.call_export(ex.worker_ev, &args, "worker listener");
         self.release();
+        self.port_wake(wakes);
     }
 
     /// True once a stop handle stopped this engine, also when that happened while no

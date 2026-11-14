@@ -6,11 +6,13 @@
 mod common;
 
 mod cases;
+mod ucd;
 
-use common::{check, groups, outcome, regex, u16s, Case, NO};
+use common::{check, compile, groups, outcome, regex, u16s, Case, NO};
 
 /// `(short name, long name, a member, a non-member)` for every leaf category. The members
-/// were checked against Python's `unicodedata` (Unicode 15.0.0). `¦XXXX` is one code unit.
+/// were checked against Python's `unicodedata` (Unicode 15.0.0); the table is now Unicode
+/// 16.0.0, where they are unchanged. `¦XXXX` is one code unit.
 const LEAVES: &[(&str, &str, &str, &str)] = &[
     ("Lu", "Uppercase_Letter", "B", "a"),
     ("Ll", "Lowercase_Letter", "b", "A"),
@@ -98,6 +100,34 @@ fn scripts_by_name_and_code() {
 #[test]
 fn unknown_and_miscased_names() {
     check("unknown", cases::UNKNOWN);
+}
+
+#[test]
+fn every_ecmascript_binary_property_parses() {
+    assert_eq!(ucd::ES_BINARY.len(), 53);
+    for (name, alias) in ucd::ES_BINARY {
+        for n in [name, alias].into_iter().filter(|n| !n.is_empty()) {
+            for flags in ["u", "iu", "v"] {
+                let pattern = format!(r"\p{{{n}}}[\P{{{n}}}]");
+                assert!(compile(&pattern, flags).is_ok(), "/{pattern}/{flags} does not compile");
+            }
+        }
+    }
+}
+
+#[test]
+fn unicode_16_binary_properties() {
+    check("ucd binary", ucd::BINARY);
+}
+
+#[test]
+fn unicode_16_scripts_and_extensions() {
+    check("ucd scripts", ucd::SCRIPTS);
+}
+
+#[test]
+fn case_folding_and_site_patterns() {
+    check("ucd other", ucd::OTHER);
 }
 
 #[test]

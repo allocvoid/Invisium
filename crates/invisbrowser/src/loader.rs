@@ -20,6 +20,11 @@ pub struct DecodedImage {
     /// Intrinsic size (before any downscaling).
     pub orig_w: u32,
     pub orig_h: u32,
+    /// Where the response came from after redirects, if that is not the address asked for.
+    pub final_url: Option<String>,
+    /// It was asked for as a CORS request (`<img crossorigin>`) and the network stack let it
+    /// through: the server allowed the page to read it.
+    pub cors: bool,
 }
 
 pub enum NetEvent {
@@ -452,20 +457,21 @@ pub fn fetch_document(net: &NetService, sink: &Sink, tab: u64, nav: u64, url: Ur
     )
 }
 
-/// A decoded image is on the GPU as `id`: tell the page (its elements then hear `load`). The
-/// pixels of an image the page made itself (`blob:`, `data:`) stay with the page too, for
-/// `drawImage`; the page keeps no other origin's pixels.
+/// A decoded image is on the GPU as `id`: tell the page (its elements then hear `load`). Its
+/// pixels stay with the page too (see `keep_pixels`).
 pub fn image_arrived(page: &mut Page, url: &str, img: DecodedImage, id: invisium::draw::ImageId) {
     let paint = invisium::paint::PaintImage { id, width: img.orig_w as f32, height: img.orig_h as f32 };
-    if is_own_image(url) {
-        page.image_pixels(url, img.width, img.height, img.rgba);
-    }
+    keep_pixels(page, url, &img);
     page.image_ready(url, paint);
 }
 
-/// An image of bytes the page made itself (`blob:`, `data:`): its pixels stay with the page.
-pub fn is_own_image(url: &str) -> bool {
-    is_object_address(url) || url.as_bytes().get(..5).is_some_and(|b| b.eq_ignore_ascii_case(b"data:"))
+/// Give the page a copy of a decoded image's pixels with how they were fetched, for
+/// `drawImage`, patterns, textures and bitmaps: the page decides whether its scripts may read
+/// them (its own bytes, its own origin, or a CORS answer) or only draw them (tainting).
+pub fn keep_pixels(page: &mut Page, url: &str, img: &DecodedImage) {
+    if page.wants_image_pixels() {
+        page.image_pixels_from(url, img.final_url.as_deref(), img.cors, img.width, img.height, img.rgba.clone());
+    }
 }
 
 /// The pixels of an inline SVG element's markup at `pw` x `ph`, or `None` if it cannot be drawn.
@@ -493,10 +499,10 @@ pub fn decode_image_bytes(body: &[u8], mime: &str) -> Result<DecodedImage, NetEr
         let k = (1024.0 / w.max(h)).min(2.0).max(0.01);
         let (pw, ph) = ((w * k).round().max(1.0) as u32, (h * k).round().max(1.0) as u32);
         let rgba = svg::rasterize(&src, pw, ph, Rgba::BLACK).ok_or_else(|| NetError::Protocol("unsupported SVG".into()))?;
-        return Ok(DecodedImage { width: pw, height: ph, rgba, orig_w: w.round().max(1.0) as u32, orig_h: h.round().max(1.0) as u32 });
+        return Ok(DecodedImage { width: pw, height: ph, rgba, orig_w: w.round().max(1.0) as u32, orig_h: h.round().max(1.0) as u32, final_url: None, cors: false });
     }
     let d = images::decode(body, 2048, 2048, 40_000_000).map_err(NetError::Protocol)?;
-    Ok(DecodedImage { width: d.width, height: d.height, rgba: d.rgba, orig_w: d.orig_width, orig_h: d.orig_height })
+    Ok(DecodedImage { width: d.width, height: d.height, rgba: d.rgba, orig_w: d.orig_width, orig_h: d.orig_height, final_url: None, cors: false })
 }
 
 #[cfg(not(feature = "images"))]
@@ -616,6 +622,12 @@ fn fetch_for(net: &NetService, sink: &Sink, tab: u64, nav: u64, page: &mut Page,
         };
         let mut req = Request::get(url, kind);
         stamp(&mut req);
+        // `<img crossorigin>`: a CORS request, as a script's `fetch` is made
+        let cors = r.kind == ResKind::Image && r.cors.is_some();
+        if cors {
+            req.mode = FetchMode::Cors;
+            req.credentials = if r.cors == Some(1) { Credentials::Include } else { Credentials::SameOrigin };
+        }
         let sink = sink.clone();
         let handle = match r.kind {
             ResKind::Stylesheet => {
@@ -633,7 +645,16 @@ fn fetch_for(net: &NetService, sink: &Sink, tab: u64, nav: u64, page: &mut Page,
             ResKind::Image => {
                 let u = r.url.clone();
                 // decoding happens here, on the network thread, never on the UI thread
-                net.fetch(req, move |result| sink(NetEvent::Image { tab, nav, page: pid, url: u, result: result.and_then(|resp| decode_image(&resp)) }))
+                net.fetch(req, move |result| {
+                    let result = result.and_then(|resp| {
+                        let mut img = decode_image(&resp)?;
+                        let last = resp.url.as_str();
+                        img.final_url = (last != u).then(|| last.to_string());
+                        img.cors = cors;
+                        Ok(img)
+                    });
+                    sink(NetEvent::Image { tab, nav, page: pid, url: u, result })
+                })
             }
         };
         handles.push(handle);
@@ -931,6 +952,11 @@ pub(crate) fn test_downloads() -> PathBuf {
     .clone()
 }
 
+/// Image requests through the real network stack against local servers.
+#[cfg(test)]
+#[path = "loader_img_tests.rs"]
+mod img_net_tests;
+
 #[cfg(test)]
 mod download_tests {
     use super::*;
@@ -967,7 +993,7 @@ mod download_tests {
     }
 
     /// An RGBA PNG of `w` x `h` pixels: one stored (uncompressed) deflate block.
-    fn tiny_png(w: u32, h: u32) -> Vec<u8> {
+    pub(super) fn tiny_png(w: u32, h: u32) -> Vec<u8> {
         fn crc(data: &[u8]) -> u32 {
             let mut c = 0xffff_ffffu32;
             for &b in data {
@@ -1047,6 +1073,65 @@ mod download_tests {
         // `load` came as a task, and the image drew on a canvas
         let log: Vec<String> = page.take_console().into_iter().map(|m| m.text).collect();
         assert!(log.iter().any(|l| l == "loaded 3x2 0,0,200,255,80,0,200,255"), "{log:?}");
+    }
+
+    #[test]
+    fn a_canvas_png_decodes_with_the_image_decoder_and_fetched_pixels_keep_their_origin() {
+        let (mut page, fonts) = page_of(
+            "<canvas id=c width=5 height=3></canvas><script>
+            var ctx = document.getElementById('c').getContext('2d');
+            ctx.fillStyle = 'rgba(200, 10, 30, 0.5)'; ctx.fillRect(0, 0, 3, 3);
+            ctx.fillStyle = '#0a0'; ctx.fillRect(3, 1, 2, 2);
+            window.url = document.getElementById('c').toDataURL();
+            window.want = Array.from(ctx.getImageData(0, 0, 5, 3).data).join(',');
+            var mk = function (u, co) { var i = new Image(); if (co) i.crossOrigin = co; i.src = u; return i; };
+            window.imgs = [mk('https://example.test/a.png'), mk('https://example.test/r.png'), mk('https://other.test/c.png', 'anonymous')];
+            </script>",
+        );
+        page.eval("console.log(url); console.log(want);");
+        let log: Vec<String> = page.take_console().into_iter().map(|m| m.text).collect();
+        let b64 = log[0].strip_prefix("data:image/png;base64,").expect("a PNG address");
+        let bytes = base64_test_decode(b64);
+        let img = decode_image_bytes(&bytes, "image/png").expect("the image decoder reads it");
+        let got: Vec<String> = img.rgba.iter().map(|b| b.to_string()).collect();
+        assert_eq!((img.width, img.height), (5, 3));
+        assert_eq!(got.join(","), log[1]);
+        // what the network said travels with the pixels: a redirect to another origin taints,
+        // a CORS answer does not
+        let reqs = page.take_requests();
+        assert_eq!(reqs.iter().find(|r| r.url.ends_with("c.png")).and_then(|r| r.cors), Some(0));
+        let pic = |final_url: Option<&str>, cors: bool| DecodedImage { width: 1, height: 1, rgba: vec![1, 2, 3, 255], orig_w: 1, orig_h: 1, final_url: final_url.map(String::from), cors };
+        image_arrived(&mut page, "https://example.test/a.png", pic(None, false), 1);
+        image_arrived(&mut page, "https://example.test/r.png", pic(Some("https://other.test/x.png"), false), 2);
+        image_arrived(&mut page, "https://other.test/c.png", pic(None, true), 3);
+        page.pump(10.0);
+        page.update(&mut fonts.borrow_mut());
+        page.eval(
+            "imgs.forEach(function (i, k) { var c = document.createElement('canvas'), x = c.getContext('2d'); x.drawImage(i, 0, 0);
+             try { console.log(k + ' ' + x.getImageData(0, 0, 1, 1).data.join(',')); } catch (e) { console.log(k + ' ' + e.name); } });",
+        );
+        let log: Vec<String> = page.take_console().into_iter().map(|m| m.text).collect();
+        assert_eq!(log, ["0 1,2,3,255", "1 SecurityError", "2 1,2,3,255"]);
+    }
+
+    fn base64_test_decode(s: &str) -> Vec<u8> {
+        let val = |c: u8| match c {
+            b'A'..=b'Z' => c - b'A',
+            b'a'..=b'z' => c - b'a' + 26,
+            b'0'..=b'9' => c - b'0' + 52,
+            b'+' => 62,
+            _ => 63,
+        } as u32;
+        let s: Vec<u8> = s.bytes().filter(|&c| c != b'=').collect();
+        let mut out = Vec::new();
+        for q in s.chunks(4) {
+            let mut n = 0u32;
+            for (i, &c) in q.iter().enumerate() {
+                n |= val(c) << (18 - 6 * i);
+            }
+            out.extend_from_slice(&n.to_be_bytes()[1..q.len()]);
+        }
+        out
     }
 
     #[test]

@@ -14,7 +14,7 @@ impl Browser {
     pub fn to_page(&mut self, idx: usize, msg: ToPage) {
         let Some(id) = self.tabs.get(idx).map(|t| t.id) else { return };
         use crate::msg::Pointer as P;
-        if matches!(msg, ToPage::Pointer(P::Down { .. } | P::Up { .. } | P::UpOutside { .. }) | ToPage::Key(_) | ToPage::Text(_)) {
+        if matches!(msg, ToPage::Pointer(P::Down { .. } | P::Up { .. } | P::UpOutside { .. }) | ToPage::Key(_) | ToPage::Text(_) | ToPage::EditKey { .. } | ToPage::Paste(_)) {
             self.tabs[idx].gesture = Some(Instant::now());
         }
         self.outbox.push_back((id, msg));
@@ -58,9 +58,9 @@ impl Browser {
         any
     }
 
-    /// Run the WebGL work page threads queued, each tab within its budget (`glproxy::Budget`),
-    /// starting with a different tab each time; a picture held back for it is shown once its
-    /// work ran. True if work is still waiting.
+    /// Run the WebGL work page threads queued, all tabs from one budget a turn
+    /// (`glproxy::serve_turn`), starting with a different tab each time; a picture held back
+    /// for a tab is shown once its work ran. True if work is still waiting.
     pub fn serve_gl(&mut self) -> bool {
         let n = self.tabs.len();
         if n == 0 || !self.tabs.iter().any(|t| t.pages.gl_backlog()) {
@@ -68,23 +68,22 @@ impl Browser {
         }
         self.gl_turn = (self.gl_turn + 1) % n;
         let dev = self.gl_device.clone();
-        let mut left = false;
-        for k in 0..n {
-            let idx = (self.gl_turn + k) % n;
-            if !self.tabs[idx].pages.gl_backlog() {
-                continue;
+        let (tabs, active) = (&mut self.tabs, self.active);
+        let (mut left, mut fresh) = (false, false);
+        crate::glproxy::serve_turn(n, self.gl_turn, &mut |idx, budget| {
+            let tab = &mut tabs[idx];
+            if !tab.pages.gl_backlog() {
+                return;
             }
-            let mut budget = crate::glproxy::Budget::new();
-            self.tabs[idx].pages.serve_gl(dev.as_ref(), &mut budget);
-            if self.tabs[idx].pages.gl_backlog() {
+            tab.pages.serve_gl(dev.as_ref(), budget);
+            if tab.pages.gl_backlog() {
                 left = true;
-            } else if let Some(f) = self.tabs[idx].held_frame.take() {
-                self.tabs[idx].frame = Some(f);
-                if idx == self.active {
-                    self.fresh_frame = true;
-                }
+            } else if let Some(f) = tab.held_frame.take() {
+                tab.frame = Some(f);
+                fresh |= idx == active;
             }
-        }
+        });
+        self.fresh_frame |= fresh;
         left
     }
 
@@ -252,6 +251,15 @@ impl Browser {
                 self.changed = true;
             }
             FromPage::Stopped => self.say("A script on this page was stopped"),
+            FromPage::NetOverflow => self.say(crate::pagethread::NET_OVERFLOW_NOTICE),
+            // only the page in front, right after the user's own key (see `window.rs`)
+            FromPage::Copy(mut text) => {
+                if active && self.tabs[idx].recent_gesture() {
+                    // bounded here too: the window does not trust the page's word
+                    crate::edit_keys::cut_to(&mut text, invisium::page::MAX_PASTE);
+                    self.copied = Some(text);
+                }
+            }
             FromPage::FontSync(round) => {
                 let tab = self.tabs[idx].id;
                 self.font_synced(tab, round);

@@ -14,6 +14,11 @@ const MAX_GROUPS: u32 = 0xFFFE;
 /// Cap on AST nodes, so a huge pattern is refused before it costs much memory. A program
 /// within the compiler's size cap never needs more.
 const MAX_NODES: usize = 1 << 19;
+/// Cap on the memory of the distinct class sets the parser keeps (each is stored twice: in
+/// `sets` and as a `set_index` key). The compiler charges every set it keeps against its own
+/// cap at 8 bytes per range, so a pattern whose distinct sets need more than a few times that
+/// cannot compile anyway; the headroom is for `i`, where case closure can merge ranges.
+const MAX_SET_BYTES: usize = 8 * crate::compile::MAX_PROGRAM_BYTES;
 
 pub(crate) fn parse(pattern: &[u16], flags: Flags) -> Result<Ast, SyntaxError> {
     let unicode = flags.unicode || flags.unicode_sets;
@@ -30,6 +35,7 @@ pub(crate) fn parse(pattern: &[u16], flags: Flags) -> Result<Ast, SyntaxError> {
         nullable: Vec::new(),
         sets: Vec::new(),
         set_index: HashMap::new(),
+        set_bytes: 0,
         group_count: 0,
         names: Vec::new(),
         name_index: HashMap::new(),
@@ -98,6 +104,8 @@ pub(crate) struct Parser<'a> {
     nullable: Vec<bool>,
     sets: Vec<CharSet>,
     set_index: HashMap<CharSet, u32>,
+    /// Bytes held by `sets` and `set_index`, against `MAX_SET_BYTES`.
+    set_bytes: usize,
     group_count: u32,
     names: Vec<(String, usize)>,
     name_index: HashMap<String, u32>,
@@ -135,18 +143,24 @@ impl Parser<'_> {
         (self.nodes.len() - 1) as NodeId
     }
 
-    /// Add a class node; equal sets are stored once (`set` must be normalized).
-    pub(crate) fn add_class(&mut self, set: CharSet, negate: bool) -> NodeId {
+    /// Add a class node; equal sets are stored once (`set` must be normalized). A new set
+    /// that takes the stored sets past `MAX_SET_BYTES` is "regular expression too large".
+    pub(crate) fn add_class(&mut self, set: CharSet, negate: bool) -> Result<NodeId, SyntaxError> {
         let index = match self.set_index.get(&set) {
             Some(&index) => index,
             None => {
+                let one = std::mem::size_of::<CharSet>() + std::mem::size_of_val(set.ranges());
+                self.set_bytes = self.set_bytes.saturating_add(2 * one + std::mem::size_of::<u32>());
+                if self.set_bytes > MAX_SET_BYTES {
+                    return self.err("regular expression too large", self.pos);
+                }
                 let index = self.sets.len() as u32;
                 self.sets.push(set.clone());
                 self.set_index.insert(set, index);
                 index
             }
         };
-        self.add(Node::Class { set: index, negate }, false)
+        Ok(self.add(Node::Class { set: index, negate }, false))
     }
 
     fn nullable(&self, id: NodeId) -> bool {

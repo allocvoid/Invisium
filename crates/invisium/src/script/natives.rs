@@ -93,7 +93,11 @@ fn proto_for(st: &HostState, id: NodeId) -> Option<Value> {
     let key = match &st.page.doc.node(id).data {
         NodeData::Element(e) => {
             if e.tag == st.fragment_tag {
-                "#fragment"
+                if st.page.doc.is_shadow_root(id) {
+                    "#shadow"
+                } else {
+                    "#fragment"
+                }
             } else if let Some(p) = st.protos.get(&e.tag) {
                 return Some(*p);
             } else if e.tag.as_str().contains('-') {
@@ -212,7 +216,12 @@ fn can_have_children(st: &HostState, n: NodeId) -> bool {
 /// Bookkeeping after `n` was attached under a connected parent.
 /// Does the subtree at `n` contain an element that owns a style sheet?
 fn has_sheet_owner(st: &HostState, n: NodeId) -> bool {
-    std::iter::once(n).chain(st.page.doc.descendants(n)).any(|d| matches!(st.page.doc.tag(d), a::STYLE | a::LINK))
+    let doc = &st.page.doc;
+    if doc.has_shadow_trees() {
+        // (a host brings the sheets of its shadow tree along)
+        return std::iter::once(n).chain(doc.shadow_including_descendants(n)).any(|d| matches!(doc.tag(d), a::STYLE | a::LINK));
+    }
+    std::iter::once(n).chain(doc.descendants(n)).any(|d| matches!(doc.tag(d), a::STYLE | a::LINK))
 }
 
 fn note_inserted(st: &mut HostState, parent: NodeId, n: NodeId) {
@@ -245,6 +254,31 @@ fn note_removing(st: &mut HostState, n: NodeId) {
     if st.page.focus != NO_NODE && st.page.doc.contains(n, st.page.focus) {
         st.fx.focus = Some(NO_NODE);
     }
+    // a removed modal dialog leaves the top layer
+    if !st.page.doc.top_layer.is_empty() {
+        let doc = &mut st.page.doc;
+        let gone: Vec<NodeId> = doc.top_layer.iter().copied().filter(|&t| doc.contains(n, t)).collect();
+        doc.top_layer.retain(|t| !gone.contains(t));
+    }
+}
+
+/// `topLayer(el, add)`: put a modal dialog on top of the top layer, or take it off. Returns
+/// false when the top layer is full (the dialog is then not shown).
+fn n_top_layer(rt: &mut Runtime, cx: &Cx, args: &[Value]) -> NRes {
+    let n = node(rt, cx, arg(args, 0))?;
+    let add = rt.to_boolean(arg(args, 1));
+    let mut st = cx.st.borrow_mut();
+    let st = &mut *st;
+    let doc = &mut st.page.doc;
+    doc.top_layer.retain(|&t| t != n);
+    if add {
+        if doc.top_layer.len() >= crate::dom::MAX_TOP_LAYER {
+            return Ok(Value::Bool(false));
+        }
+        doc.top_layer.push(n);
+    }
+    st.fx.dirty_style = true;
+    Ok(Value::Bool(true))
 }
 
 fn n_kind(rt: &mut Runtime, cx: &Cx, args: &[Value]) -> NRes {
@@ -321,7 +355,11 @@ fn n_insert(rt: &mut Runtime, cx: &Cx, args: &[Value]) -> NRes {
         let st = &mut *st;
         if !can_have_children(st, parent) {
             Some(("HierarchyRequestError", "this node cannot have children"))
-        } else if st.page.doc.contains(child, parent) {
+        } else if st.page.doc.composed_contains(child, parent) {
+            // shadow-including: a host may not go into its own shadow tree (a cycle through
+            // the host link)
+            Some(("HierarchyRequestError", "the new child contains the parent"))
+        } else if st.is_fragment(child) && st.page.doc.children(child).any(|m| st.page.doc.composed_contains(m, parent)) {
             Some(("HierarchyRequestError", "the new child contains the parent"))
         } else if matches!(st.page.doc.node(child).data, NodeData::Document) {
             Some(("HierarchyRequestError", "a document cannot be inserted"))
@@ -487,6 +525,10 @@ fn n_get_attr(rt: &mut Runtime, cx: &Cx, args: &[Value]) -> NRes {
 }
 
 fn attr_effects(st: &mut HostState, n: NodeId, name: Atom) {
+    // a dialog that loses `open` leaves the top layer
+    if name == a::OPEN && !st.page.doc.top_layer.is_empty() && st.page.doc.attr(n, a::OPEN).is_none() {
+        st.page.doc.top_layer.retain(|&t| t != n);
+    }
     if matches!(name, a::SRC | a::HREF) {
         super::natives_blob::pin_loads(st, n, false);
     }
@@ -534,7 +576,12 @@ fn n_set_attr(rt: &mut Runtime, cx: &Cx, args: &[Value]) -> NRes {
             }
             None => false,
         };
-        if changed {
+        // the same address again for a broken image is a new attempt (a loaded one stays)
+        let retry = !changed
+            && matches!(atom, a::SRC | a::SRCSET)
+            && matches!(st.page.doc.tag(n), a::IMG | a::INPUT)
+            && st.page.image_state(n).0 == crate::page::images::BROKEN;
+        if changed || retry {
             attr_effects(st, n, atom);
         }
         // a custom element hears about every `setAttribute`, even one that sets the same value
@@ -776,6 +823,7 @@ pub(crate) fn install(rt: &mut Runtime, n: Value, cx: &Rc<Cx>) {
         ("getAttr", 2, n_get_attr),
         ("setAttr", 3, n_set_attr),
         ("removeAttr", 2, n_remove_attr),
+        ("topLayer", 2, n_top_layer),
         ("hasAttr", 2, n_has_attr),
         ("attrNames", 1, n_attr_names),
         ("query", 3, n_query),

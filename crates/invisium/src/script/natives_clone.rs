@@ -18,13 +18,22 @@
 //! have at most `MAX_PARKED` waiting, and a worker's entries go when it ends (`purge_worker`).
 
 use super::natives::{arg, def, Cx, NRes, Native};
-use invisium_js::{ClassId, CloneData, CloneFailure, CloneHost, ErrorKind, JsError, Runtime, Value};
+use invisium_js::{ClassId, CloneFailure, CloneHost, ErrorKind, JsError, Runtime, Value};
+use ports::{Carried, Message};
 use std::rc::Rc;
 use std::sync::{Arc, Mutex};
+
+/// MessagePorts whose ends may be in different engines.
+#[path = "natives_ports.rs"]
+pub(crate) mod ports;
 
 /// Tags of the host records in a `CloneData`.
 const TAG_BLOB: u32 = 1;
 const TAG_MODULE: u32 = 2;
+/// A MessagePort the message carries (its id).
+const TAG_PORT: u32 = 3;
+/// The mark an ImageData leaves beside its pixels (width, height, colour space).
+const TAG_IMAGEDATA: u32 = 4;
 /// Stand-ins of all clones open at once.
 const MAX_ITEMS: usize = 100_000;
 /// Clones open at once (nested by getters that post).
@@ -44,6 +53,8 @@ pub(crate) struct Channel {
 pub(crate) enum CloneItem {
     Blob { bytes: Vec<u8>, mime: String, file: Option<(String, f64)> },
     Module(Arc<invisium_wasm::Module>),
+    Port(u64),
+    ImageData { width: u32, height: u32, space: String },
 }
 
 /// One clone script opened.
@@ -53,6 +64,8 @@ struct Open {
     bytes: usize,
     /// Modules parked for it (dropped again if it fails).
     parked: Vec<u128>,
+    /// The MessagePorts of its transfer list (`clonePorts`), in order.
+    ports: Vec<u64>,
 }
 
 /// An engine's side of cloning: the stand-ins' class, the open clones and their stand-ins,
@@ -68,11 +81,13 @@ pub(crate) struct CloneState {
     /// The channel the message being rebuilt came on (set by whoever calls `clone_in`).
     pub receiving: Option<Channel>,
     pub make: Value,
+    /// This engine's MessagePorts that are entangled with other engines.
+    pub ports: ports::PortTable,
 }
 
 impl Default for CloneState {
     fn default() -> Self {
-        CloneState { class: None, slots: Vec::new(), free: Vec::new(), open: Vec::new(), next_tok: 1, current: None, receiving: None, make: Value::Undefined }
+        CloneState { class: None, slots: Vec::new(), free: Vec::new(), open: Vec::new(), next_tok: 1, current: None, receiving: None, make: Value::Undefined, ports: ports::PortTable::default() }
     }
 }
 
@@ -147,6 +162,16 @@ pub(crate) fn unpark(keys: &[u128]) {
     }
 }
 
+/// The modules parked under `keys` may now be claimed by the receiver of `chan` only (the
+/// message they are in was passed on to another engine).
+pub(crate) fn rebind(keys: &[u128], chan: Channel) {
+    if !keys.is_empty() {
+        for e in parked().iter_mut().filter(|e| keys.contains(&e.key)) {
+            e.chan = chan;
+        }
+    }
+}
+
 /// Drops every module parked to or from worker `id` (it ended).
 pub(crate) fn purge_worker(id: u32) {
     parked().retain(|e| e.chan.worker != id);
@@ -156,6 +181,12 @@ pub(crate) fn purge_worker(id: u32) {
 #[cfg(test)]
 pub(crate) fn parked_on(chan: Channel) -> usize {
     parked().iter().filter(|e| e.chan == chan).count()
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Blob bytes `cloneItem` copied on this thread (for tests).
+    pub(crate) static COPIED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 fn fail(message: &str) -> JsError {
@@ -171,7 +202,7 @@ fn n_clone_open(rt: &mut Runtime, cx: &Cx, _args: &[Value]) -> NRes {
     let c = &mut st.clone;
     let tok = c.next_tok;
     c.next_tok = c.next_tok.wrapping_add(1).max(1);
-    c.open.push(Open { tok, slots: Vec::new(), bytes: 0, parked: Vec::new() });
+    c.open.push(Open { tok, slots: Vec::new(), bytes: 0, parked: Vec::new(), ports: Vec::new() });
     Ok(Value::Number(tok as f64))
 }
 
@@ -182,11 +213,74 @@ fn n_clone_close(rt: &mut Runtime, cx: &Cx, args: &[Value]) -> NRes {
     Ok(Value::Undefined)
 }
 
+/// `clonePorts(tok, ids)`: the MessagePorts of clone `tok`'s transfer list (each one of this
+/// engine's entangled ports, none twice). Null, or [exception name, text].
+fn n_clone_ports(rt: &mut Runtime, cx: &Cx, args: &[Value]) -> NRes {
+    let tok = rt.to_number(arg(args, 0)) as u32;
+    let list = arg(args, 1);
+    let len = rt.get(list, "length").map(|l| rt.to_number(l)).unwrap_or(0.0);
+    let len = if len.is_finite() { (len.max(0.0) as u32).min(ports::MAX_PORTS as u32 + 1) } else { 0 };
+    let mut ids = Vec::new();
+    for i in 0..len {
+        let v = rt.get_index(list, i).unwrap_or(Value::Undefined);
+        ids.push(rt.to_number(v));
+    }
+    let mut st = cx.st.borrow_mut();
+    let c = &mut st.clone;
+    let mut out: Vec<u64> = Vec::new();
+    for x in ids {
+        let id = if x.is_finite() && x >= 0.0 { x as u64 } else { 0 };
+        if !c.ports.holds(id) {
+            drop(st);
+            return Ok(refusal(rt, "DataCloneError", "A MessagePort in the transfer list is detached or closed."));
+        }
+        if out.contains(&id) {
+            drop(st);
+            return Ok(refusal(rt, "DataCloneError", "A MessagePort appears more than once in the transfer list."));
+        }
+        out.push(id);
+    }
+    match c.open.iter_mut().find(|o| o.tok == tok) {
+        Some(o) => {
+            o.ports = out;
+            Ok(Value::Null)
+        }
+        None => {
+            drop(st);
+            Ok(refusal(rt, "DataCloneError", "no clone is open"))
+        }
+    }
+}
+
+pub(crate) fn refusal(rt: &mut Runtime, name: &str, text: &str) -> Value {
+    let a = rt.string(name);
+    let b = rt.string(text);
+    rt.array(&[a, b])
+}
+
 /// `cloneItem(tok, kind, ...)`: a stand-in, in clone `tok`, for a Blob (1: bytes, type, name
-/// or null, last modified) or a WebAssembly module (2: its number).
+/// or null, last modified), a WebAssembly module (2: its number), a MessagePort of the
+/// transfer list (3: its id) or the mark of an ImageData (4: width, height, colour space).
 fn n_clone_item(rt: &mut Runtime, cx: &Cx, args: &[Value]) -> NRes {
     let tok = rt.to_number(arg(args, 0)) as u32;
     let kind = rt.to_number(arg(args, 1)) as i32;
+    // A Blob's bytes are refused before they are copied when their length alone breaks the
+    // bound. The length comes from `byteLength` (script could make it look smaller: then the
+    // check after the copy still refuses, at the cost of that one copy of its own bytes).
+    // Read before the checks below, since a getter may run script.
+    let pre = match kind {
+        1 => match rt.get(arg(args, 2), "byteLength") {
+            Ok(v) => {
+                let n = rt.to_number(v);
+                if n.is_finite() && n > 0.0 { n.min(usize::MAX as f64) as usize } else { 0 }
+            }
+            Err(_) => 0,
+        },
+        _ => 0,
+    };
+    if cx.st.borrow().clone.open_bytes().saturating_add(pre) > CLONE_LIMIT {
+        return Err(rt.throw_error("RangeError", &format!("The value is too large to clone (over {CLONE_LIMIT} bytes).")));
+    }
     {
         let st = cx.st.borrow();
         if !st.clone.open.iter().any(|o| o.tok == tok) {
@@ -201,6 +295,8 @@ fn n_clone_item(rt: &mut Runtime, cx: &Cx, args: &[Value]) -> NRes {
     let item = match kind {
         1 => {
             let bytes = rt.buffer_bytes(arg(args, 2)).unwrap_or_default();
+            #[cfg(test)]
+            COPIED.with(|c| c.set(c.get() + bytes.len()));
             let mime = rt.to_string_lossy(arg(args, 3));
             let file = match arg(args, 4) {
                 Value::Null | Value::Undefined => None,
@@ -210,6 +306,22 @@ fn n_clone_item(rt: &mut Runtime, cx: &Cx, args: &[Value]) -> NRes {
                 }
             };
             CloneItem::Blob { bytes, mime, file }
+        }
+        3 => {
+            let x = rt.to_number(arg(args, 2));
+            let id = if x.is_finite() && x >= 0.0 { x as u64 } else { 0 };
+            let listed = cx.st.borrow().clone.open.iter().any(|o| o.tok == tok && o.ports.contains(&id));
+            if !listed {
+                return Err(rt.throw_error("TypeError", "A MessagePort could not be cloned because it was not transferred."));
+            }
+            CloneItem::Port(id)
+        }
+        4 => {
+            let dim = |v: f64| if v.is_finite() && v >= 0.0 { v.min(u32::MAX as f64) as u32 } else { 0 };
+            let width = dim(rt.to_number(arg(args, 2)));
+            let height = dim(rt.to_number(arg(args, 3)));
+            let space = rt.to_string_lossy(arg(args, 4)).chars().take(32).collect();
+            CloneItem::ImageData { width, height, space }
         }
         _ => {
             let n = rt.to_number(arg(args, 2));
@@ -222,7 +334,7 @@ fn n_clone_item(rt: &mut Runtime, cx: &Cx, args: &[Value]) -> NRes {
     };
     let size = match &item {
         CloneItem::Blob { bytes, mime, file } => bytes.len() + mime.len() + file.as_ref().map_or(0, |f| f.0.len()) + 32,
-        CloneItem::Module(_) => 32,
+        CloneItem::Module(_) | CloneItem::Port(_) | CloneItem::ImageData { .. } => 32,
     };
     if cx.st.borrow().clone.open_bytes().saturating_add(size) > CLONE_LIMIT {
         return Err(rt.throw_error("RangeError", &format!("The value is too large to clone (over {CLONE_LIMIT} bytes).")));
@@ -262,10 +374,17 @@ fn n_clone_hooks(rt: &mut Runtime, cx: &Cx, args: &[Value]) -> NRes {
 pub(crate) fn install(rt: &mut Runtime, n: Value, cx: &Rc<Cx>) {
     let class = rt.register_plain_host_class("CloneItem");
     cx.st.borrow_mut().clone.class = Some(class);
-    let table: &[(&str, u32, Native)] = &[("cloneOpen", 0, n_clone_open), ("cloneClose", 1, n_clone_close), ("cloneItem", 6, n_clone_item), ("cloneHooks", 1, n_clone_hooks)];
+    let table: &[(&str, u32, Native)] = &[
+        ("cloneOpen", 0, n_clone_open),
+        ("cloneClose", 1, n_clone_close),
+        ("cloneItem", 6, n_clone_item),
+        ("cloneHooks", 1, n_clone_hooks),
+        ("clonePorts", 2, n_clone_ports),
+    ];
     for &(name, arity, f) in table {
         def(rt, n, cx, name, arity, f);
     }
+    ports::install(rt, n, cx);
 }
 
 /// The engine's hook for host objects, over one engine's state.
@@ -321,6 +440,14 @@ impl CloneHost for Host<'_> {
                 out.extend_from_slice(bytes);
                 return Some((TAG_BLOB, out));
             }
+            CloneItem::Port(id) => return Some((TAG_PORT, id.to_le_bytes().to_vec())),
+            CloneItem::ImageData { width, height, space } => {
+                let mut out = Vec::with_capacity(12 + space.len());
+                out.extend_from_slice(&width.to_le_bytes());
+                out.extend_from_slice(&height.to_le_bytes());
+                put_str(&mut out, space);
+                return Some((TAG_IMAGEDATA, out));
+            }
             CloneItem::Module(m) => m.clone(),
         };
         let key = park(module, chan);
@@ -367,6 +494,23 @@ impl CloneHost for Host<'_> {
                 };
                 vec![Value::Number(2.0), Value::Number(idx as f64)]
             }
+            TAG_PORT => {
+                let id = u64::from_le_bytes(data.try_into().map_err(|_| fail("a MessagePort in the message is damaged"))?);
+                // only a port this very message brought along
+                if !self.cx.st.borrow().clone.ports.landing(id) {
+                    return Err(fail("a MessagePort in the message did not come with it"));
+                }
+                vec![Value::Number(3.0), Value::Number(id as f64)]
+            }
+            TAG_IMAGEDATA => {
+                let mut d = data;
+                let bad = || fail("an ImageData in the message is damaged");
+                let width = u32::from_le_bytes(take(&mut d, 4).ok_or_else(bad)?.try_into().map_err(|_| bad())?);
+                let height = u32::from_le_bytes(take(&mut d, 4).ok_or_else(bad)?.try_into().map_err(|_| bad())?);
+                let space = take_str(&mut d).ok_or_else(bad)?;
+                let space = rt.string(&space);
+                vec![Value::Number(4.0), Value::Number(width as f64), Value::Number(height as f64), space]
+            }
             _ => return Err(fail("the message holds an object of an unknown kind")),
         };
         rt.call(make, Value::Undefined, &args)
@@ -376,11 +520,12 @@ impl CloneHost for Host<'_> {
 /// Why a message is not sent: the name of the exception script throws, and its text.
 pub(crate) type Refusal = (&'static str, String);
 
-/// `value` (with `transfer`, script's list) as a structured clone made under clone token
-/// `tok` for `chan`, of at most `limit` bytes (`QuotaExceededError` beyond, when that is less
-/// than a clone may be anyway). Also the keys of the modules parked for it: whoever drops
-/// the message unparks them. On failure nothing is detached and nothing stays parked.
-pub(crate) fn clone_out(rt: &mut Runtime, cx: &Cx, value: Value, transfer: Value, tok: u32, chan: Channel, limit: usize) -> Result<(CloneData, Vec<u128>), Refusal> {
+/// `value` (with `transfer`, script's list of buffers, and the ports `clonePorts` listed) as
+/// a message to `port` (0: the receiver's global) made under clone token `tok` for `chan`,
+/// of at most `limit` bytes (`QuotaExceededError` beyond, when that is less than a clone may
+/// be anyway). The modules parked for it are unparked when the message is dropped. On
+/// failure nothing is detached and nothing stays parked.
+pub(crate) fn clone_out(rt: &mut Runtime, cx: &Cx, value: Value, transfer: Value, tok: u32, chan: Channel, limit: usize, port: u64) -> Result<Message, Refusal> {
     let len = rt.get(transfer, "length").map(|l| rt.to_number(l)).unwrap_or(0.0);
     let len = if len.is_finite() { (len.max(0.0) as u32).min(100_000) } else { 0 };
     let list: Vec<Value> = (0..len).map(|i| rt.get_index(transfer, i).unwrap_or(Value::Undefined)).collect();
@@ -395,13 +540,17 @@ pub(crate) fn clone_out(rt: &mut Runtime, cx: &Cx, value: Value, transfer: Value
     rt.set_max_clone_bytes(limit);
     let r = rt.clone_out(value, &list, &mut Host { cx });
     rt.set_max_clone_bytes(CLONE_LIMIT);
-    let keys = {
+    let (keys, ids) = {
         let mut st = cx.st.borrow_mut();
         st.clone.current = prev;
-        st.clone.open.iter_mut().find(|o| o.tok == tok).map(|o| std::mem::take(&mut o.parked)).unwrap_or_default()
+        st.clone.open.iter_mut().find(|o| o.tok == tok).map(|o| (std::mem::take(&mut o.parked), std::mem::take(&mut o.ports))).unwrap_or_default()
     };
     match r {
-        Ok(d) => Ok((d, keys)),
+        Ok(d) => {
+            // the ports leave this engine only now that the message exists
+            let carried: Vec<Carried> = cx.st.borrow_mut().clone.ports.detach(&ids);
+            Ok(Message::new(port, d, carried, keys))
+        }
         Err(e) => {
             unpark(&keys);
             Err(match e {

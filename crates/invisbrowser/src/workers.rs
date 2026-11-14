@@ -185,12 +185,8 @@ impl Outbox {
         let gone = self.gone.load(Ordering::SeqCst);
         if gone {
             match item {
-                FromWorker::Console(lines) => wdbg!(
-                    id,
-                    "{} console lines dropped: its page is gone (first: {:?})",
-                    lines.len(),
-                    lines.first().map(|m| m.text.chars().take(120).collect::<String>()).unwrap_or_default()
-                ),
+                // (the count only: never the text of a page that is gone)
+                FromWorker::Console(lines) => wdbg!(id, "{} console lines dropped: its page is gone", lines.len()),
                 _ => wdbg!(id, "{} dropped: its page is gone", item.kind()),
             }
         }
@@ -289,6 +285,9 @@ pub struct WorkerPool {
     out: Arc<Outbox>,
     stops: WorkerStops,
     slots: HashMap<WorkerId, Slot>,
+    /// The page is shown (its tab in front, the window visible): its workers' animation
+    /// frames run. Read by every worker thread before each pump.
+    shown: Arc<AtomicBool>,
 }
 
 /// What `WorkerPool::deliver` handed the page.
@@ -303,7 +302,13 @@ pub struct Delivered {
 impl WorkerPool {
     pub fn new(net: Arc<NetService>, wake: Wake, stops: WorkerStops) -> WorkerPool {
         let out = Outbox::new(wake);
-        WorkerPool { net, out, stops, slots: HashMap::new() }
+        WorkerPool { net, out, stops, slots: HashMap::new(), shown: Arc::new(AtomicBool::new(true)) }
+    }
+
+    /// Whether the page is shown (as the host's ticks say: its tab in front and the window
+    /// visible). Its workers' `requestAnimationFrame` callbacks wait while it is not.
+    pub fn set_shown(&self, shown: bool) {
+        self.shown.store(shown, Ordering::Relaxed);
     }
 
     /// Workers whose thread has not said it is over.
@@ -363,7 +368,7 @@ impl WorkerPool {
         wdbg!(
             id,
             "started name={:?} {} script={} source={}",
-            req.name.chars().take(40).collect::<String>(),
+            crate::worker_debug::redact(&req.name).chars().take(40).collect::<String>(),
             if req.module { "module" } else { "classic" },
             crate::worker_debug::host(&req.url),
             req.source.as_ref().map_or_else(|| "to fetch".to_string(), |s| format!("{}B", s.len()))
@@ -389,6 +394,7 @@ impl WorkerPool {
             top,
             top_local,
             owner_local,
+            shown: self.shown.clone(),
         };
         // registered before its thread runs, so a tab-wide stop from now on reaches it
         self.stops.add(id, req.stop.clone());
@@ -397,7 +403,7 @@ impl WorkerPool {
                 self.slots.insert(id, Slot { to, flight, stop: req.stop.clone(), label, url: req.url.clone(), flooded: false, sent: 0, got: 0 });
             }
             Err(e) => {
-                wdbg!(id, "could not start a thread: {e}");
+                wdbg!(id, "could not start a thread: {}", crate::worker_debug::redact(&e));
                 self.stops.remove(id);
                 req.stop.stop();
                 page.worker_failed(id, &e);
@@ -427,7 +433,7 @@ impl WorkerPool {
                 }
                 FromWorker::Error(e) => {
                     d.any = true;
-                    wdbg!(id, "error to page: {} ({}:{}:{})", e.message.chars().take(160).collect::<String>(), crate::worker_debug::host(&e.filename), e.lineno, e.colno);
+                    wdbg!(id, "error to page: {} ({}:{}:{})", crate::worker_debug::redact(&e.message), crate::worker_debug::host(&e.filename), e.lineno, e.colno);
                     page.worker_error(id, e);
                 }
                 FromWorker::Console(lines) => {
@@ -442,7 +448,7 @@ impl WorkerPool {
                 }
                 FromWorker::Failed(why) => {
                     d.any = true;
-                    wdbg!(id, "failed, told the page: {}", why.chars().take(160).collect::<String>());
+                    wdbg!(id, "failed, told the page: {}", crate::worker_debug::redact(&why));
                     self.forget(id);
                     page.worker_failed(id, &why);
                 }

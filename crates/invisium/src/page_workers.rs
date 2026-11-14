@@ -13,14 +13,19 @@
 
 use super::Page;
 use crate::script::natives_worker::{self as natives_clone, Channel, Outgoing, MAX_FLIGHT_BYTES, MAX_QUEUED};
+pub(crate) use ports::Loc;
 use crate::script::StopHandle;
 pub use crate::worker::WorkerError;
 use crate::worker::WorkerStart;
-use invisium_js::CloneData;
+use crate::worker::CloneData;
 use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet};
 use std::rc::{Rc, Weak};
 use std::sync::atomic::{AtomicU32, Ordering};
+
+/// The tab's router for MessagePort messages.
+#[path = "page_ports.rs"]
+mod ports;
 
 /// Names a worker in the `Page` methods (unique in the process).
 pub type WorkerId = u32;
@@ -38,6 +43,8 @@ struct TabWorkers {
     slots: HashSet<WorkerId>,
     /// Stopped workers the embedder has not been told of.
     stops: Vec<WorkerId>,
+    /// Where the tab's entangled MessagePorts are.
+    ports: ports::Router,
 }
 
 thread_local! {
@@ -108,7 +115,7 @@ impl Page {
             let mut t = t.try_borrow_mut().ok()?;
             if !t.contains_key(&k) {
                 t.retain(|_, e| e.alive.strong_count() > 0);
-                t.insert(k, TabWorkers { alive: Rc::downgrade(held), slots: HashSet::new(), stops: Vec::new() });
+                t.insert(k, TabWorkers { alive: Rc::downgrade(held), slots: HashSet::new(), stops: Vec::new(), ports: ports::Router::default() });
             }
             t.get_mut(&k).map(f)
         })
@@ -151,27 +158,43 @@ impl Page {
         })
     }
 
-    /// `worker.postMessage` (the room was checked): a message for the embedder to carry, in
-    /// order. One for a worker that is over is dropped.
-    pub(crate) fn worker_post(&mut self, id: WorkerId, data: CloneData, keys: Vec<u128>) {
+    /// `worker.postMessage` (the room was checked) from the document whose port key is
+    /// `from`: a message for the embedder to carry, in order. One for a worker that is over
+    /// is dropped (its modules unparked, the partners of its ports told).
+    pub(crate) fn worker_post(&mut self, id: WorkerId, data: CloneData, from: u32) {
+        self.port_note(&data, Loc::Worker(id), Loc::Doc(from));
         if !self.workers.live.contains_key(&id) {
-            natives_clone::unpark(&keys);
+            self.port_orphan(Loc::Doc(from), data);
             return;
         }
         let q = self.workers.queued.entry(id).or_insert((0, 0));
         q.0 += 1;
         q.1 += data.byte_size();
-        self.workers.posts.push((id, Outgoing { data, keys }));
+        self.workers.posts.push((id, data));
+    }
+
+    /// A message for a port in live worker `id` of this document, from the tab's router. Given
+    /// back if the worker is over or has no room for it.
+    fn worker_forward(&mut self, id: WorkerId, data: CloneData) -> Option<CloneData> {
+        match self.worker_room(id) {
+            Some(Ok(room)) if data.byte_size() <= room => {
+                let q = self.workers.queued.entry(id).or_insert((0, 0));
+                q.0 += 1;
+                q.1 += data.byte_size();
+                self.workers.posts.push((id, data));
+                None
+            }
+            _ => Some(data),
+        }
     }
 
     /// The worker is over for this document. `stop`: its script is stopped and the
     /// embedder told (`take_worker_stops`), unless the embedder never had its request.
     fn worker_gone(&mut self, id: WorkerId, stop: bool) -> bool {
         let Some(h) = self.workers.live.remove(&id) else { return false };
-        for (_, p) in self.workers.posts.iter().filter(|p| p.0 == id) {
-            natives_clone::unpark(&p.keys);
-        }
+        // (dropped messages unpark their modules)
         self.workers.posts.retain(|p| p.0 != id);
+        self.port_forget(Loc::Worker(id));
         self.workers.queued.remove(&id);
         let unseen = match self.workers.requests.iter().position(|r| r.id == id) {
             Some(i) => {
@@ -209,6 +232,9 @@ impl Page {
 
     /// The document goes away: its workers stop.
     pub(crate) fn drop_workers(&mut self) {
+        if let Some(k) = self.doc_port_key() {
+            self.port_forget(Loc::Doc(k));
+        }
         let ids: Vec<WorkerId> = self.workers.live.keys().copied().collect();
         for id in ids {
             self.worker_gone(id, true);
@@ -233,9 +259,11 @@ impl Page {
     /// Messages scripts posted to their workers, in order. One for a worker that has not
     /// started yet is kept by the embedder until it has.
     pub fn take_worker_posts(&mut self) -> Vec<(WorkerId, CloneData)> {
+        // messages the documents left for ports in workers go out with these
+        self.route_ports();
         self.gather(|w| {
             w.queued.clear();
-            std::mem::take(&mut w.posts).into_iter().map(|(id, p)| (id, p.data)).collect()
+            std::mem::take(&mut w.posts)
         })
     }
 
@@ -264,8 +292,18 @@ impl Page {
     /// A message the worker posted (`WorkerOutput::posts`): its `message` event, or
     /// `messageerror` if it cannot be rebuilt here.
     pub fn worker_message(&mut self, id: WorkerId, data: CloneData) {
+        // a message for a MessagePort: the router knows where that is
+        if data.port != 0 {
+            if self.with_tab(|t| t.slots.contains(&id)) == Some(true) {
+                self.route_port(Loc::Worker(id), data);
+            }
+            return;
+        }
         match self.worker_owner(id) {
             Some(p) => {
+                if let Some(k) = p.doc_port_key() {
+                    p.port_note(&data, Loc::Doc(k), Loc::Worker(id));
+                }
                 p.script(|e| {
                     e.state().borrow_mut().clone.receiving = Some(Channel { worker: id, to_worker: false });
                     e.worker_event(id, OwnerEvent::Message(data));

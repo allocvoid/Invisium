@@ -15,6 +15,35 @@ class WorkerNavigator {}
 class WorkerGlobalScope extends EventTarget {}
 class DedicatedWorkerGlobalScope extends WorkerGlobalScope {}
 
+// Pixels as a page's ImageData has them (the same constructor forms and checks; there is no
+// canvas here to draw them on).
+class ImageData {
+  constructor(a, b, c, settings) {
+    var data, width, height;
+    if (arguments.length < 2) throw new TypeError("Failed to construct 'ImageData': 2 arguments required, but only " + arguments.length + ' present.');
+    if (typeof a === 'number' || !(a instanceof Uint8ClampedArray)) {
+      if (typeof a === 'object' && a !== null) throw new TypeError("Failed to construct 'ImageData': parameter 1 is not of type 'Uint8ClampedArray'");
+      width = a >>> 0; height = b >>> 0;
+      if (!width || !height) throw new DOMException('The source width or height is zero.', 'IndexSizeError');
+      if (width * height * 4 > 0x7fffffff) throw new RangeError('The requested image size exceeds the supported range.');
+      data = new Uint8ClampedArray(width * height * 4);
+    } else {
+      data = a; width = b >>> 0;
+      if (!data.length) throw new DOMException('The input data has zero elements.', 'InvalidStateError');
+      if (data.length % 4) throw new DOMException('The input data length is not a multiple of 4.', 'InvalidStateError');
+      if (!width) throw new DOMException('The source width is zero or not a number.', 'IndexSizeError');
+      if ((data.length / 4) % width) throw new DOMException('The input data length is not a multiple of (4 * width).', 'IndexSizeError');
+      height = c === undefined ? data.length / 4 / width : c >>> 0;
+      if (height * width * 4 !== data.length) throw new DOMException('The input data length is not equal to (4 * width * height).', 'IndexSizeError');
+    }
+    var space = settings && settings.colorSpace === 'display-p3' ? 'display-p3' : 'srgb';
+    Object.defineProperty(this, 'data', { value: data, enumerable: true });
+    Object.defineProperty(this, 'width', { value: width, enumerable: true });
+    Object.defineProperty(this, 'height', { value: height, enumerable: true });
+    Object.defineProperty(this, 'colorSpace', { value: space, enumerable: true });
+  }
+}
+
 var WORKER_INFO = n.workerInfo();   // [name, origin, module]
 
 // the script's address, read-only
@@ -65,6 +94,34 @@ errorHook = function (e) {
   workerUncaught(describe(e), at[0] || location.href, at[1], at[2], e);
 };
 
+// A dedicated worker's animation frames: about every 16 ms while its page is shown (its tab
+// in front, its window visible); while it is not, the callbacks wait, as the page's own do,
+// and run when it is shown again (n.workerShown, the hook below).
+var RAF = { list: [], next: 1, timer: 0 };
+function rafDue() {
+  RAF.timer = 0;
+  if (!n.workerShown()) return;
+  var list = RAF.list, t = n.now();
+  RAF.list = [];
+  for (var i = 0; i < list.length; i++) {
+    try { list[i].cb.call(g, t); } catch (e) { reportError(e); }
+  }
+}
+function rafSchedule() {
+  if (!RAF.timer && RAF.list.length && n.workerShown()) RAF.timer = addTimer(rafDue, 16, false, []);
+}
+function workerRaf(cb) {
+  if (typeof cb !== 'function') throw new TypeError("Failed to execute 'requestAnimationFrame': The callback provided as parameter 1 is not a function.");
+  var id = RAF.next++;
+  RAF.list.push({ id: id, cb: cb });
+  rafSchedule();
+  return id;
+}
+function workerCancelRaf(id) {
+  RAF.list = RAF.list.filter(function (e) { return e.id !== id; });
+}
+n.workerHooks(rafSchedule);
+
 function importScripts() {
   if (WORKER_INFO[2]) throw new TypeError("Failed to execute 'importScripts': module scripts don't support importScripts()");
   var urls = [], i;
@@ -109,7 +166,10 @@ function importScripts() {
     setInterval: function (cb, delay) { return addTimer(cb, delay, true, rest(arguments, 2)); },
     clearTimeout: clearTimer, clearInterval: clearTimer,
     fetch: fetch,
-    reportError: reportError,
+    reportError: reportError, crossOriginIsolated: false,
+    // as a page's: no database can be opened (an `error` event)
+    indexedDB: new IDBFactory(),
+    requestAnimationFrame: workerRaf, cancelAnimationFrame: workerCancelRaf,
     btoa: btoa, atob: atob
   };
   if (typeof g.queueMicrotask !== 'function') globals.queueMicrotask = function (cb) { addTimer(cb, 0, false, []); };
@@ -125,7 +185,10 @@ function importScripts() {
     WritableStreamDefaultWriter: WritableStreamDefaultWriter, TransformStream: TransformStream,
     CountQueuingStrategy: CountQueuingStrategy, ByteLengthQueuingStrategy: ByteLengthQueuingStrategy,
     WorkerGlobalScope: WorkerGlobalScope, DedicatedWorkerGlobalScope: DedicatedWorkerGlobalScope,
-    WorkerLocation: WorkerLocation, WorkerNavigator: WorkerNavigator
+    WorkerLocation: WorkerLocation, WorkerNavigator: WorkerNavigator, ImageData: ImageData,
+    IDBFactory: IDBFactory, IDBRequest: IDBRequest, IDBOpenDBRequest: IDBOpenDBRequest, IDBDatabase: IDBDatabase,
+    IDBObjectStore: IDBObjectStore, IDBIndex: IDBIndex, IDBCursor: IDBCursor, IDBCursorWithValue: IDBCursorWithValue,
+    IDBTransaction: IDBTransaction, IDBKeyRange: IDBKeyRange, IDBVersionChangeEvent: IDBVersionChangeEvent
   };
   if (HAS_BYTES) { classes.TextEncoder = TextEncoder; classes.TextDecoder = TextDecoder; }
   var tag = function (name, C) {
@@ -152,9 +215,13 @@ return {
   uncaught: function (message, file, line, col) {
     workerUncaught(String(message), file || location.href, line || 0, col || 0, null);
   },
-  // from the owner: (0, data) a message, (1) a message that could not be rebuilt
-  inbox: function (kind, data) {
-    var ev = new MessageEvent(kind === 0 ? 'message' : 'messageerror', { data: kind === 0 ? data : null });
+  // from the owner: (0, data, port ids) a message, (1, -, port ids) a message that could not
+  // be rebuilt
+  inbox: function (kind, data, ports) {
+    // (every port that landed gets its object, so it can be collected and released)
+    var list = ports ? ports.map(portObject) : [];
+    if (kind !== 0) list = [];
+    var ev = new MessageEvent(kind === 0 ? 'message' : 'messageerror', { data: kind === 0 ? cloneFinish(data) : null, ports: list });
     ev.isTrusted = true;
     dispatch(g, ev);
   }

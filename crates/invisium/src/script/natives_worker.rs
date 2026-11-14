@@ -3,9 +3,12 @@
 
 use super::natives::{arg, def, Cx, NRes, Native};
 // (for the page and the scope: `natives_clone` itself is private to the binding)
-pub(crate) use super::natives_clone::{purge_worker, unpark, Channel};
+pub(crate) use super::natives_clone::{purge_worker, Channel};
+/// What crosses between engines (`crate::worker::CloneData` for the embedder).
+pub use super::natives_clone::ports::Message;
+pub(crate) use super::natives_clone::ports::{carried_ids, lost_closes, Carried, MAX_PORTS};
 use crate::worker::{WorkerEnv, WorkerError};
-use invisium_js::{CloneData, Runtime, Value};
+use invisium_js::{Runtime, Value};
 use std::collections::VecDeque;
 use std::rc::Rc;
 
@@ -17,11 +20,8 @@ pub(crate) const MAX_FLIGHT_BYTES: usize = 256 << 20;
 /// The longest text of an error passed to the owner.
 const MAX_ERROR_TEXT: usize = 4096;
 
-/// A message on its way and the modules parked for it.
-pub(crate) struct Outgoing {
-    pub data: CloneData,
-    pub keys: Vec<u128>,
-}
+/// A message on its way (it unparks its modules when dropped).
+pub(crate) type Outgoing = Message;
 
 /// What a worker's engine keeps beside the script heap.
 pub(crate) struct WorkerSide {
@@ -39,18 +39,20 @@ pub(crate) struct WorkerSide {
     pub errors: Vec<WorkerError>,
     /// `close()` was called: nothing more runs once the current task is over.
     pub closing: bool,
+    /// The owning page is shown (its tab in front, its window visible): animation frames run.
+    pub shown: bool,
+    /// Script told when the page is shown again (`workerHooks`).
+    pub resume: Value,
 }
 
 impl WorkerSide {
     pub fn new(env: Box<dyn WorkerEnv>, id: u32, name: String, origin: String, module: bool) -> WorkerSide {
-        WorkerSide { env: Some(env), id, name, origin, module, posts: VecDeque::new(), post_bytes: 0, errors: Vec::new(), closing: false }
+        WorkerSide { env: Some(env), id, name, origin, module, posts: VecDeque::new(), post_bytes: 0, errors: Vec::new(), closing: false, shown: true, resume: Value::Undefined }
     }
 
     /// Drops every message not handed out yet (and the modules parked for them).
     pub fn drop_posts(&mut self) {
-        for p in self.posts.drain(..) {
-            unpark(&p.keys);
-        }
+        self.posts.clear();
         self.post_bytes = 0;
     }
 }
@@ -80,11 +82,11 @@ fn n_post_out(rt: &mut Runtime, cx: &Cx, args: &[Value]) -> NRes {
     }
     let chan = Channel { worker: id, to_worker: false };
     // (what is transferred is added to the clone after its size limit was checked)
-    match super::natives_clone::clone_out(rt, cx, arg(args, 0), arg(args, 1), tok, chan, room - tbytes) {
-        Ok((data, keys)) => {
+    match super::natives_clone::clone_out(rt, cx, arg(args, 0), arg(args, 1), tok, chan, room - tbytes, 0) {
+        Ok(data) => {
             with_side(cx, |w| {
                 w.post_bytes += data.byte_size();
-                w.posts.push_back(Outgoing { data, keys });
+                w.posts.push_back(data);
             });
             Ok(Value::Null)
         }
@@ -147,6 +149,19 @@ fn n_import_script(rt: &mut Runtime, cx: &Cx, args: &[Value]) -> NRes {
     Ok(rt.array(&[Value::Bool(ok), t]))
 }
 
+/// `workerShown()`: whether the owning page is shown (animation frames run only then).
+fn n_worker_shown(_rt: &mut Runtime, cx: &Cx, _args: &[Value]) -> NRes {
+    Ok(Value::Bool(with_side(cx, |w| w.shown).unwrap_or(true)))
+}
+
+/// `workerHooks(resume)`: the script function called when the page is shown again.
+fn n_worker_hooks(rt: &mut Runtime, cx: &Cx, args: &[Value]) -> NRes {
+    let f = arg(args, 0);
+    rt.root(f);
+    with_side(cx, |w| w.resume = f);
+    Ok(Value::Undefined)
+}
+
 /// `workerInfo()`: [name, origin, module].
 fn n_worker_info(rt: &mut Runtime, cx: &Cx, _args: &[Value]) -> NRes {
     let (name, origin, module) = with_side(cx, |w| (w.name.clone(), w.origin.clone(), w.module)).unwrap_or_default();
@@ -162,6 +177,8 @@ pub(crate) fn install(rt: &mut Runtime, n: Value, cx: &Rc<Cx>) {
         ("workerError", 4, n_worker_error),
         ("importScript", 1, n_import_script),
         ("workerInfo", 0, n_worker_info),
+        ("workerShown", 0, n_worker_shown),
+        ("workerHooks", 1, n_worker_hooks),
     ];
     for &(name, arity, f) in table {
         def(rt, n, cx, name, arity, f);

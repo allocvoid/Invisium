@@ -211,6 +211,10 @@ impl PageHost {
                 }
             }
             ToPage::Tick { now_ms, frame, active, force } => {
+                // (the page's workers run their animation frames only while it is shown)
+                for lp in self.incoming.iter().map(|(lp, _)| lp).chain(self.page.iter()) {
+                    lp.workers.set_shown(active);
+                }
                 if self.promote(false) {
                     self.out.push(FromPage::Redraw);
                 }
@@ -281,7 +285,16 @@ impl PageHost {
                 let a = match k {
                     K::Backspace if focus => lp.page.backspace(),
                     K::Enter if focus => lp.page.enter(),
-                    K::Escape | K::Blur => {
+                    // Escape: an open modal dialog takes it first (a cancelable `cancel`, then
+                    // it closes); otherwise a field that has the keyboard lets the keyboard go
+                    K::Escape => match lp.page.escape() {
+                        PageAction::None if focus => {
+                            lp.page.blur();
+                            PageAction::Redraw
+                        }
+                        a => a,
+                    },
+                    K::Blur => {
                         lp.page.blur();
                         PageAction::Redraw
                     }
@@ -291,6 +304,29 @@ impl PageHost {
                 };
                 self.user_action(a);
                 self.run_scripts(now, true, true);
+            }
+            ToPage::EditKey { key, ctrl, shift } => {
+                let Some(lp) = self.page.as_mut() else { return };
+                lp.page.set_modifiers(ctrl, shift, self.mods.2);
+                let a = lp.page.edit_key(key, ctrl, shift);
+                if let Some(text) = lp.page.take_copied() {
+                    self.out.push(FromPage::Copy(text));
+                }
+                self.user_action(a);
+                self.out.push(FromPage::Redraw);
+                self.run_scripts(now, true, true);
+            }
+            ToPage::Paste(text) => {
+                let Some(lp) = self.page.as_mut() else { return };
+                let a = lp.page.paste(&text);
+                self.user_action(a);
+                self.out.push(FromPage::Redraw);
+                self.run_scripts(now, true, true);
+            }
+            ToPage::Clicks(n) => {
+                if let Some(lp) = self.page.as_mut() {
+                    lp.page.set_click_count(n);
+                }
             }
             ToPage::Caret(on) => {
                 if let Some(lp) = self.page.as_mut().filter(|lp| lp.page.has_text_focus()) {
@@ -392,9 +428,8 @@ impl PageHost {
         for lp in self.page.iter_mut().chain(self.incoming.iter_mut().map(|(lp, _)| lp)) {
             lp.page.close_all_sockets();
         }
-        let nav = self.page.as_ref().map_or(0, |lp| lp.nav);
-        let notice = crate::pagethread::NET_OVERFLOW_NOTICE.to_string();
-        self.out.push(FromPage::Action { nav, ask: Ask::Notice(notice), user: false });
+        // (said of the tab: there may be no page yet to ask through)
+        self.out.push(FromPage::NetOverflow);
     }
 
     pub(crate) fn cancel_loads(&mut self) {
