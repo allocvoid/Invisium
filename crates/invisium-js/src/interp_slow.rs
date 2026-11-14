@@ -56,13 +56,13 @@ impl Runtime {
                     let e = self.make_error("SyntaxError", &format!("Identifier '{}' has already been declared", name));
                     return Err(Exc::Throw(e));
                 }
-                self.global_lex.insert(a, GlobalLex { value: None, mutable: !is_const });
+                self.global_lex_insert(a, GlobalLex { value: None, mutable: !is_const });
             }
             Op::InitGlobalLex(n) => {
                 let v = self.pop();
                 let a = atom(n);
                 let mutable = self.global_lex.get(&a).map(|g| g.mutable).unwrap_or(true);
-                self.global_lex.insert(a, GlobalLex { value: Some(v), mutable });
+                self.global_lex_insert(a, GlobalLex { value: Some(v), mutable });
             }
             Op::ThrowConstAssign(_) => return Err(self.type_error("Assignment to constant variable.")),
             Op::DeleteProp(n) => {
@@ -108,7 +108,7 @@ impl Runtime {
             }
             Op::ToPropertyKey => {
                 let k = self.peek(0);
-                if !matches!(k, Value::String(_) | Value::Symbol(_) | Value::Number(_)) {
+                if !crate::interp::key_ready(k) {
                     let key = self.to_property_key(k)?;
                     let v = self.key_to_value(key);
                     if let Some(t) = self.stack.last_mut() {
@@ -143,12 +143,13 @@ impl Runtime {
                 }
             }
             Op::TypeOf => {
-                let v = self.pop();
-                let s = self.typeof_str(v);
-                let a = self.intern(s);
-                self.stack.push(self.atom_value(a));
+                let a = self.typeof_atom(self.peek(0));
+                if let Some(t) = self.stack.last_mut() {
+                    *t = Value::String(StrId::from_atom(a));
+                }
             }
             Op::ToStr => {
+                // (the loop answers the `to_str_quick` cases itself)
                 let s = self.to_str(self.peek(0))?;
                 if let Some(t) = self.stack.last_mut() {
                     *t = Value::String(s);
@@ -156,7 +157,7 @@ impl Runtime {
             }
             Op::JumpIfObject(t) => {
                 if matches!(self.peek(0), Value::Object(_)) {
-                    self.frames[fi].pc = t as usize;
+                    self.frames[fi].pc = t;
                 }
             }
             Op::CheckObjectCoercible => {
@@ -167,8 +168,13 @@ impl Runtime {
             }
             Op::CallArr | Op::CallMethodArr => {
                 let arr = self.pop();
-                let items = self.array_items(arr);
                 let fpos = self.stack.len().saturating_sub(1);
+                if self.args_from_array(arr) {
+                    let f = self.peek_at(fpos);
+                    let (this, ret_sp) = if op == Op::CallMethodArr { (self.peek_at(fpos.saturating_sub(1)), fpos.saturating_sub(1)) } else { (Value::Undefined, fpos) };
+                    return self.invoke(f, this, fpos + 1, ret_sp);
+                }
+                let items = self.array_items(arr);
                 let f = self.peek(0);
                 let (this, ret_sp) = if op == Op::CallMethodArr { (self.peek(1), fpos.saturating_sub(1)) } else { (Value::Undefined, fpos) };
                 self.stack.extend(items);
@@ -229,7 +235,7 @@ impl Runtime {
             }
             Op::CreateArguments => {
                 let f = &self.frames[fi];
-                let args: Vec<Value> = self.stack.get(f.args_base..f.args_base + f.argc as usize).map(|s| s.to_vec()).unwrap_or_default();
+                let args: Vec<Value> = self.stack.get(f.args_base as usize..f.args_base as usize + f.argc as usize).map(|s| s.to_vec()).unwrap_or_default();
                 let callee = f.callee;
                 let o = self.make_arguments(&args, callee);
                 self.stack.push(Value::Object(o));
@@ -248,11 +254,11 @@ impl Runtime {
             }
             Op::RestArgs(i) => {
                 let f = &self.frames[fi];
-                let start = f.args_base + i as usize;
-                let end = f.args_base + f.argc as usize;
-                let items: Vec<Value> = if start < end { self.stack[start..end].to_vec() } else { Vec::new() };
-                let a = self.new_array_values(&items);
-                self.stack.push(a);
+                let start = f.args_base as usize + i as usize;
+                let end = f.args_base as usize + f.argc as usize;
+                let items: Vec<Option<Value>> = if start < end { self.stack[start..end].iter().map(|v| Some(*v)).collect() } else { Vec::new() };
+                let a = self.new_array(items);
+                self.stack.push(Value::Object(a));
             }
             Op::NewObject => {
                 let o = self.plain_object();
@@ -273,6 +279,24 @@ impl Runtime {
             }
             Op::ArraySpread => {
                 let src = self.peek(0);
+                if let (Value::Object(a), Value::Object(so)) = (self.peek(1), src) {
+                    // a pristine array without holes: copy its elements straight across
+                    if a != so && self.array_iter_pristine(so) && self.dense_items(so).is_some() && matches!(self.obj(a).kind, ObjKind::Array(_)) {
+                        let mut dst = match &mut self.obj_mut(a).kind {
+                            ObjKind::Array(v) => std::mem::take(v),
+                            _ => Vec::new(),
+                        };
+                        if let ObjKind::Array(items) = &self.obj(so).kind {
+                            dst.extend_from_slice(items);
+                            self.grow(items.len() * 16);
+                        }
+                        if let ObjKind::Array(v) = &mut self.obj_mut(a).kind {
+                            *v = dst;
+                        }
+                        self.pop();
+                        return Ok(false);
+                    }
+                }
                 let items = self.iterate_to_vec_ex(src, true)?;
                 self.pop();
                 if let Value::Object(a) = self.peek(0) {
@@ -321,7 +345,7 @@ impl Runtime {
                         }
                     }
                     let mut p = match self.obj(o).props.get(key) {
-                        Some(p) if p.is_accessor() => *p,
+                        Some(p) if p.is_accessor() => p,
                         _ => Prop { value: Value::Undefined, setter: Value::Undefined, flags: ACCESSOR | CONFIGURABLE },
                     };
                     if is_get {
@@ -414,7 +438,7 @@ impl Runtime {
                 let it = self.peek(0);
                 match self.iter_step(it)? {
                     Some(v) => self.stack.push(v),
-                    None => self.frames[fi].pc = t as usize,
+                    None => self.frames[fi].pc = t,
                 }
             }
             Op::IterNextOrUndef => {
@@ -425,6 +449,9 @@ impl Runtime {
             Op::IterRest => {
                 let it = self.peek(0);
                 let mut items = Vec::new();
+                while let Some(Some(v)) = self.array_iter_fast(it) {
+                    items.push(v);
+                }
                 while let Some(v) = self.iter_step(it)? {
                     items.push(v);
                     self.safepoint()?;
@@ -432,10 +459,16 @@ impl Runtime {
                 let a = self.new_array_values(&items);
                 self.stack.push(a);
             }
-            Op::IterClose => {
+            Op::IterClose | Op::IterEnd => {
                 let it = self.peek(0);
                 self.iter_close(it)?;
                 self.pop();
+                if let (Op::IterEnd, Value::Object(o)) = (op, it) {
+                    // (once the protocol is touched, script may hold it: `next` got it as `this`)
+                    if !self.iter_dirty && matches!(self.obj(o).kind, ObjKind::ArrayIter { internal: true, .. }) {
+                        self.release_internal(o);
+                    }
+                }
             }
             Op::IterCloseThrow => {
                 let (it, exc) = (self.peek(1), self.peek(0));
@@ -456,7 +489,7 @@ impl Runtime {
                 let it = self.peek(0);
                 match self.for_in_next(it)? {
                     Some(k) => self.stack.push(Value::String(k)),
-                    None => self.frames[fi].pc = t as usize,
+                    None => self.frames[fi].pc = t,
                 }
             }
             Op::GenReturn => {
@@ -521,6 +554,25 @@ impl Runtime {
         Ok(())
     }
 
+    /// Pushes the elements of a spread call's argument array (built by the compiler, referenced
+    /// from nowhere else) onto the stack and frees the array; false when `arr` is not such an
+    /// array (nothing done).
+    pub(crate) fn args_from_array(&mut self, arr: Value) -> bool {
+        let Value::Object(a) = arr else { return false };
+        let items = match self.objs.get_mut(a.0 as usize) {
+            Some(Some(Object { kind: ObjKind::Array(items), .. })) => std::mem::take(items),
+            _ => return false,
+        };
+        self.stack.extend(items.iter().map(|x| x.unwrap_or(Value::Undefined)));
+        self.release_internal(a);
+        true
+    }
+
+    #[inline]
+    fn peek_at(&self, i: usize) -> Value {
+        self.stack.get(i).copied().unwrap_or(Value::Undefined)
+    }
+
     /// Elements of an internal (compiler-built) array.
     pub(crate) fn array_items(&self, v: Value) -> Vec<Value> {
         match v {
@@ -533,22 +585,21 @@ impl Runtime {
     }
 
     pub(crate) fn get_global(&mut self, a: Atom, typeof_mode: bool) -> JsResult<Value> {
-        if let Some(g) = self.global_lex.get(&a) {
-            return match g.value {
-                Some(v) => Ok(v),
-                None => Err(self.tdz_error()),
-            };
-        }
+        self.get_global_hint(a, typeof_mode).map(|(v, _)| v)
+    }
+
+    /// The generic lookup of a global name on the global object and its prototype chain
+    /// (after the lexical bindings), for chains with a host object or a proxy on them.
+    pub(crate) fn get_global_generic(&mut self, a: Atom, typeof_mode: bool) -> JsResult<Value> {
         let g = self.global;
         let k = PropKey::Str(a);
-        if let Some(p) = self.obj(g).props.get(k) {
-            if !p.is_accessor() {
-                return Ok(p.value);
-            }
-        }
         if self.has_property(g, k)? {
             return self.get_from(g, k, Value::Object(g));
         }
+        self.global_missing(a, typeof_mode)
+    }
+
+    pub(crate) fn global_missing(&mut self, a: Atom, typeof_mode: bool) -> JsResult<Value> {
         if typeof_mode {
             return Ok(Value::Undefined);
         }

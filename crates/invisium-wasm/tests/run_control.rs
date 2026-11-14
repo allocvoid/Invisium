@@ -84,8 +84,8 @@ fn factorial_recursive_and_iterative() {
     }
     // Wrong argument types are a trap, not a panic.
     let f = func(&s, i, "rec");
-    assert_eq!(s.invoke(f, &[Value::I32(5)], &mut NoHost).unwrap_err().kind, TrapKind::Host);
-    assert_eq!(s.invoke(f, &[], &mut NoHost).unwrap_err().kind, TrapKind::Host);
+    assert_eq!(s.invoke(f, &[Value::I32(5)], &mut NoHost).unwrap_err().kind, TrapKind::Misuse);
+    assert_eq!(s.invoke(f, &[], &mut NoHost).unwrap_err().kind, TrapKind::Misuse);
 }
 
 #[test]

@@ -155,7 +155,7 @@ pub(super) fn setup(rt: &mut Runtime) {
     rt.define_value(r, PropKey::Sym(SYM_TO_STRING_TAG), tag, CONFIGURABLE);
     rt.set_global("Reflect", Value::Object(r));
 
-    let pc = rt.new_native("Proxy", 2, Runtime::wrap(proxy_ctor), true);
+    let pc = rt.new_builtin("Proxy", 2, proxy_ctor, true);
     rt.method(pc, "revocable", 2, revocable);
     rt.set_global("Proxy", Value::Object(pc));
 }

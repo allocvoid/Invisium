@@ -76,6 +76,9 @@ pub(crate) struct Effects {
     /// Requests started by `fetch` / `XMLHttpRequest`, and ids of ones that were aborted.
     pub fetches: Vec<crate::page::ScriptFetch>,
     pub fetch_aborts: Vec<u32>,
+    /// Links with a `download` attribute that script activated (`PageAction::Download`), in
+    /// order; the activation and rate rules bound how many.
+    pub downloads: Vec<crate::page::PageAction>,
 }
 
 pub(crate) struct HostState {
@@ -122,6 +125,12 @@ pub(crate) struct HostState {
     pub ce_hook: Value,
     /// `<script>` elements that must never execute (made by `innerHTML` or `cloneNode`).
     pub inert_scripts: HashSet<NodeId>,
+    /// The WebAssembly store's interrupt flag; a stop handle raises it.
+    pub wasm_stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    /// Stand-ins of the message being cloned (see `natives_clone.rs`).
+    pub clone: super::natives_clone::CloneState,
+    /// A worker's own state (its engine has no document); `None` on a page.
+    pub worker: Option<Box<super::natives_worker::WorkerSide>>,
     // ── caches, dropped when the tree or the layout changes ──
     pub sel_cache: HashMap<String, Rc<Vec<Selector>>>,
     pub sib: Option<Rc<(Vec<u32>, Vec<u32>)>>,
@@ -166,6 +175,9 @@ impl HostState {
             ce_queue: Vec::new(),
             ce_hook: Value::Undefined,
             inert_scripts: HashSet::new(),
+            wasm_stop: Default::default(),
+            clone: Default::default(),
+            worker: None,
             sel_cache: HashMap::new(),
             sib: None,
             box_index: None,

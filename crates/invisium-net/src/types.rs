@@ -21,6 +21,8 @@ pub struct NetConfig {
     pub max_body_bytes: usize,
     pub connect_timeout_ms: u64,
     pub data_dir: std::path::PathBuf,
+    /// Offer HTTP/2 in the TLS handshake of fetches and use it when the server picks it.
+    pub http2: bool,
 }
 
 impl Default for NetConfig {
@@ -43,6 +45,7 @@ impl Default for NetConfig {
             max_body_bytes: 64 * 1024 * 1024,
             connect_timeout_ms: 15_000,
             data_dir: std::path::PathBuf::from("invisium-data"),
+            http2: true,
         }
     }
 }

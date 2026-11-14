@@ -673,13 +673,19 @@ fn n_fetch(rt: &mut Runtime, cx: &Cx, args: &[Value]) -> NRes {
         let mut st = cx.st.borrow_mut();
         let abs = st.resolve(&url).filter(|u| {
             let low = u.to_ascii_lowercase();
-            low.starts_with("http://") || low.starts_with("https://") || low.starts_with("data:")
+            low.starts_with("http://") || low.starts_with("https://") || low.starts_with("data:") || low.starts_with("blob:")
         });
         match abs {
             Some(abs) if st.live_fetches < 256 => {
                 st.next_fetch += 1;
                 st.live_fetches += 1;
                 let id = st.next_fetch;
+                if crate::page::blobs::is_blob(&abs) {
+                    // resolved now, when the request starts; only GET reads a blob, anything
+                    // else is a network error
+                    let found = if method == "GET" { st.page.find_blob(&abs) } else { None };
+                    st.page.blob.resolved.insert(id, found);
+                }
                 st.fx.fetches.push(crate::page::ScriptFetch { id, url: abs, method, headers, body, same_origin, credentials });
                 Some(id)
             }
@@ -696,7 +702,7 @@ fn n_fetch(rt: &mut Runtime, cx: &Cx, args: &[Value]) -> NRes {
 /// system randomness only through `RandomState` (SipHash keys seeded by the OS), so each block
 /// is the keyed hash of a counter under a fresh key. To be replaced by a platform RNG behind
 /// the engine's platform interface.
-fn os_random(len: usize) -> Vec<u8> {
+pub(crate) fn os_random(len: usize) -> Vec<u8> {
     use std::collections::hash_map::RandomState;
     use std::hash::{BuildHasher, Hasher};
     let mut out = Vec::with_capacity(len + 8);

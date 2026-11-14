@@ -239,7 +239,13 @@ impl Page {
         }
         let mut eng = match self.script.take() {
             Some(e) => e,
-            None => Box::new(ScriptEngine::new(self.join.clone(), self.script_stack)),
+            None => {
+                let mut e = Box::new(ScriptEngine::new(self.join.clone(), self.script_stack));
+                if let Some(h) = &self.stop {
+                    e.attach_stop(h);
+                }
+                e
+            }
         };
         {
             let mut st = eng.state().borrow_mut();
@@ -324,6 +330,7 @@ impl Page {
             }
             match (self.doc.tag(n), name) {
                 (a::IMG, a::SRC | a::SRCSET) | (a::INPUT, a::SRC) => {
+                    // what it showed goes; an address decoded before comes back at once
                     self.images.remove(&n);
                     self.image_sizes.remove(&n);
                     self.dirty_layout = true;
@@ -388,14 +395,25 @@ impl Page {
         }
         for f in fx.fetches {
             self.live_fetches.insert(f.id);
-            self.fetches.push(f);
+            // the page answers `blob:` addresses itself, on its next `pump`, with what the
+            // address named when script asked
+            if super::blobs::is_blob(&f.url) {
+                let found = self.blob.resolved.remove(&f.id).flatten();
+                self.blob.fetches.push_back((f, found));
+            } else {
+                self.fetches.push(f);
+            }
         }
+        self.blob.resolved.clear();
+        self.blob.pins.clear();
         for id in fx.fetch_aborts {
             if self.live_fetches.remove(&id) {
                 self.fetches.retain(|f| f.id != id);
+                self.blob.fetches.retain(|f| f.0.id != id);
                 self.fetch_aborts.push(id);
             }
         }
+        self.pending_downloads.extend(fx.downloads);
         if let Some(nav) = fx.navigate {
             let _ = nav.replace;
             self.pending_action = Some(PageAction::Navigate { url: nav.url, new_tab: false });
@@ -438,10 +456,14 @@ impl Page {
     /// true if anything ran (the page may then need `update`, and `take_action` may have work).
     pub fn pump(&mut self, now_ms: f64) -> bool {
         self.clock_ms = now_ms;
+        // loads of `blob:` addresses asked for earlier complete now, as network loads would
+        let served = self.serve_blobs();
         if !self.cfg.scripting {
-            return false;
+            return served;
         }
-        let mut ran = std::mem::take(&mut self.script_redraw);
+        let mut ran = std::mem::take(&mut self.script_redraw) | served;
+        // images that loaded or failed since: their `load` / `error`, as tasks
+        ran |= self.dispatch_image_events();
         ran |= self.run_due_scripts();
         ran |= self.process_modules();
         ran |= self.pump_frames(now_ms);
@@ -506,7 +528,15 @@ impl Page {
 
     /// When the next timer is due, on the clock passed to `pump`.
     pub fn next_timer_ms(&self) -> Option<f64> {
-        let own = self.script.as_ref().and_then(|e| e.next_timer());
+        let mut own = self.script.as_ref().and_then(|e| e.next_timer());
+        // queued `blob:` loads are answered by the next `pump`: ask for one now
+        if self.blob.work_pending() {
+            own = Some(own.map_or(self.clock_ms, |t| t.min(self.clock_ms)));
+        }
+        // image outcomes to tell, now or once a held-back error is due
+        if let Some(due) = self.image_events_due() {
+            own = Some(own.map_or(due, |t| t.min(due)));
+        }
         match (own, self.frames_next_timer()) {
             (Some(a), Some(b)) => Some(a.min(b)),
             (a, b) => a.or(b),
@@ -523,7 +553,17 @@ impl Page {
     }
 
     /// A navigation or form submission that a script asked for.
+    /// Downloads come first and in order, each its own call: call this until it returns
+    /// `None` (a later navigation never drops a download the page started before it).
     pub fn take_action(&mut self) -> Option<PageAction> {
-        self.pending_action.take()
+        self.take_pending()
+    }
+
+    pub(crate) fn take_pending(&mut self) -> Option<PageAction> {
+        if !self.pending_downloads.is_empty() {
+            return Some(self.pending_downloads.remove(0));
+        }
+        let a = self.pending_action.take()?;
+        Some(self.outgoing(a))
     }
 }

@@ -7,14 +7,18 @@ mod cors;
 mod decode;
 mod dns;
 mod doh;
+mod dohwire;
 mod download;
 mod filename;
 mod framing;
+mod h2client;
+mod h2conn;
 mod h2frame;
 mod hpack;
 mod http;
 mod huffman;
 mod lists;
+mod netdebug;
 mod policy;
 mod pool;
 mod privnet;
@@ -28,6 +32,7 @@ mod ws;
 mod wsproto;
 mod wssession;
 
+pub use filename::sanitize_file_name;
 pub use psl::{registrable_domain, same_site};
 pub use service::{NetService, RequestHandle};
 pub use types::*;
@@ -37,11 +42,31 @@ pub use ws::WsHandle;
 #[cfg(test)]
 mod tests_cors;
 #[cfg(test)]
+mod tests_doh2;
+#[cfg(test)]
 mod tests_download;
 #[cfg(test)]
 mod tests_frames;
 #[cfg(test)]
+mod tests_h2conn;
+#[cfg(test)]
+mod tests_h2ctl;
+#[cfg(test)]
+mod tests_h2flow;
+#[cfg(test)]
 mod tests_h2frame;
+#[cfg(test)]
+mod tests_h2hostile;
+#[cfg(test)]
+mod tests_h2srv;
+#[cfg(test)]
+mod tests_h2idle;
+#[cfg(test)]
+mod tests_h2stress;
+#[cfg(test)]
+mod tests_h2svc;
+#[cfg(test)]
+mod tests_h2tls;
 #[cfg(test)]
 mod tests_h2wire;
 #[cfg(test)]

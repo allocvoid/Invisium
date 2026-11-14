@@ -151,7 +151,7 @@ impl Runtime {
 
     fn dyn_base_get(&mut self, fi: usize, d: &DynRef, name: Atom, typeof_mode: bool) -> JsResult<Value> {
         let v = match d.base {
-            DynBase::Local(i) => self.locals.get(self.frames[fi].locals_base + i as usize).copied().flatten(),
+            DynBase::Local(i) => self.locals.get(self.frames[fi].locals_base as usize + i as usize).copied().flatten(),
             DynBase::Env(h, s) => self.env_slot(fi, h, s),
             DynBase::Global => return self.get_global(name, typeof_mode),
         };
@@ -167,7 +167,7 @@ impl Runtime {
         }
         let slot = match d.base {
             DynBase::Local(i) => {
-                let at = self.frames[fi].locals_base + i as usize;
+                let at = self.frames[fi].locals_base as usize + i as usize;
                 self.locals.get_mut(at)
             }
             DynBase::Env(h, s) => {
@@ -212,7 +212,7 @@ impl Runtime {
         // the retained source text is heap the script is responsible for
         self.grow(script.top.source.len() * 4);
         let fr = &self.frames[fi];
-        let c = Closure { code: script.top, atoms, env: fr.env, this_val: fr.this, new_target: fr.new_target, home: fr.home, ctor_callee: fr.ctor_callee, fields: None };
+        let c = Closure { code: crate::rtcode::Code::new(script.top, atoms), env: fr.env, this_val: fr.this, new_target: fr.new_target, home: fr.home, ctor_callee: fr.ctor_callee, fields: None };
         let fp = self.intr.function_proto;
         let fobj = self.alloc(Object::new(fp, ObjKind::Function(Box::new(FuncData::Closure(c)))));
         // the closure replaces `eval` and its arguments on the stack, which keeps it alive

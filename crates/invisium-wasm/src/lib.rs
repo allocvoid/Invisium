@@ -20,6 +20,8 @@ mod ops;
 mod reader;
 mod segments;
 mod store;
+mod simd;
+mod simd_arith;
 mod table;
 mod translate;
 mod types;
@@ -29,6 +31,7 @@ mod value;
 pub use decode::decode;
 pub use error::{Error, ErrorKind};
 pub use limits::Limits;
+pub use mem::SharedBytes;
 pub use module::{
     ConstExpr, DataMode, DataSegment, ElemItems, ElemMode, ElemSegment, Export, FuncBody, Global, Import,
     Module,

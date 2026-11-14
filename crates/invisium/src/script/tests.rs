@@ -7,9 +7,9 @@ use crate::text::FontSystem;
 use std::cell::RefCell;
 use std::rc::Rc;
 
-fn join() -> UrlJoin {
+pub(super) fn join() -> UrlJoin {
     Rc::new(|base: &str, r: &str| {
-        if r.contains("://") {
+        if r.contains("://") || r.starts_with("blob:") || r.starts_with("data:") {
             Some(r.to_string())
         } else if base == "about:blank" {
             None
@@ -24,14 +24,14 @@ fn join() -> UrlJoin {
     })
 }
 
-struct T {
-    p: Page,
+pub(super) struct T {
+    pub(super) p: Page,
     fonts: Rc<RefCell<FontSystem>>,
-    log: Vec<String>,
+    pub(super) log: Vec<String>,
 }
 
 impl T {
-    fn new(html: &str) -> T {
+    pub(super) fn new(html: &str) -> T {
         let cfg = PageConfig { scripting: true, ..PageConfig::default() };
         let mut p = Page::new("https://example.test/dir/page?q=1", html, join(), (800.0, 600.0), cfg);
         let fonts = Rc::new(RefCell::new(FontSystem::new()));
@@ -43,7 +43,7 @@ impl T {
     }
 
     /// Run script work due at `now`, then bring layout up to date.
-    fn step(&mut self, now: f64) {
+    pub(super) fn step(&mut self, now: f64) {
         for _ in 0..8 {
             if !self.p.pump(now) {
                 break;
@@ -60,11 +60,11 @@ impl T {
         }
     }
 
-    fn errors(&self) -> Vec<&String> {
+    pub(super) fn errors(&self) -> Vec<&String> {
         self.log.iter().filter(|l| l.starts_with("error")).collect()
     }
 
-    fn logs(&self) -> Vec<&str> {
+    pub(super) fn logs(&self) -> Vec<&str> {
         self.log.iter().filter_map(|l| l.strip_prefix("log: ")).collect()
     }
 
@@ -1512,7 +1512,7 @@ fn scripts_hear_the_pointer_move_cross_elements_press_and_release() {
 
 #[test]
 fn base64_round_trips_and_rejects_what_is_not_base64() {
-    let mut t = T::new(
+    let t = T::new(
         "<script>
         var all = ''; for (var i = 0; i < 256; i++) all += String.fromCharCode(i);
         var enc = btoa(all), dec = atob(enc), same = dec.length === 256;
@@ -1701,7 +1701,7 @@ fn a_closing_websocket_still_hears_the_server_and_text_coding_is_native() {
 
 #[test]
 fn grid_lines_can_be_named_and_lengths_rounded_to_a_step() {
-    let mut t = T::new(
+    let t = T::new(
         "<style>
         body { margin: 0 }
         #g { display: grid; width: 420px; grid-template-columns: [gutter] 20px [main start] 300px [side] 100px [end]; grid-template-rows: [top] 50px [bottom] 30px }
@@ -1724,4 +1724,662 @@ fn grid_lines_can_be_named_and_lengths_rounded_to_a_step() {
     // first line to the last, and a name the grid does not have places like `auto` (`e` takes
     // the first free cell of the top row); lengths snap to their steps, a step of 0 changes nothing
     assert_eq!(t.logs(), vec!["a 20,0 300x10 | b 320,0 100x50 | c 0,50 420x30 | e 0,0 20x50 | r 15,80 104x110 | v 0,190 499.2x499.2 | n 0,689.2 104x5"]);
+}
+
+// ───────────────────────────── blob: addresses and <a download> ─────────────────────────────
+
+#[test]
+fn blob_addresses_are_read_by_fetch_and_xhr_in_the_page() {
+    let mut t = T::new(
+        r#"<body><script>
+        var b = new Blob(['héllo'], { type: 'Text/Plain' });
+        var u = URL.createObjectURL(b);
+        var shape = /^blob:https:\/\/example\.test\/[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/;
+        console.log('url ' + shape.test(u) + ' fresh ' + (u !== URL.createObjectURL(b)) + ' type ' + b.type + ' size ' + b.size);
+        fetch(u).then(function (r) { return r.text().then(function (t) {
+            console.log('fetch ' + r.status + ' ' + r.headers.get('content-type') + ' ' + r.headers.get('content-length') + ' ' + (r.url === u) + ' ' + t); }); });
+        fetch(URL.createObjectURL(new Blob([new Uint8Array([0, 1, 255]), new Blob(['A'])]))).then(function (r) { return r.arrayBuffer(); })
+            .then(function (a) { console.log('bytes ' + Array.from(new Uint8Array(a)).join(',')); });
+        var x = new XMLHttpRequest();
+        x.open('GET', u);
+        x.onload = function () { console.log('xhr ' + x.status + ' ' + x.responseText + ' ' + x.getResponseHeader('content-length') + ' ' + (x.responseURL === u)); };
+        x.send();
+        var y = new XMLHttpRequest();
+        y.open('POST', u);
+        y.onerror = function () { console.log('post fails ' + y.status); };
+        y.send('x');
+        var gone = URL.createObjectURL(new Blob(['x']));
+        URL.revokeObjectURL(gone);
+        fetch(gone).then(function () { console.log('revoked was read'); }, function (e) { console.log('revoked ' + e.name); });
+        fetch('blob:https://example.test/00000000-0000-4000-8000-000000000000').catch(function (e) { console.log('unknown ' + e.name); });
+        try { URL.createObjectURL({ size: 1 }); } catch (e) { console.log('not a blob ' + e.name); }
+        b.text().then(function (t) { console.log('the blob still reads ' + t); });
+        var r = new FileReader();
+        r.onload = function () { console.log('reader ' + r.result); };
+        r.readAsDataURL(b);
+        console.log('sync end');
+        </script>"#,
+    );
+    t.step(50.0);
+    assert_eq!(t.errors(), Vec::<&String>::new(), "console: {:?}", t.log);
+    assert!(t.p.pending_fetches() == 0, "every blob request was answered");
+    let logs = t.logs();
+    // loads complete in later tasks, never inside the call that started them
+    assert_eq!(&logs[..3], &["url true fresh true type text/plain size 6", "not a blob TypeError", "sync end"], "{logs:?}");
+    for want in [
+        "fetch 200 text/plain 6 true héllo",
+        "bytes 0,1,255,65",
+        "xhr 200 héllo 6 true",
+        "post fails 0",
+        "revoked TypeError",
+        "unknown TypeError",
+        "not a blob TypeError",
+        "the blob still reads héllo",
+        "reader data:text/plain;base64,aMOpbGxv",
+    ] {
+        assert!(logs.contains(&want), "missing {want:?} in {logs:?}");
+    }
+}
+
+#[test]
+fn elements_load_blob_addresses_without_the_embedder() {
+    let mut t = T::new(
+        r#"<head></head><body><div id=box></div><script>
+        var s = document.createElement('script');
+        s.src = URL.createObjectURL(new Blob(['console.log("blob script ran"); window.fromBlob = 7;'], { type: 'text/javascript' }));
+        s.onload = function () { console.log('script load ' + window.fromBlob); };
+        document.head.appendChild(s);
+        var l = document.createElement('link');
+        l.rel = 'stylesheet';
+        l.href = URL.createObjectURL(new Blob(['#box { height: 33px }'], { type: 'text/css' }));
+        document.head.appendChild(l);
+        var img = document.createElement('img');
+        img.src = URL.createObjectURL(new Blob([new Uint8Array([137, 80, 78, 71])], { type: 'image/png' }));
+        document.body.appendChild(img);
+        var bad = document.createElement('img');
+        bad.onerror = function () { console.log('bad image error'); };
+        bad.src = 'blob:https://example.test/00000000-0000-4000-8000-000000000001';
+        document.body.appendChild(bad);
+        var gone = document.createElement('script');
+        gone.onerror = function () { console.log('revoked script error'); };
+        gone.src = URL.createObjectURL(new Blob(['console.log("must not run")']));
+        URL.revokeObjectURL(gone.src);
+        document.head.appendChild(gone);
+        </script>"#,
+    );
+    t.step(1.0);
+    assert_eq!(t.errors(), Vec::<&String>::new(), "console: {:?}", t.log);
+    let logs = t.logs();
+    for want in ["blob script ran", "script load 7", "bad image error", "revoked script error"] {
+        assert!(logs.contains(&want), "missing {want:?} in {logs:?}");
+    }
+    assert!(!logs.contains(&"must not run"));
+    assert_eq!(t.height("box"), 33.0);
+    // only the image goes to the embedder, with its bytes: to be decoded, never fetched
+    let reqs = t.p.take_requests();
+    assert_eq!(reqs.len(), 1, "{reqs:?}");
+    assert_eq!(reqs[0].kind, ResKind::Image);
+    assert!(reqs[0].url.starts_with("blob:https://example.test/"));
+    let local = reqs[0].local.as_ref().expect("resolved by the page");
+    assert_eq!((local.bytes(), local.mime()), (&[137u8, 80, 78, 71][..], "image/png"));
+    assert!(t.p.take_fetches().is_empty());
+}
+
+#[test]
+fn a_document_holds_at_most_ten_thousand_blob_addresses() {
+    let t = T::new(
+        r#"<body><script>
+        var b = new Blob(['x']), urls = [];
+        for (var i = 0; i < 10000; i++) urls.push(URL.createObjectURL(b));
+        try { URL.createObjectURL(b); console.log('no limit'); } catch (e) { console.log('limit ' + e.name); }
+        // the count is checked before another blob's bytes are taken
+        try { URL.createObjectURL(new Blob([new Uint8Array(5000)])); } catch (e) { console.log('new blob ' + e.name); }
+        URL.revokeObjectURL(urls[5]);
+        console.log('again ' + URL.createObjectURL(b).slice(0, 5) + ' distinct ' + new Set(urls).size);
+        </script>"#,
+    );
+    assert_eq!(t.errors(), Vec::<&String>::new(), "console: {:?}", t.log);
+    assert_eq!(t.logs(), vec!["limit QuotaExceededError", "new blob QuotaExceededError", "again blob: distinct 10000"]);
+    // ten thousand addresses of one blob share one copy of its byte
+    assert_eq!(t.p.blob.held_bytes(), 1);
+}
+
+#[test]
+fn blob_bytes_are_held_once_shared_by_loads_and_freed_when_nothing_names_them() {
+    let mut t = T::new(
+        r#"<body><script>
+        var big = new Uint8Array(1 << 20); big[5] = 9;
+        var b = new Blob([big], { type: 'image/png' }), urls = [];
+        for (var i = 0; i < 50; i++) {
+            urls.push(URL.createObjectURL(b));
+            var img = document.createElement('img'); img.src = urls[i]; document.body.appendChild(img);
+        }
+        </script>"#,
+    );
+    assert_eq!(t.errors(), Vec::<&String>::new(), "console: {:?}", t.log);
+    // fifty addresses and fifty image loads: one copy of the bytes
+    assert_eq!(t.p.blob.held_bytes(), 1 << 20);
+    // only a few decodes at a time, each a handle on the same bytes
+    let mut reqs = t.p.take_requests();
+    assert_eq!(reqs.len(), 4);
+    let at = reqs[0].local.as_ref().unwrap().bytes().as_ptr();
+    assert!(reqs.iter().all(|r| r.local.as_ref().is_some_and(|l| l.bytes().as_ptr() == at && l.bytes().len() == 1 << 20)));
+    // revoking every address keeps the bytes the queued loads still need
+    t.p.eval("urls.forEach(function (u) { URL.revokeObjectURL(u); });");
+    assert_eq!(t.p.blob.held_bytes(), 1 << 20);
+    let mut answered = 0;
+    while !reqs.is_empty() {
+        for (i, r) in reqs.drain(..).enumerate() {
+            if i % 2 == 0 {
+                t.p.image_ready(&r.url, crate::paint::PaintImage { id: 1, width: 1.0, height: 1.0 });
+            } else {
+                t.p.image_failed(&r.url);
+            }
+            answered += 1;
+        }
+        t.step(1.0);
+        reqs = t.p.take_requests();
+        assert!(reqs.len() <= 4);
+    }
+    assert_eq!(answered, 50);
+    assert_eq!(t.p.blob.held_bytes(), 0, "nothing names the bytes any more");
+    // a loop of create and revoke holds nothing afterwards
+    t.p.eval(
+        "var chunk = new Blob([new Uint8Array(10000)]);
+        for (var i = 0; i < 10500; i++) { var u = URL.createObjectURL(chunk); URL.revokeObjectURL(u); }
+        console.log('looped');",
+    );
+    t.step(2.0);
+    assert!(t.logs().contains(&"looped"), "{:?}", t.log);
+    assert_eq!((t.p.blob.held_bytes(), t.p.blob.registry.borrow().len()), (0, 0));
+}
+
+#[test]
+fn an_address_is_resolved_when_its_load_starts() {
+    let mut t = T::new(
+        r#"<head></head><body><script>
+        var u = URL.createObjectURL(new Blob(['kept']));
+        fetch(u).then(function (r) { return r.text(); }).then(function (t) { console.log('fetch then revoke ' + t); });
+        URL.revokeObjectURL(u);
+        var v = URL.createObjectURL(new Blob(['gone']));
+        URL.revokeObjectURL(v);
+        fetch(v).catch(function (e) { console.log('revoke then fetch ' + e.name); });
+        var img = document.createElement('img'); document.body.appendChild(img);
+        img.src = URL.createObjectURL(new Blob([new Uint8Array([1, 2, 3])], { type: 'image/png' }));
+        URL.revokeObjectURL(img.src);
+        var s = document.createElement('script');
+        s.src = URL.createObjectURL(new Blob(['console.log("inserted then revoked ran")']));
+        document.head.appendChild(s);
+        URL.revokeObjectURL(s.src);
+        </script>"#,
+    );
+    assert_eq!(t.errors(), Vec::<&String>::new(), "console: {:?}", t.log);
+    for want in ["fetch then revoke kept", "revoke then fetch TypeError", "inserted then revoked ran"] {
+        assert!(t.logs().contains(&want), "missing {want:?} in {:?}", t.log);
+    }
+    let reqs = t.p.take_requests();
+    assert!(reqs.len() == 1 && reqs[0].local.as_ref().is_some_and(|l| l.bytes() == [1, 2, 3]), "{reqs:?}");
+    // revoked after the request was made and before it was answered: still answered
+    t.p.eval(
+        "var w = URL.createObjectURL(new Blob(['between'], { type: 'image/png' }));
+        fetch(w).then(function (r) { return r.text(); }).then(function (t) { console.log('revoked before delivery ' + t); });
+        var img2 = document.createElement('img'); img2.src = w; document.body.appendChild(img2);",
+    );
+    t.p.eval("URL.revokeObjectURL(w);");
+    t.step(1.0);
+    assert!(t.logs().contains(&"revoked before delivery between"), "{:?}", t.log);
+    let reqs = t.p.take_requests();
+    assert!(reqs.len() == 1 && reqs[0].local.as_ref().is_some_and(|l| l.bytes() == b"between"), "{reqs:?}");
+}
+
+#[test]
+fn only_frames_of_the_same_origin_read_each_others_blob_addresses() {
+    let cfg = PageConfig { scripting: true, ..PageConfig::default() };
+    let html = r#"<body><iframe id=same src='https://example.test/same.html'></iframe><iframe id=sib src='https://example.test/sib.html'></iframe>
+        <iframe id=other src='https://other.test/x.html'></iframe><iframe id=boxed sandbox='allow-scripts' src='https://example.test/boxed.html'></iframe>
+        <iframe id=inline sandbox='allow-scripts'></iframe><iframe id=made></iframe><script>
+        var mine = URL.createObjectURL(new Blob(['from parent']));
+        console.log(mine);
+        document.getElementById('made').src = URL.createObjectURL(new Blob(['<script>console.log("blob frame ran")<\/script>'], { type: 'text/html' }));
+        // an inline document of a sandboxed frame has an opaque origin
+        document.getElementById('inline').srcdoc = '<script>fetch("' + mine + '").then(function () { console.log("inline read"); }, function (e) { console.log("inline refused " + e.name); });'
+            + 'console.log("inline made " + URL.createObjectURL(new Blob(["inline"])));<\/script>';
+        </script>"#;
+    let mut p = Page::new("https://example.test/page", html, join(), (800.0, 600.0), cfg);
+    let fonts = Rc::new(RefCell::new(FontSystem::new()));
+    p.set_fonts(fonts.clone());
+    p.update(&mut fonts.borrow_mut());
+    p.pump(0.0);
+    let mut log: Vec<String> = p.take_console().into_iter().map(|m| m.text).collect();
+    let url = log.iter().find(|t| t.starts_with("blob:")).cloned().expect("the parent's address");
+    let reqs = p.take_frame_requests();
+    assert_eq!(reqs.len(), 4, "the blob frame is not the embedder's: {reqs:?}");
+    for r in reqs {
+        let label = ["other", "same", "sib", "boxed"].into_iter().find(|l| r.url.contains(&format!("{l}."))).unwrap_or("other");
+        let doc = format!(
+            "<script>fetch('{url}').then(function (r) {{ return r.text(); }}).then(function (t) {{ console.log('{label} read ' + t); }}, function (e) {{ console.log('{label} refused ' + e.name); }});
+            console.log('{label} made ' + URL.createObjectURL(new Blob(['{label}'])));</script>"
+        );
+        p.frame_loaded(r.node, &r.url, &doc, false);
+    }
+    let run = |p: &mut Page, log: &mut Vec<String>, from: u32| {
+        for t in from..from + 10 {
+            p.pump(t as f64);
+            p.update(&mut fonts.borrow_mut());
+        }
+        log.extend(p.take_console().into_iter().map(|m| m.text));
+    };
+    run(&mut p, &mut log, 1);
+    for want in ["same read from parent", "other refused TypeError", "sib read from parent", "boxed refused TypeError", "inline refused TypeError", "blob frame ran"] {
+        assert!(log.iter().any(|l| l == want), "missing {want:?} in {log:?}");
+    }
+    let made = |label: &str| log.iter().find_map(|l| l.strip_prefix(&format!("{label} made "))).map(str::to_string).unwrap_or_else(|| panic!("{label} made nothing: {log:?}"));
+    // an opaque document's address says so
+    assert!(made("boxed").starts_with("blob:null/") && made("inline").starts_with("blob:null/"), "{log:?}");
+    // the parent reads its same-origin child's addresses, no other child's
+    let mut script = String::new();
+    for label in ["same", "other", "boxed", "inline"] {
+        script += &format!("fetch('{}').then(function () {{ console.log('parent read {label}'); }}, function () {{ console.log('parent refused {label}'); }});", made(label));
+    }
+    let sib_reads_same = format!("fetch('{}').then(function () {{ console.log('sib read same'); }}, function () {{ console.log('sib refused same'); }});", made("same"));
+    p.eval(&script);
+    p.for_each_page(&mut |f| {
+        if f.url.ends_with("/sib.html") {
+            f.eval(&sib_reads_same);
+        }
+    });
+    let mut later = Vec::new();
+    run(&mut p, &mut later, 20);
+    for want in ["parent read same", "parent refused other", "parent refused boxed", "parent refused inline", "sib refused same"] {
+        assert!(later.iter().any(|l| l == want), "missing {want:?} in {later:?}");
+    }
+}
+
+#[test]
+fn a_document_without_a_host_shares_no_blob_address() {
+    // a `data:` document's origin is opaque: even an inline frame (which inherits the
+    // document's address) is another origin to it
+    let cfg = PageConfig { scripting: true, ..PageConfig::default() };
+    let html = r#"<body><iframe id=inline></iframe><script>
+        var mine = URL.createObjectURL(new Blob(['x']));
+        console.log('top ' + mine.slice(0, 10));
+        fetch(mine).then(function () { console.log('top reads its own'); });
+        document.getElementById('inline').srcdoc = '<script>fetch("' + mine + '").then(function () { console.log("inline read"); }, function () { console.log("inline refused"); });<\/script>';
+        </script>"#;
+    let mut p = Page::new("data:text/html,x", html, join(), (800.0, 600.0), cfg);
+    let fonts = Rc::new(RefCell::new(FontSystem::new()));
+    p.set_fonts(fonts.clone());
+    p.update(&mut fonts.borrow_mut());
+    for t in 0..10 {
+        p.pump(t as f64);
+        p.update(&mut fonts.borrow_mut());
+    }
+    let log: Vec<String> = p.take_console().into_iter().map(|m| m.text).collect();
+    for want in ["top blob:null/", "top reads its own", "inline refused"] {
+        assert!(log.iter().any(|l| l == want), "missing {want:?} in {log:?}");
+    }
+}
+
+#[test]
+fn script_starts_downloads_only_in_answer_to_the_user() {
+    let mut t = T::new(
+        r#"<style>body { margin: 0; height: 2000px } button { display: block; height: 40px }</style><body><button id=go>go</button><script>
+        var data = URL.createObjectURL(new Blob(['payload'], { type: 'text/plain' }));
+        var times = 1;
+        document.addEventListener('mousemove', function () {}); document.addEventListener('scroll', function () {});
+        function save(href, name) { var a = document.createElement('a'); a.href = href; a.setAttribute('download', name); a.click(); }
+        save(data, 'early.txt');
+        document.getElementById('go').addEventListener('click', function () { for (var i = 0; i < times; i++) save(data, '..\\..\\x'); });
+        </script>"#,
+    );
+    // no user input yet: refused, and the console says why
+    assert_eq!(t.p.take_action(), None);
+    assert!(t.log.iter().any(|l| l.starts_with("warn: Download of blob:") && l.contains("in answer to the user")), "{:?}", t.log);
+    // a click: the anchor (not in the document) is activated while the click is handled
+    let blob = match t.p.click(10.0, 10.0, false) {
+        PageAction::Download { url, name, bytes, mime } => {
+            assert_eq!((name.as_str(), bytes.as_deref(), mime.as_str()), ("..\\..\\x", Some(&b"payload"[..]), "text/plain"));
+            url
+        }
+        other => panic!("expected a download, got {other:?}"),
+    };
+    assert!(blob.starts_with("blob:https://example.test/"));
+    let refused = |t: &T| t.log.iter().filter(|l| l.contains("in answer to the user")).count();
+    // that click is used up: a timer shortly after may not start another
+    t.p.eval("setTimeout(function () { save(data, 'used.txt'); }, 1000);");
+    t.step(1100.0);
+    assert_eq!(t.p.take_action(), None);
+    assert_eq!(refused(&t), 2, "{:?}", t.log);
+    // moving the mouse and scrolling are no answer to anything
+    t.p.mouse_move(10.0, 100.0);
+    t.p.scroll_by(0.0, 20.0);
+    t.p.eval("save(data, 'moved.txt');");
+    t.step(1200.0);
+    assert_eq!(t.p.take_action(), None);
+    assert_eq!(refused(&t), 3, "{:?}", t.log);
+    // new input that started nothing: shortly after it a timer may, long after it may not
+    t.p.scroll_by(0.0, -20.0);
+    assert!(!matches!(t.p.click(10.0, 100.0, false), PageAction::Download { .. }));
+    t.p.eval("setTimeout(function () { save(data, 'soon.txt'); }, 1000); setTimeout(function () { save(data, 'late.txt'); }, 7000);");
+    t.step(2300.0);
+    assert!(matches!(t.p.take_action(), Some(PageAction::Download { name, .. }) if name == "soon.txt"));
+    t.step(8300.0);
+    assert_eq!(t.p.take_action(), None);
+    assert_eq!(refused(&t), 4, "{:?}", t.log);
+    // one download per input: the second of two in one click is refused
+    t.p.eval("times = 2;");
+    assert!(matches!(t.p.click(10.0, 10.0, false), PageAction::Download { .. }));
+    t.step(8400.0);
+    assert_eq!(t.p.take_action(), None);
+    assert_eq!(refused(&t), 5, "{:?}", t.log);
+    // at most ten per minute: three so far, seven more clicks may, the eighth may not
+    t.p.eval("times = 1;");
+    for i in 0..7 {
+        assert!(matches!(t.p.click(10.0, 10.0, false), PageAction::Download { .. }), "click {i}");
+    }
+    assert!(!matches!(t.p.click(10.0, 10.0, false), PageAction::Download { .. }));
+    t.step(8500.0);
+    assert_eq!(t.log.iter().filter(|l| l.contains("too many downloads")).count(), 1, "{:?}", t.log);
+    // a minute later there is room again
+    t.step(70_000.0);
+    assert!(matches!(t.p.click(10.0, 10.0, false), PageAction::Download { .. }));
+}
+
+#[test]
+fn where_a_download_link_goes_decides_what_it_does() {
+    let mut t = T::new(
+        r#"<style>body { margin: 0 } button, a { display: block; height: 40px }</style><body>
+        <button id=cross>cross</button><button id=same>same</button><button id=data>data</button>
+        <a id=link download>own link</a><script>
+        function save(href, name) { var a = document.createElement('a'); a.href = href; a.download = name; a.click(); }
+        document.getElementById('cross').onclick = function () { save('https://other.test/file.zip', 'x.zip'); };
+        document.getElementById('same').onclick = function () { save('/files/report.pdf', 'r.pdf'); };
+        document.getElementById('data').onclick = function () { save('data:text/plain,a://b', ''); };
+        document.getElementById('link').href = URL.createObjectURL(new File(['abc'], 'f.txt', { type: 'text/plain' }));
+        </script>"#,
+    );
+    assert_eq!(t.errors(), Vec::<&String>::new(), "console: {:?}", t.log);
+    // another origin's file: an ordinary navigation (its server decides)
+    assert_eq!(t.p.click(10.0, 10.0, false), PageAction::Navigate { url: "https://other.test/file.zip".into(), new_tab: false });
+    // the page's own origin, and data: addresses, are fetched by the embedder as downloads
+    let same = PageAction::Download { url: "https://example.test/files/report.pdf".into(), name: "r.pdf".into(), bytes: None, mime: String::new() };
+    assert_eq!(t.p.click(10.0, 50.0, false), same);
+    // (the test's address resolver takes only addresses with "://" as absolute)
+    let data = PageAction::Download { url: "data:text/plain,a://b".into(), name: String::new(), bytes: None, mime: String::new() };
+    assert_eq!(t.p.click(10.0, 90.0, false), data);
+    // a link in the document, clicked by the user (the engine follows it itself)
+    match t.p.click(10.0, 130.0, false) {
+        PageAction::Download { name, bytes, mime, .. } => assert_eq!((name.as_str(), bytes.as_deref(), mime.as_str()), ("", Some(&b"abc"[..]), "text/plain")),
+        other => panic!("expected a download, got {other:?}"),
+    }
+}
+
+#[test]
+fn navigating_to_a_blob_address_never_reaches_the_embedder() {
+    let mut t = T::new(
+        r#"<style>body { margin: 0 } a, button { display: block; height: 40px }</style><head><link rel=icon id=icon></head><body>
+        <a id=plain>plain</a><a id=blank target=_blank>blank</a><form id=f method=post><button>send</button></form><script>
+        var u = URL.createObjectURL(new Blob(['<p>made</p>'], { type: 'text/html' }));
+        document.getElementById('plain').href = u;
+        document.getElementById('blank').href = u;
+        document.getElementById('f').action = u;
+        document.getElementById('icon').href = u;
+        console.log('open ' + window.open(u));
+        </script>"#,
+    );
+    let refused = PageAction::Notice("Cannot open an object address yet".into());
+    assert_eq!(t.p.take_action(), None);
+    assert_eq!(t.p.icon_url(), None, "an icon at an object address is not fetched");
+    assert_eq!(t.p.click(10.0, 10.0, false), refused);
+    assert_eq!(t.p.click(10.0, 50.0, false), refused);
+    assert_eq!(t.p.click(10.0, 50.0, true), refused);
+    assert_eq!(t.p.click(10.0, 90.0, false), refused);
+    t.p.eval("location.href = u;");
+    assert_eq!(t.p.take_action(), Some(refused.clone()));
+    t.p.eval("location.assign(u.toUpperCase().slice(0, 5) + u.slice(5));");
+    assert_eq!(t.p.take_action(), Some(refused));
+    assert_eq!(t.p.take_action(), None);
+    t.step(1.0);
+    assert!(t.p.take_requests().is_empty() && t.p.take_frame_requests().is_empty() && t.p.take_fetches().is_empty());
+    assert_eq!(t.log.iter().filter(|l| l.contains("cannot open an object address yet")).count(), 6, "{:?}", t.log);
+    assert!(t.logs().contains(&"open null"));
+}
+
+#[test]
+fn a_download_is_not_dropped_by_a_navigation_that_follows_it() {
+    let mut t = T::new(
+        r#"<style>body { margin: 0 } button { display: block; height: 40px }</style><body><button id=go>go</button><script>
+        var data = URL.createObjectURL(new Blob(['payload'], { type: 'text/plain' }));
+        document.getElementById('go').onclick = function () {
+            var a = document.createElement('a'); a.href = data; a.download = 'one.txt'; a.click();
+            location.href = 'https://example.test/next';
+        };
+        </script>"#,
+    );
+    assert!(matches!(t.p.click(10.0, 10.0, false), PageAction::Download { name, .. } if name == "one.txt"));
+    assert_eq!(t.p.take_action(), Some(PageAction::Navigate { url: "https://example.test/next".into(), new_tab: false }));
+    assert_eq!(t.p.take_action(), None);
+}
+
+#[test]
+fn blob_loads_count_as_loading_until_they_are_answered() {
+    let cfg = PageConfig { scripting: true, ..PageConfig::default() };
+    let html = r#"<body><iframe id=child src='https://example.test/child.html'></iframe><iframe id=made></iframe><script>
+        var u = URL.createObjectURL(new Blob(['x']));
+        </script>"#;
+    let mut p = Page::new("https://example.test/page", html, join(), (800.0, 600.0), cfg);
+    let fonts = Rc::new(RefCell::new(FontSystem::new()));
+    p.set_fonts(fonts.clone());
+    p.update(&mut fonts.borrow_mut());
+    p.pump(0.0);
+    let reqs = p.take_frame_requests();
+    p.frame_loaded(reqs[0].node, &reqs[0].url, "<body>", false);
+    p.pump(1.0);
+    assert_eq!(p.frames_loading(), 0);
+    // the parent asks for a frame and a fetch, the child for a fetch and a script of an
+    // address of its own
+    p.eval("document.getElementById('made').src = URL.createObjectURL(new Blob(['<p>hi</p>'], { type: 'text/html' })); fetch(u);");
+    p.for_each_page(&mut |f| {
+        if f.url.ends_with("/child.html") {
+            f.eval("var v = URL.createObjectURL(new Blob(['1;'])); fetch(v); var s = document.createElement('script'); s.src = v; document.body.appendChild(s);");
+        }
+    });
+    assert_eq!(p.frames_loading(), 4, "the child's loads count for the parent");
+    assert!(p.next_timer_ms().is_some_and(|t| t <= 1.0), "queued blob work asks for a pump");
+    for t in 2..6 {
+        p.pump(t as f64);
+    }
+    assert_eq!(p.frames_loading(), 0);
+}
+
+#[test]
+fn blob_requests_other_than_get_fail_and_get_is_any_case() {
+    let mut t = T::new(
+        r#"<body><script>
+        var u = URL.createObjectURL(new Blob(['ok']));
+        fetch(u, { method: 'get' }).then(function (r) { return r.text(); }).then(function (t) { console.log('lower get ' + t); });
+        fetch(u, { method: 'HEAD' }).catch(function (e) { console.log('head ' + e.name); });
+        fetch(u, { method: 'delete' }).catch(function (e) { console.log('delete ' + e.name); });
+        var x = new XMLHttpRequest(); x.open('get', u); x.onload = function () { console.log('xhr get ' + x.responseText); }; x.send();
+        var y = new XMLHttpRequest(); y.open('put', u); y.onerror = function () { console.log('xhr put error'); }; y.send('z');
+        </script>"#,
+    );
+    t.step(1.0);
+    for want in ["lower get ok", "head TypeError", "delete TypeError", "xhr get ok", "xhr put error"] {
+        assert!(t.logs().contains(&want), "missing {want:?} in {:?}", t.log);
+    }
+    assert!(t.p.take_fetches().is_empty());
+}
+
+#[test]
+fn unknown_or_revoked_blob_addresses_fail_for_every_element_and_never_reach_the_embedder() {
+    let mut t = T::new(
+        r#"<head></head><body><div id=bg>bg</div><p id=f>font</p><script>
+        var gone = URL.createObjectURL(new Blob(['x'])); URL.revokeObjectURL(gone);
+        var unknown = 'blob:https://example.test/00000000-0000-4000-8000-00000000000f';
+        function track(el, label) {
+            el.onload = function () { console.log(label + ' load'); };
+            el.onerror = function () { console.log(label + ' error'); };
+            return el;
+        }
+        [gone, unknown].forEach(function (u, i) {
+            var img = track(document.createElement('img'), 'img' + i); img.src = u; document.body.appendChild(img);
+            var s = track(document.createElement('script'), 'script' + i); s.src = u; document.head.appendChild(s);
+            var l = track(document.createElement('link'), 'link' + i); l.rel = 'stylesheet'; l.href = u; document.head.appendChild(l);
+            var fr = track(document.createElement('iframe'), 'frame' + i); fr.src = u; document.body.appendChild(fr);
+            var inp = track(document.createElement('input'), 'input' + i); inp.type = 'image'; inp.src = u; document.body.appendChild(inp);
+        });
+        var st = document.createElement('style');
+        st.textContent = '#bg { background-image: url(' + gone + ') } @font-face { font-family: Gone; src: url(' + unknown + ') } #f { font-family: Gone }';
+        document.head.appendChild(st);
+        </script>"#,
+    );
+    for s in 1..5 {
+        t.step(s as f64);
+    }
+    assert_eq!(t.errors(), Vec::<&String>::new(), "console: {:?}", t.log);
+    for i in 0..2 {
+        // a frame whose document could not be had still tells the page it is done
+        for want in [format!("img{i} error"), format!("script{i} error"), format!("link{i} error"), format!("input{i} error"), format!("frame{i} load")] {
+            assert!(t.logs().contains(&want.as_str()), "missing {want:?} in {:?}", t.log);
+        }
+    }
+    assert!(t.p.take_requests().is_empty(), "nothing reaches the embedder");
+    assert!(t.p.take_frame_requests().is_empty() && t.p.take_fetches().is_empty());
+    assert_eq!(t.p.frames_loading(), 0);
+}
+
+// ───────────────────────────── image events ─────────────────────────────
+
+fn answer_image(t: &mut T, url: &str, size: Option<(f32, f32)>) {
+    match size {
+        Some((w, h)) => t.p.image_ready(url, crate::paint::PaintImage { id: 1, width: w, height: h }),
+        None => t.p.image_failed(url),
+    }
+}
+
+#[test]
+fn images_tell_script_when_they_load_or_fail() {
+    let mut t = T::new(
+        r#"<body><img id=a src='https://example.test/a.png' onload="console.log('a load ' + this.naturalWidth + 'x' + this.naturalHeight + ' ' + this.complete)">
+        <img id=b src='https://example.test/b.png'><img id=none><script>
+        var a = document.getElementById('a'), b = document.getElementById('b');
+        b.onerror = function () { console.log('b error ' + b.complete + ' ' + b.naturalWidth); };
+        console.log('before ' + a.complete + ' ' + a.naturalWidth + ' ' + document.getElementById('none').complete);
+        var c = new Image();
+        c.onload = function () { console.log('c load ' + c.naturalWidth); };
+        c.src = 'data:image/png;base64,AAAA';
+        var d = new Image();
+        d.onload = function () { console.log('d load ' + d.src.slice(-6) + ' ' + d.naturalWidth); };
+        d.onerror = function () { console.log('d error'); };
+        d.src = 'https://example.test/d1.png';
+        var e = new Image(); e.src = 'https://example.test/e.png';
+        e.decode().then(function () { console.log('e decoded ' + e.naturalWidth); });
+        var f = new Image(); f.src = 'https://example.test/f.png';
+        f.decode().then(function () { console.log('f decoded'); }, function (err) { console.log('f decode ' + err.name); });
+        var g = new Image(); g.onload = g.onerror = function () { console.log('g heard something'); };
+        new Image().decode().catch(function (err) { console.log('no address decode ' + err.name); });
+        var h = document.createElement('img'); h.onerror = function () { console.log('h empty error ' + h.complete); }; h.src = '';
+        console.log('setters returned');
+        </script>"#,
+    );
+    assert_eq!(t.errors(), Vec::<&String>::new(), "console: {:?}", t.log);
+    let reqs: Vec<String> = t.p.take_requests().into_iter().map(|r| r.url).collect();
+    for want in ["a.png", "b.png", "data:image/png;base64,AAAA", "d1.png", "e.png", "f.png"] {
+        assert!(reqs.iter().any(|u| u.ends_with(want)), "{want} not requested: {reqs:?}");
+    }
+    // a new address before the first one is answered: the first one's outcome is dropped
+    t.p.eval("d.src = 'https://example.test/d2.png';");
+    assert!(t.p.take_requests().iter().any(|r| r.url.ends_with("d2.png")));
+    answer_image(&mut t, "https://example.test/a.png", Some((3.0, 2.0)));
+    answer_image(&mut t, "https://example.test/b.png", None);
+    answer_image(&mut t, "data:image/png;base64,AAAA", Some((5.0, 5.0)));
+    answer_image(&mut t, "https://example.test/d1.png", Some((1.0, 1.0)));
+    answer_image(&mut t, "https://example.test/d2.png", Some((7.0, 7.0)));
+    answer_image(&mut t, "https://example.test/e.png", Some((9.0, 4.0)));
+    // nothing is told inside the embedder's call: only on the next task
+    assert!(!t.logs().iter().any(|l| l.contains("load")), "{:?}", t.log);
+    t.step(1.0);
+    // an address the embedder could not even ask for fails the same way
+    let f = t.p.img.reqs.iter().find(|r| r.1.ends_with("f.png")).map(|r| *r.0).expect("f is waiting");
+    t.p.resource_failed(f);
+    t.step(2.0);
+    // an address decoded before: loaded at once, still told as a task
+    t.p.eval("var a2 = new Image(); a2.onload = function () { console.log('a2 load ' + a2.naturalWidth); }; a2.src = a.src; console.log('a2 set ' + a2.complete);");
+    t.step(3.0);
+    let logs = t.logs();
+    assert_eq!(&logs[..2], &["before false 0 true", "setters returned"], "{logs:?}");
+    for want in ["a load 3x2 true", "b error true 0", "c load 5", "d load d2.png 7", "e decoded 9", "f decode EncodingError", "no address decode EncodingError", "h empty error true", "a2 set true", "a2 load 3"] {
+        assert!(logs.contains(&want), "missing {want:?} in {logs:?}");
+    }
+    assert!(logs.iter().position(|l| *l == "a2 set true") < logs.iter().position(|l| *l == "a2 load 3"));
+    for never in ["d load d1.png 1", "d error", "g heard something"] {
+        assert!(!logs.contains(&never), "{never:?} in {logs:?}");
+    }
+    // the box of the image has its natural size
+    assert_eq!(t.height("a"), 2.0);
+}
+
+#[test]
+fn an_image_from_a_blob_address_can_be_drawn_on_a_canvas_once_loaded() {
+    let mut t = T::new(
+        r#"<body><canvas id=c width=4 height=2></canvas><script>
+        var ctx = document.getElementById('c').getContext('2d');
+        var img = new Image();
+        img.onload = function () {
+            ctx.drawImage(img, 0, 0);
+            console.log('drawn ' + Array.from(ctx.getImageData(0, 0, 2, 1).data).join(','));
+        };
+        img.src = URL.createObjectURL(new Blob([new Uint8Array([1, 2, 3])], { type: 'image/png' }));
+        URL.revokeObjectURL(img.src);
+        var other = new Image();
+        other.onload = function () {
+            ctx.drawImage(other, 2, 0);
+            console.log('other ' + Array.from(ctx.getImageData(2, 0, 2, 1).data).join(','));
+        };
+        other.src = 'https://other.test/secret.png';
+        </script>"#,
+    );
+    assert_eq!(t.errors(), Vec::<&String>::new(), "console: {:?}", t.log);
+    let reqs = t.p.take_requests();
+    let blob = reqs.iter().find(|r| r.local.is_some()).expect("the blob image").url.clone();
+    let px = vec![255, 0, 0, 255, 0, 255, 0, 255];
+    // what the embedder decoded: the page keeps the pixels of its own image, not another origin's
+    t.p.image_pixels(&blob, 2, 1, px.clone());
+    t.p.image_pixels("https://other.test/secret.png", 2, 1, px);
+    answer_image(&mut t, &blob, Some((2.0, 1.0)));
+    answer_image(&mut t, "https://other.test/secret.png", Some((2.0, 1.0)));
+    t.step(1.0);
+    assert_eq!(t.errors(), Vec::<&String>::new(), "console: {:?}", t.log);
+    let logs = t.logs();
+    assert!(logs.contains(&"drawn 255,0,0,255,0,255,0,255"), "{logs:?}");
+    assert!(logs.contains(&"other 0,0,0,0,0,0,0,0"), "{logs:?}");
+}
+
+#[test]
+fn script_and_stylesheet_elements_hear_load_and_error() {
+    let mut t = T::new(
+        r#"<head></head><body><script>
+        function track(el, label) {
+            el.onload = function () { console.log(label + ' load'); };
+            el.onerror = function () { console.log(label + ' error'); };
+            return el;
+        }
+        var s = track(document.createElement('script'), 'script ok'); s.src = 'https://example.test/ok.js'; document.head.appendChild(s);
+        var s2 = track(document.createElement('script'), 'script bad'); s2.src = 'https://example.test/bad.js'; document.head.appendChild(s2);
+        var l = track(document.createElement('link'), 'sheet ok'); l.rel = 'stylesheet'; l.href = 'https://example.test/ok.css'; document.head.appendChild(l);
+        var l2 = track(document.createElement('link'), 'sheet bad'); l2.rel = 'stylesheet'; l2.href = 'https://example.test/bad.css'; document.head.appendChild(l2);
+        </script>"#,
+    );
+    for r in t.p.take_requests() {
+        match (r.url.ends_with("ok.js"), r.url.ends_with("ok.css"), r.kind) {
+            (true, _, _) => t.p.script_loaded(r.id, "1;"),
+            (_, true, _) => t.p.stylesheet_loaded(r.id, "p {}"),
+            _ => t.p.resource_failed(r.id),
+        }
+    }
+    t.step(1.0);
+    for want in ["script ok load", "script bad error", "sheet ok load", "sheet bad error"] {
+        assert!(t.logs().contains(&want), "missing {want:?} in {:?}", t.log);
+    }
 }

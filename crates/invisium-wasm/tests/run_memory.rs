@@ -102,8 +102,8 @@ fn loads_and_stores_little_endian() {
     assert_eq!(i32s(&mut s, i, "load8_u", &[65_536]), Err(Oob));
     // The embedder sees the same bytes.
     let m = mem(&s, i);
-    assert_eq!(&s.memory(m)[0..4], &[0x78, 0x56, 0x34, 0x12]);
-    s.memory_mut(m)[100] = 0xEE;
+    assert_eq!(&bytes(&s, m)[0..4], &[0x78, 0x56, 0x34, 0x12]);
+    s.with_memory_mut(m, |b| b[100] = 0xEE).unwrap();
     assert_eq!(i32s(&mut s, i, "load8_u", &[100]), Ok(0xEE));
 }
 
@@ -127,7 +127,7 @@ fn grow_within_the_declared_maximum() {
     assert_eq!(i32s(&mut s, i, "grow", &[1]), Ok(-1));
     assert_eq!(i32s(&mut s, i, "grow", &[-1]), Ok(-1));
     let m = mem(&s, i);
-    assert_eq!(s.memory(m).len(), 3 * 65_536);
+    assert_eq!(bytes(&s, m).len(), 3 * 65_536);
     assert_eq!(i32s(&mut s, i, "load8_u", &[3 * 65_536 - 1]), Ok(0));
     assert_eq!(s.memory_grow(m, 1), None);
 }
@@ -138,28 +138,28 @@ fn bulk_memory() {
     use TrapKind::MemoryOutOfBounds as Oob;
     let m = mem(&s, i);
     i32s(&mut s, i, "init", &[0, 0, 5]).unwrap();
-    assert_eq!(&s.memory(m)[0..5], b"hello");
+    assert_eq!(&bytes(&s, m)[0..5], b"hello");
     i32s(&mut s, i, "init", &[20, 1, 3]).unwrap();
-    assert_eq!(&s.memory(m)[20..23], b"ell");
+    assert_eq!(&bytes(&s, m)[20..23], b"ell");
     // Out of range in the segment or in memory: trap, nothing written.
     assert_eq!(i32s(&mut s, i, "init", &[30, 3, 3]), Err(Oob));
     assert_eq!(i32s(&mut s, i, "init", &[65_534, 0, 5]), Err(Oob));
-    assert_eq!(&s.memory(m)[65_534..], &[0, 0]);
-    assert_eq!(&s.memory(m)[30..33], &[0, 0, 0]);
+    assert_eq!(&bytes(&s, m)[65_534..], &[0, 0]);
+    assert_eq!(&bytes(&s, m)[30..33], &[0, 0, 0]);
     // Overlapping copies in both directions.
     i32s(&mut s, i, "copy", &[2, 0, 5]).unwrap();
-    assert_eq!(&s.memory(m)[0..7], b"hehello");
+    assert_eq!(&bytes(&s, m)[0..7], b"hehello");
     i32s(&mut s, i, "copy", &[0, 2, 5]).unwrap();
-    assert_eq!(&s.memory(m)[0..7], b"hellolo");
+    assert_eq!(&bytes(&s, m)[0..7], b"hellolo");
     assert_eq!(i32s(&mut s, i, "copy", &[65_535, 0, 2]), Err(Oob));
     assert_eq!(i32s(&mut s, i, "copy", &[0, 65_535, 2]), Err(Oob));
-    assert_eq!(s.memory(m)[65_535], 0);
+    assert_eq!(bytes(&s, m)[65_535], 0);
     assert_eq!(i32s(&mut s, i, "copy", &[65_536, 0, 0]), Ok(0));
     assert_eq!(i32s(&mut s, i, "copy", &[65_537, 0, 0]), Err(Oob));
     i32s(&mut s, i, "fill", &[10, 0x1AB, 3]).unwrap();
-    assert_eq!(&s.memory(m)[9..14], &[0, 0xAB, 0xAB, 0xAB, 0]);
+    assert_eq!(&bytes(&s, m)[9..14], &[0, 0xAB, 0xAB, 0xAB, 0]);
     assert_eq!(i32s(&mut s, i, "fill", &[65_535, 1, 2]), Err(Oob));
-    assert_eq!(s.memory(m)[65_535], 0);
+    assert_eq!(bytes(&s, m)[65_535], 0);
     // After data.drop the segment is empty: only zero-length inits at 0 succeed.
     i32s(&mut s, i, "drop", &[]).unwrap();
     assert_eq!(i32s(&mut s, i, "init", &[0, 0, 1]), Err(Oob));

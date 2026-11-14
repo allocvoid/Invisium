@@ -4,18 +4,59 @@
 //! see, written in JavaScript on top of those primitives (`js/*.js`, compiled once per page),
 //! and this file, which owns the runtime and is the only thing the page talks to.
 
+pub(crate) mod activity;
 mod host;
 mod natives;
 mod natives_anim;
 mod natives_canvas;
 mod natives_frames;
 mod natives_sockets;
+mod natives_blob;
+mod natives_clone;
 mod natives_env;
+mod natives_owner;
+pub(crate) mod natives_worker;
+mod natives_text;
+mod natives_wasm;
+mod natives_wasm_objs;
+mod natives_wasm_ops;
 mod serialize;
+mod stop;
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod tests_stop;
+#[cfg(test)]
+mod tests_wasm;
+#[cfg(test)]
+mod tests_wasm2;
+#[cfg(test)]
+mod tests_wasm3;
+#[cfg(test)]
+mod tests_wasm4;
+#[cfg(test)]
+mod tests_wasm5;
+#[cfg(test)]
+mod tests_wasm6;
+#[cfg(test)]
+mod tests_wasm7;
+#[cfg(test)]
+mod tests_wasm8;
+#[cfg(test)]
+mod tests_text;
+#[cfg(test)]
+mod tests_workers;
+#[cfg(test)]
+mod tests_workers2;
+#[cfg(test)]
+mod tests_workers3;
+#[cfg(test)]
+mod tests_workers4;
+#[cfg(test)]
+mod tests_workers5;
 
 pub use host::{ConsoleLevel, ConsoleMessage};
+pub use stop::StopHandle;
 pub(crate) use host::{Effects, HostState, Shared};
 
 use crate::dom::{NodeId, NO_NODE};
@@ -24,18 +65,24 @@ use invisium_js::{ErrorKind, JsError, Limits, RootId, Runtime, Script, Value};
 use natives::{wrap, Cx};
 use std::cell::RefCell;
 use std::rc::Rc;
-use std::sync::OnceLock;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, OnceLock};
 
 /// Prefix of the made-up addresses under which inline `<script type="module">` blocks are
 /// registered (they have no address of their own; their imports resolve against the page).
 pub(crate) const INLINE_MODULE: &str = "inline-module:";
 
+// The bootstrap is one function body made of these files. The ones a worker shares with the
+// page need no document: events, URL, fetch, streams, encoding, sockets, WebAssembly, the
+// clone helpers and the globals in `50_globals.js`. The rest is the DOM and the window.
 const BOOTSTRAP: &str = concat!(
     include_str!("js/00_events.js"),
     include_str!("js/10_nodes.js"),
     include_str!("js/20_element.js"),
     include_str!("js/30_html.js"),
     include_str!("js/40_document.js"),
+    include_str!("js/41_url.js"),
+    include_str!("js/42_location.js"),
     include_str!("js/45_fetch.js"),
     include_str!("js/46_streams.js"),
     include_str!("js/47_misc.js"),
@@ -43,7 +90,25 @@ const BOOTSTRAP: &str = concat!(
     include_str!("js/49_canvas.js"),
     include_str!("js/49_frames.js"),
     include_str!("js/49_sockets.js"),
-    include_str!("js/50_window.js"),
+    include_str!("js/49_wasm.js"),
+    include_str!("js/49_clone.js"),
+    include_str!("js/49_workers.js"),
+    include_str!("js/50_globals.js"),
+    include_str!("js/51_window.js"),
+);
+
+/// A dedicated worker's bootstrap: the shared files and the worker's global (no document).
+const WORKER_BOOTSTRAP: &str = concat!(
+    include_str!("js/00_events.js"),
+    include_str!("js/41_url.js"),
+    include_str!("js/45_fetch.js"),
+    include_str!("js/46_streams.js"),
+    include_str!("js/47_misc.js"),
+    include_str!("js/49_sockets.js"),
+    include_str!("js/49_wasm.js"),
+    include_str!("js/49_clone.js"),
+    include_str!("js/50_globals.js"),
+    include_str!("js/60_worker.js"),
 );
 
 /// Fields of an input event the engine raises on behalf of the user.
@@ -113,6 +178,10 @@ struct Exports {
     message: Value,
     pointer: Value,
     socket: Value,
+    /// A worker's: a message from its owner.
+    inbox: Value,
+    /// A page's: something happened to one of its workers.
+    worker_ev: Value,
 }
 
 pub(crate) struct ScriptEngine {
@@ -124,15 +193,59 @@ pub(crate) struct ScriptEngine {
     broken: bool,
     /// Roots for values this file holds across runtime calls (see `keep`).
     tmp: Vec<RootId>,
+    /// A stop handle stopped this engine: no script runs on it again.
+    stopped: bool,
+    /// Lives as long as the engine (stop handles forget engines whose token is gone).
+    alive: Arc<()>,
+    /// The WebAssembly store's interrupt flag (raised by a stop handle).
+    wasm_stop: Arc<AtomicBool>,
+    /// A dedicated worker's engine (`new_worker`): no document, the worker's global.
+    worker: bool,
+}
+
+/// The console text of an abort that ended a script (after "Uncaught ").
+fn abort_line(kind: ErrorKind) -> &'static str {
+    match kind {
+        ErrorKind::OutOfMemory => "script used too much memory and was stopped",
+        _ => "script ran too long and was stopped",
+    }
+}
+
+/// The runtime's own message for an abort.
+fn abort_text(kind: ErrorKind) -> &'static str {
+    match kind {
+        ErrorKind::OutOfMemory => "out of memory: heap limit exceeded",
+        _ => "script step budget exhausted",
+    }
 }
 
 impl ScriptEngine {
     /// `native_stack` is how much native stack scripts may use (0 = the engine's default).
     pub fn new(join: UrlJoin, native_stack: usize) -> ScriptEngine {
+        ScriptEngine::build(join, native_stack, false)
+    }
+
+    /// The engine of a dedicated worker: the worker's global and no document. Unlike a page's
+    /// it has no step budget (a worker may compute for minutes without freezing anything);
+    /// it ends by `close()`, by its owner, or by its stop handle.
+    pub fn new_worker(join: UrlJoin, native_stack: usize) -> ScriptEngine {
+        ScriptEngine::build(join, native_stack, true)
+    }
+
+    /// The worker's activity cell, when tracking was on as it was built.
+    pub fn activity(&self) -> Option<Arc<activity::Activity>> {
+        self.cx.activity.clone()
+    }
+
+    fn build(join: UrlJoin, native_stack: usize, worker: bool) -> ScriptEngine {
         // Real applications nest calls far deeper than the engine's conservative default, and
         // a large one (YouTube) keeps well over 100 MB of script heap. JS-to-JS calls do not
         // use the native stack, so the frame limit is a matter of memory only.
-        let mut rt = Runtime::new(Limits { max_heap_bytes: 512 << 20, max_call_depth: 4000, ..Limits::default() });
+        let mut limits = Limits { max_heap_bytes: 512 << 20, max_call_depth: 4000, ..Limits::default() };
+        if worker {
+            limits.step_budget = u64::MAX;
+        }
+        let mut rt = Runtime::new(limits);
         if native_stack > 0 {
             rt.set_native_stack_budget(native_stack);
         }
@@ -164,16 +277,106 @@ impl ScriptEngine {
             }
         }));
         let (gl_class, c2d_class) = natives_canvas::classes(&mut rt);
-        let cx = Rc::new(Cx { st, class, gl_class, c2d_class });
+        let activity = (worker && activity::tracking()).then(activity::Activity::new);
+        let cx = Rc::new(Cx { st, class, gl_class, c2d_class, wasm: RefCell::new(Default::default()), activity });
         let n = rt.object();
         rt.root(n);
+        // `natives` holds the console too; its tree primitives are never called in a worker
         natives::install(&mut rt, n, &cx);
         natives_env::install(&mut rt, n, &cx);
-        natives_anim::install(&mut rt, n, &cx);
-        natives_canvas::install(&mut rt, n, &cx);
-        natives_frames::install(&mut rt, n, &cx);
+        natives_text::install(&mut rt, n, &cx);
+        if !worker {
+            natives_anim::install(&mut rt, n, &cx);
+            natives_canvas::install(&mut rt, n, &cx);
+            natives_frames::install(&mut rt, n, &cx);
+            natives_owner::install(&mut rt, n, &cx);
+        }
         natives_sockets::install(&mut rt, n, &cx);
-        ScriptEngine { rt, cx, natives: n, exports: None, broken: false, tmp: Vec::new() }
+        natives_blob::install(&mut rt, n, &cx);
+        natives_wasm_ops::install(&mut rt, n, &cx);
+        natives_clone::install(&mut rt, n, &cx);
+        if worker {
+            natives_worker::install(&mut rt, n, &cx);
+            // as long as the worker's script, which has no step budget either
+            cx.wasm.borrow_mut().caps.fuel = u64::MAX;
+        }
+        let wasm_stop = cx.st.borrow().wasm_stop.clone();
+        ScriptEngine {
+            rt,
+            cx,
+            natives: n,
+            exports: None,
+            broken: false,
+            tmp: Vec::new(),
+            stopped: false,
+            alive: Arc::new(()),
+            wasm_stop,
+            worker,
+        }
+    }
+
+    /// Registers this engine's `invisium_js::InterruptHandle` (and its WebAssembly store's
+    /// interrupt flag) with `handle`. Called right after the engine is created; engines of
+    /// frames attach to the same handle.
+    #[allow(dead_code)] // the page attaches its engines (task S1)
+    pub fn attach_stop(&mut self, handle: &StopHandle) {
+        handle.attach(&self.alive, self.rt.interrupt_handle(), self.wasm_stop.clone());
+    }
+
+    /// Lowers the document's WebAssembly caps so tests reach them quickly.
+    #[cfg(test)]
+    pub(crate) fn set_wasm_caps(&mut self, f: impl FnOnce(&mut natives_wasm::Caps)) {
+        f(&mut self.cx.wasm.borrow_mut().caps);
+    }
+
+    /// Collect garbage at every `every`-th point where the engine may (`INVIS_GC_STRESS`
+    /// for one engine, without touching the process environment).
+    #[cfg(test)]
+    pub(crate) fn set_gc_stress(&mut self, every: u32) {
+        self.rt.set_gc_stress(every);
+    }
+
+    /// True once a stop handle stopped this engine.
+    #[allow(dead_code)]
+    pub fn stopped(&self) -> bool {
+        self.stopped
+    }
+
+    /// The entry points, unless the engine was stopped (or is being stopped right now).
+    fn live(&mut self) -> Option<Exports> {
+        // a WebAssembly call ended in an abort and no report saw it (its error was dropped)
+        if let Some(kind) = self.take_abort() {
+            let line = format!("Uncaught {}", abort_line(kind));
+            self.cx.st.borrow_mut().log(ConsoleLevel::Error, line);
+        }
+        if self.stop_requested() {
+            self.mark_stopped();
+        }
+        if self.stopped {
+            return None;
+        }
+        self.exports
+    }
+
+    /// Called right before every outermost entry into the runtime (where it resets its own
+    /// step count): WebAssembly gets a fresh fuel budget for the entry, shared by every
+    /// wasm call made in it.
+    fn new_entry(&mut self) {
+        self.cx.wasm.borrow_mut().fuel_left = None;
+    }
+
+    /// The engine was stopped: say so once and drop everything queued.
+    fn mark_stopped(&mut self) {
+        if self.stopped {
+            return;
+        }
+        self.stopped = true;
+        self.wasm_stop.store(true, Ordering::Relaxed);
+        let mut st = self.cx.st.borrow_mut();
+        st.timers.clear();
+        st.frame_wanted = false;
+        st.observers_due = false;
+        st.log(ConsoleLevel::Warn, "script was stopped".to_string());
     }
 
     /// Root a freshly created value. Outside a native call the runtime may collect garbage on
@@ -193,10 +396,58 @@ impl ScriptEngine {
         &self.cx.st
     }
 
+    /// A WebAssembly call ended in an abort the store cannot carry (out of fuel, or the
+    /// script heap filled inside an import), not a stop: the runtime was interrupted only to
+    /// end the script uncatchably, so the interrupt is cleared here. The abort, if so.
+    fn take_abort(&mut self) -> Option<ErrorKind> {
+        let out = self.cx.wasm.borrow_mut().abort.take()?;
+        if self.stopped {
+            return None;
+        }
+        self.rt.clear_interrupt();
+        // pairs with the fence in `stop::Attached::raise`
+        std::sync::atomic::fence(Ordering::SeqCst);
+        // A stop handle raises the WebAssembly flag before the script interrupt
+        // (`stop::Attached::raise`), so a stop whose interrupt this clear may have wiped is
+        // seen here: raise the interrupt again and let it be a stop, not "ran too long".
+        // A stop that comes after this check raises the interrupt itself.
+        if self.wasm_stop.load(Ordering::SeqCst) {
+            self.rt.interrupt_handle().interrupt();
+            return None;
+        }
+        Some(out)
+    }
+
+    /// A stop was asked for (or done): by a stop handle (its WebAssembly flag), or the
+    /// runtime is interrupted for a reason other than a WebAssembly abort (`take_abort`).
+    fn stop_requested(&self) -> bool {
+        self.stopped || self.wasm_stop.load(Ordering::SeqCst) || (self.rt.interrupted() && self.cx.wasm.borrow().abort.is_none())
+    }
+
+    /// `e` as the abort it really is if it ended a WebAssembly call that ran out of fuel (the
+    /// step budget's) or of script heap inside an import.
+    fn fuel_error(&mut self, e: JsError) -> JsError {
+        match self.take_abort() {
+            Some(kind) => JsError { kind, message: abort_text(kind).into(), ..e },
+            None => e,
+        }
+    }
+
     fn report(&mut self, context: &str, e: &JsError) {
+        let fixed;
+        let e = if e.kind == ErrorKind::Interrupted {
+            fixed = self.fuel_error(e.clone());
+            &fixed
+        } else {
+            e
+        };
+        // a stop is not an error of the page: it is said once, and no script hears of it
+        if e.is_interrupt() || self.stop_requested() {
+            self.mark_stopped();
+            return;
+        }
         let what = match e.kind {
-            ErrorKind::StepBudget => "script ran too long and was stopped".to_string(),
-            ErrorKind::OutOfMemory => "script used too much memory and was stopped".to_string(),
+            ErrorKind::StepBudget | ErrorKind::OutOfMemory => abort_line(e.kind).to_string(),
             ErrorKind::StackOverflow => "RangeError: maximum call stack size exceeded".to_string(),
             _ if e.name.is_empty() => e.message.clone(),
             _ => format!("{}: {}", e.name, e.message),
@@ -207,13 +458,19 @@ impl ScriptEngine {
 
     /// Build the DOM classes. Must run while the page's document is lent to the host state.
     pub fn boot(&mut self) {
-        if self.exports.is_some() || self.broken {
+        if self.exports.is_some() || self.broken || self.stopped {
             return;
         }
         let global = self.rt.global();
         // the DOM classes are the same for every page: compile them once per process
         static COMPILED: OnceLock<Result<Script, JsError>> = OnceLock::new();
-        let compiled = COMPILED.get_or_init(|| Runtime::compile(BOOTSTRAP, "invisium:dom"));
+        static COMPILED_WORKER: OnceLock<Result<Script, JsError>> = OnceLock::new();
+        let compiled = if self.worker {
+            COMPILED_WORKER.get_or_init(|| Runtime::compile(WORKER_BOOTSTRAP, "invisium:worker"))
+        } else {
+            COMPILED.get_or_init(|| Runtime::compile(BOOTSTRAP, "invisium:dom"))
+        };
+        self.new_entry();
         let result = match compiled {
             Ok(script) => match self.rt.run(script) {
                 Ok(f) => {
@@ -248,6 +505,8 @@ impl ScriptEngine {
                     message: grab("message"),
                     pointer: grab("pointer"),
                     socket: grab("socket"),
+                    inbox: grab("inbox"),
+                    worker_ev: grab("worker"),
                 });
             }
             Err(e) => {
@@ -262,11 +521,24 @@ impl ScriptEngine {
     }
 
     fn drain_jobs(&mut self) {
+        if self.live().is_none() {
+            return;
+        }
+        self.new_entry();
         if let Err(e) = self.rt.run_jobs() {
             self.report("promise job", &e);
+            if self.stopped {
+                return;
+            }
         }
         for what in self.rt.take_unhandled_rejections() {
-            self.cx.st.borrow_mut().log(ConsoleLevel::Error, format!("Uncaught (in promise) {what}"));
+            let mut st = self.cx.st.borrow_mut();
+            st.log(ConsoleLevel::Error, format!("Uncaught (in promise) {what}"));
+            // a worker's owner hears of it as an error
+            if let Some(w) = st.worker.as_mut() {
+                let filename = String::new();
+                w.errors.push(crate::worker::WorkerError { message: format!("Uncaught (in promise) {what}"), filename, lineno: 0, colno: 0 });
+            }
         }
     }
 
@@ -287,9 +559,10 @@ impl ScriptEngine {
 
     /// Link and run the module graph rooted at `url` (a `<script type="module">`).
     pub fn run_module(&mut self, url: &str) {
-        if self.exports.is_none() {
+        if self.live().is_none() {
             return;
         }
+        self.new_entry();
         if let Err(e) = self.rt.run_module(url) {
             self.report(url, &e);
         }
@@ -302,12 +575,17 @@ impl ScriptEngine {
     }
 
     pub fn finish_import(&mut self, id: u32, result: Result<(), String>) {
+        if self.live().is_none() {
+            return;
+        }
+        self.new_entry();
         self.rt.finish_import(id, result);
         self.drain_jobs();
     }
 
     fn call_export(&mut self, f: Value, args: &[Value], context: &str) -> Option<Value> {
         let t0 = stopwatch();
+        self.new_entry();
         let r = self.rt.call(f, Value::Undefined, args);
         let out = match r {
             Ok(v) => Some(v),
@@ -324,16 +602,24 @@ impl ScriptEngine {
 
     /// Run a classic script. `node` is its `<script>` element (`document.currentScript`).
     pub fn run_script(&mut self, source: &str, url: &str, node: NodeId) {
-        let Some(ex) = self.exports else { return };
+        let Some(ex) = self.live() else { return };
         self.cx.st.borrow_mut().current_script = node;
         let t0 = stopwatch();
-        let r = self.rt.eval(source, url);
-        if let Err(e) = r {
-            self.report(url, &e);
+        self.new_entry();
+        let r = self.rt.eval(source, url).map_err(|e| self.fuel_error(e));
+        if let Err(e) = &r {
+            self.report(url, e);
+        }
+        if let (Err(e), false) = (&r, self.stopped) {
             let msg = if e.name.is_empty() { e.message.clone() } else { format!("{}: {}", e.name, e.message) };
             let m = self.rt.string(&msg);
             self.keep(m);
-            let _ = self.rt.call(ex.uncaught, Value::Undefined, &[m]);
+            // (a page's handler reads the message only; a worker's passes on where it was)
+            let file = self.rt.string(url);
+            self.keep(file);
+            let at = [m, file, Value::Number(e.line as f64), Value::Number(e.column as f64)];
+            self.new_entry();
+            let _ = self.rt.call(ex.uncaught, Value::Undefined, &at);
             self.release();
         }
         let t1 = stopwatch();
@@ -347,7 +633,7 @@ impl ScriptEngine {
     /// Dispatch a user-input event at `target` (`NO_NODE` = the window). Returns false if a
     /// listener called `preventDefault`.
     pub fn event(&mut self, target: NodeId, kind: &str, init: EventInit) -> bool {
-        let Some(ex) = self.exports else { return true };
+        let Some(ex) = self.live() else { return true };
         let t = wrap(&mut self.rt, &self.cx, target);
         let ty = self.rt.string(kind);
         self.keep(ty);
@@ -378,7 +664,7 @@ impl ScriptEngine {
         // Things a page may only do in answer to the user (opening the file dialog) are
         // allowed while one of these events is being handled.
         let gesture = matches!(kind, "click" | "mousedown" | "mouseup" | "keydown" | "keyup" | "pointerdown" | "pointerup");
-        self.cx.st.borrow_mut().user_gesture = gesture;
+        self.gesture(gesture);
         let r = self.call_export(ex.event, &[t, ty, o], "event listener");
         self.cx.st.borrow_mut().user_gesture = false;
         self.release();
@@ -394,7 +680,7 @@ impl ScriptEngine {
     /// events, with the events for crossing element borders in front. Returns false if a
     /// listener cancelled the mouse event of a press or a release.
     pub fn pointer(&mut self, kind: PointerInput, target: NodeId, pos: (f32, f32), button: i32, buttons: u8, mods: u8) -> bool {
-        let Some(ex) = self.exports else { return true };
+        let Some(ex) = self.live() else { return true };
         let t = wrap(&mut self.rt, &self.cx, target);
         let args = [
             Value::Number(kind as u8 as f64),
@@ -407,7 +693,7 @@ impl ScriptEngine {
         ];
         // a press or a release is the user asking for something (see `event`)
         let gesture = matches!(kind, PointerInput::Down | PointerInput::Up);
-        self.cx.st.borrow_mut().user_gesture = gesture;
+        self.gesture(gesture);
         let r = self.call_export(ex.pointer, &args, "event listener");
         self.cx.st.borrow_mut().user_gesture = false;
         self.release();
@@ -417,9 +703,20 @@ impl ScriptEngine {
         }
     }
 
+    /// An input event is about to be dispatched; `user` if it is the user asking for something.
+    /// The time of the last one decides whether script may still start a download.
+    fn gesture(&mut self, user: bool) {
+        let mut st = self.cx.st.borrow_mut();
+        st.user_gesture = user;
+        if user {
+            let now = st.page.clock_ms;
+            st.page.dl.user_input(now);
+        }
+    }
+
     /// The user chose files for a file control: (file id, name, type, last modified, size) each.
     pub fn files_changed(&mut self, control: NodeId, files: &[(u32, String, String, f64, f64)]) {
-        let Some(ex) = self.exports else { return };
+        let Some(ex) = self.live() else { return };
         let node = wrap(&mut self.rt, &self.cx, control);
         let mut flat = Vec::with_capacity(files.len() * 5);
         for (id, name, mime, modified, size) in files {
@@ -438,7 +735,7 @@ impl ScriptEngine {
     }
 
     pub fn focus_changed(&mut self, prev: NodeId, next: NodeId) {
-        let Some(ex) = self.exports else { return };
+        let Some(ex) = self.live() else { return };
         let p = wrap(&mut self.rt, &self.cx, prev);
         let n = wrap(&mut self.rt, &self.cx, next);
         self.call_export(ex.focus, &[p, n], "focus listener");
@@ -446,7 +743,7 @@ impl ScriptEngine {
 
     /// `interactive` (fires `DOMContentLoaded`) or `complete` (fires `load`).
     pub fn ready(&mut self, state: &str) {
-        let Some(ex) = self.exports else { return };
+        let Some(ex) = self.live() else { return };
         let s = self.rt.string(state);
         self.keep(s);
         self.call_export(ex.ready, &[s], "lifecycle listener");
@@ -455,7 +752,7 @@ impl ScriptEngine {
 
     /// A resource element (`<script src>`, `<img>`, `<link>`) finished loading or failed.
     pub fn resource_done(&mut self, node: NodeId, ok: bool) {
-        let Some(ex) = self.exports else { return };
+        let Some(ex) = self.live() else { return };
         let n = wrap(&mut self.rt, &self.cx, node);
         self.call_export(ex.loaded, &[n, Value::Bool(ok)], "load listener");
     }
@@ -474,7 +771,7 @@ impl ScriptEngine {
     /// A frame is about to be drawn: run what scripts queued for it (animation-frame
     /// callbacks, then the size and visibility observers).
     pub fn run_frame(&mut self, now: f64) {
-        let Some(ex) = self.exports else { return };
+        let Some(ex) = self.live() else { return };
         {
             let mut st = self.cx.st.borrow_mut();
             st.set_now(now);
@@ -487,7 +784,7 @@ impl ScriptEngine {
     /// A CSS transition or animation started or ended on `node`. `name` is the property or
     /// the `@keyframes` name; `elapsed` is in seconds.
     pub fn animation_event(&mut self, node: NodeId, kind: &str, name: &str, elapsed: f64) {
-        let Some(ex) = self.exports else { return };
+        let Some(ex) = self.live() else { return };
         if !self.cx.st.borrow().page.document().is_valid(node) {
             return;
         }
@@ -504,7 +801,7 @@ impl ScriptEngine {
     /// and the frame element it came through (`NO_NODE` = from the document this one is
     /// framed in).
     pub fn frame_message(&mut self, json: &str, origin: &str, through: NodeId) {
-        let Some(ex) = self.exports else { return };
+        let Some(ex) = self.live() else { return };
         let j = self.rt.string(json);
         self.keep(j);
         let o = self.rt.string(origin);
@@ -517,7 +814,7 @@ impl ScriptEngine {
     /// Something happened on one of the page's WebSockets.
     pub fn socket_event(&mut self, id: u32, event: &crate::page::SocketEvent) {
         use crate::page::SocketEvent as E;
-        let Some(ex) = self.exports else { return };
+        let Some(ex) = self.live() else { return };
         let mut args = vec![Value::Number(id as f64)];
         match event {
             E::Open { protocol } => {
@@ -543,7 +840,7 @@ impl ScriptEngine {
 
     /// Script animations (`Element.animate`) that reached their end.
     pub fn animations_finished(&mut self, ids: &[u32]) {
-        let Some(ex) = self.exports else { return };
+        let Some(ex) = self.live() else { return };
         let vals: Vec<Value> = ids.iter().map(|&i| Value::Number(i as f64)).collect();
         let list = self.rt.array(&vals);
         self.keep(list);
@@ -553,7 +850,7 @@ impl ScriptEngine {
 
     /// A request made by script finished. `None` = it failed; script is never told why.
     pub fn fetch_done(&mut self, id: u32, result: Option<&crate::page::FetchResult>) {
-        let Some(ex) = self.exports else { return };
+        let Some(ex) = self.live() else { return };
         let idv = Value::Number(id as f64);
         match result {
             Some(r) => {
@@ -599,7 +896,7 @@ impl ScriptEngine {
 
     /// Run every timer that is due at `now`. Returns how many fired.
     pub fn run_timers(&mut self, now: f64) -> usize {
-        let Some(ex) = self.exports else { return 0 };
+        let Some(ex) = self.live() else { return 0 };
         let mut due: Vec<(f64, u32)> = {
             let mut st = self.cx.st.borrow_mut();
             st.set_now(now);
@@ -609,6 +906,14 @@ impl ScriptEngine {
         due.truncate(500);
         let mut fired = 0;
         for (_, id) in due {
+            if self.stop_requested() {
+                self.mark_stopped();
+                break;
+            }
+            // a worker's `close()` in an earlier callback ends the batch
+            if self.cx.st.borrow().worker.as_ref().is_some_and(|w| w.closing) {
+                break;
+            }
             // a timer may have been cleared by an earlier callback in this batch
             let live = {
                 let mut st = self.cx.st.borrow_mut();
@@ -635,6 +940,81 @@ impl ScriptEngine {
 
     pub fn heap_bytes(&self) -> usize {
         self.rt.heap_bytes()
+    }
+
+    /// A worker's engine: link and run the module graph rooted at `url` (its script, every
+    /// module of the graph registered with `add_module`). An error reaches the owner.
+    pub fn run_worker_module(&mut self, url: &str) {
+        let Some(ex) = self.live() else { return };
+        self.new_entry();
+        let r = self.rt.run_module(url).map_err(|e| self.fuel_error(e));
+        if let Err(e) = &r {
+            self.report(url, e);
+            if !self.stopped {
+                let msg = if e.name.is_empty() { e.message.clone() } else { format!("{}: {}", e.name, e.message) };
+                let m = self.rt.string(&msg);
+                self.keep(m);
+                let file = self.rt.string(url);
+                self.keep(file);
+                let at = [m, file, Value::Number(e.line as f64), Value::Number(e.column as f64)];
+                self.new_entry();
+                let _ = self.rt.call(ex.uncaught, Value::Undefined, &at);
+                self.release();
+            }
+        }
+        self.drain_jobs();
+    }
+
+    /// A worker's engine: a message from its owner (`None`: one that could not be carried).
+    /// A message that cannot be rebuilt here fires `messageerror`.
+    pub fn worker_inbox(&mut self, data: invisium_js::CloneData) {
+        let Some(ex) = self.live() else { return };
+        self.new_entry();
+        let r = self.rt.clone_in(data, &mut natives_clone::Host { cx: &self.cx });
+        let args = match r {
+            Ok(v) => [Value::Number(0.0), self.keep(v)],
+            Err(_) => [Value::Number(1.0), Value::Undefined],
+        };
+        self.call_export(ex.inbox, &args, "message listener");
+        self.release();
+    }
+
+    /// A page's engine: something happened to its worker `id` (see `page_workers.rs`).
+    pub fn worker_event(&mut self, id: u32, event: crate::page::workers::OwnerEvent) {
+        use crate::page::workers::OwnerEvent as E;
+        let Some(ex) = self.live() else { return };
+        let mut args = vec![Value::Number(id as f64)];
+        match event {
+            E::Message(data) => {
+                self.new_entry();
+                match self.rt.clone_in(data, &mut natives_clone::Host { cx: &self.cx }) {
+                    Ok(v) => args.extend([Value::Number(0.0), self.keep(v)]),
+                    Err(_) => args.push(Value::Number(1.0)),
+                }
+            }
+            E::Error(e) => {
+                let m = self.rt.string(&e.message);
+                let m = self.keep(m);
+                let f = self.rt.string(&e.filename);
+                let f = self.keep(f);
+                args.extend([Value::Number(2.0), m, f, Value::Number(e.lineno as f64), Value::Number(e.colno as f64)]);
+            }
+            E::Failed(reason) => {
+                let r = self.rt.string(&reason);
+                args.extend([Value::Number(3.0), self.keep(r)]);
+            }
+        }
+        self.call_export(ex.worker_ev, &args, "worker listener");
+        self.release();
+    }
+
+    /// True once a stop handle stopped this engine, also when that happened while no
+    /// script was running (`stopped` only knows once script was entered).
+    pub fn check_stop(&mut self) -> bool {
+        if self.stop_requested() {
+            self.mark_stopped();
+        }
+        self.stopped
     }
 
     /// Where script time went since the last call: (function, milliseconds), most expensive

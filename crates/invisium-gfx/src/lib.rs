@@ -1414,6 +1414,37 @@ impl Renderer {
         img.save_with_format(path, image::ImageFormat::Png).map_err(|e| e.to_string())
     }
 
+    /// Draw `layers` exactly as `render` would, but into an offscreen texture of this
+    /// renderer's size, and write that picture as a PNG. Works for windowed renderers too
+    /// (the window's surface is not touched, so it works while the window is covered).
+    pub fn render_to_png(&mut self, layers: &[Layer], glyphs: &dyn GlyphSource, clear: Rgba, path: &std::path::Path) -> Result<(), String> {
+        let (w, h) = (self.width, self.height);
+        if w == 0 || h == 0 {
+            return Err("nothing to draw: the target has no size".into());
+        }
+        let texture = self.device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("invisium-gfx offscreen shot"),
+            size: wgpu::Extent3d { width: w, height: h, depth_or_array_layers: 1 },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: self.format,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+            view_formats: &[],
+        });
+        let saved = std::mem::replace(&mut self.target, Target::Headless { texture: Some(texture) });
+        let result = self.render(layers, glyphs, clear).and_then(|_| self.read_rgba());
+        self.target = saved;
+        let mut px = result?;
+        if matches!(self.format, wgpu::TextureFormat::Bgra8Unorm | wgpu::TextureFormat::Bgra8UnormSrgb) {
+            for p in px.chunks_exact_mut(4) {
+                p.swap(0, 2);
+            }
+        }
+        let img = image::RgbaImage::from_raw(w, h, px).ok_or_else(|| "empty frame".to_string())?;
+        img.save_with_format(path, image::ImageFormat::Png).map_err(|e| e.to_string())
+    }
+
     /// Free what can be rebuilt (glyph atlas contents, spare buffer capacity).
     pub fn trim(&mut self) {
         self.atlas = None;

@@ -114,13 +114,30 @@ fn trim_name(s: &str) -> &str {
     s.trim_matches(|c: char| c == '.' || c == ' ' || c.is_whitespace())
 }
 
+/// Invisible formatting characters that can make a name display as something it is not
+/// ("report" + U+202E + "fdp.exe" shows as "reportexe.pdf").
+fn is_format_char(c: char) -> bool {
+    matches!(c,
+        '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}' | '\u{200B}'..='\u{200F}' | '\u{2060}'..='\u{2064}'
+        | '\u{FEFF}' | '\u{00AD}' | '\u{061C}' | '\u{2028}' | '\u{2029}'
+        | '\u{034F}' | '\u{0600}'..='\u{0605}' | '\u{06DD}' | '\u{070F}' | '\u{08E2}' | '\u{180E}'
+        | '\u{FFF9}'..='\u{FFFB}' | '\u{E0001}' | '\u{E0020}'..='\u{E007F}')
+}
+
+/// A safe single file name for a download: no directory parts, no control or formatting
+/// characters, not a Windows device name, at most 150 bytes. "" when nothing usable is left.
+pub fn sanitize_file_name(raw: &str) -> String {
+    sanitize(raw)
+}
+
 /// Makes `raw` a safe single file name; returns "" when nothing usable is left.
 pub(crate) fn sanitize(raw: &str) -> String {
     // No directory parts: keep what follows the last separator of either kind.
     let base = raw.rsplit(['/', '\\']).next().unwrap_or("");
+    // Formatting characters are replaced before the extension and device-name checks.
     let replaced: String = base
         .chars()
-        .map(|c| if c.is_control() || "/\\:*?\"<>|".contains(c) { '_' } else { c })
+        .map(|c| if c.is_control() || is_format_char(c) || "/\\:*?\"<>|".contains(c) { '_' } else { c })
         .collect();
     let mut name = trim_name(&replaced).to_string();
     if name.len() > MAX_BYTES {
@@ -245,6 +262,25 @@ mod tests {
             assert!(!n.is_empty() && n.len() <= MAX_BYTES && !is_reserved(&n), "{raw:?} -> {n}");
             assert!(!n.ends_with(['.', ' ']), "{n}");
         }
+    }
+
+    #[test]
+    fn formatting_characters_cannot_disguise_the_extension() {
+        assert_eq!(sanitize("report\u{202E}fdp.exe"), "report_fdp.exe");
+        for c in ['\u{202A}', '\u{202E}', '\u{2066}', '\u{2069}', '\u{200B}', '\u{200F}', '\u{2060}', '\u{2064}', '\u{FEFF}', '\u{00AD}', '\u{061C}', '\u{2028}', '\u{2029}'] {
+            assert_eq!(sanitize(&format!("a{c}b.txt")), "a_b.txt", "{:04X}", c as u32);
+        }
+        let more = ['\u{034F}', '\u{0600}', '\u{0603}', '\u{0605}', '\u{06DD}', '\u{070F}', '\u{08E2}', '\u{180E}', '\u{FFF9}', '\u{FFFA}', '\u{FFFB}', '\u{E0001}'];
+        for c in more.into_iter().chain('\u{E0020}'..='\u{E007F}') {
+            assert_eq!(sanitize(&format!("a{c}b.txt")), "a_b.txt", "{:04X}", c as u32);
+        }
+        // Neighbours stay.
+        for c in ['\u{0606}', '\u{FFFC}', '\u{E0002}', '\u{E0080}'] {
+            assert_eq!(sanitize(&format!("a{c}b.txt")), format!("a{c}b.txt"), "{:04X}", c as u32);
+        }
+        // A device name hidden behind a zero-width character is still caught.
+        assert_eq!(sanitize("\u{200B}"), "_");
+        assert_eq!(crate::sanitize_file_name("x\u{2067}y.pdf"), "x_y.pdf");
     }
 
     #[test]

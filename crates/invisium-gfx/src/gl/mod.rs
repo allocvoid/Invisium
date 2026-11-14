@@ -24,6 +24,9 @@ use std::sync::Arc;
 const MAX_ALLOC: u64 = 1 << 30;
 /// Most GPU memory one context may hold in total (the state machine's own cap is lower).
 const CTX_CAP: u64 = 1 << 30;
+/// Most GPU memory all contexts together may hold (every tab's WebGL): beyond it allocations
+/// fail as they do over a context's cap.
+const DEVICE_CAP: u64 = 2 << 30;
 
 /// Device-wide state shared by every context.
 pub(crate) struct Gpu {
@@ -42,6 +45,10 @@ pub(crate) struct Gpu {
     pub debug: bool,
     /// Per-context GPU memory cap (`CTX_CAP`; tests lower it).
     pub ctx_cap: u64,
+    /// The cap of all contexts together (`DEVICE_CAP`; tests lower it), and the GPU memory of
+    /// the other contexts while one runs.
+    pub device_cap: u64,
+    pub others: u64,
     pub errors: Arc<ErrorSink>,
 }
 
@@ -49,6 +56,12 @@ impl Gpu {
     pub fn next_serial(&mut self) -> u64 {
         self.serial += 1;
         self.serial
+    }
+
+    /// Most GPU memory the context that runs may hold: its own cap, and what the device has
+    /// left beside the other contexts.
+    pub fn cap(&self) -> u64 {
+        self.ctx_cap.min(self.device_cap.saturating_sub(self.others))
     }
 
     pub fn log(&self, msg: impl FnOnce() -> String) {
@@ -151,7 +164,7 @@ impl Ctx {
 
     /// Whether `more` bytes (replacing `freed`) keep this context within the cap.
     pub(crate) fn fits(&self, g: &Gpu, more: u64, freed: u64) -> bool {
-        let ok = self.gpu_bytes().saturating_sub(freed).saturating_add(more) <= g.ctx_cap;
+        let ok = self.gpu_bytes().saturating_sub(freed).saturating_add(more) <= g.cap();
         if !ok {
             g.log(|| format!("allocation of {more} bytes refused: context over its memory cap"));
         }
@@ -200,6 +213,8 @@ impl Device {
             serial: 0,
             debug,
             ctx_cap: CTX_CAP,
+            device_cap: DEVICE_CAP,
+            others: 0,
             errors,
             dev,
             queue,
@@ -243,6 +258,10 @@ impl GlDevice for Device {
 
     fn run(&mut self, ctx: u32, cmds: &mut Vec<Cmd>) {
         let list = std::mem::take(cmds);
+        if !self.ctxs.contains_key(&ctx) {
+            return;
+        }
+        self.gpu.others = self.ctxs.iter().filter(|(id, _)| **id != ctx).map(|(_, c)| c.gpu_bytes()).sum();
         let Some(c) = self.ctxs.get_mut(&ctx) else { return };
         let _t = invisium_draw::prof::span("gpu: run commands");
         let g = &mut self.gpu;

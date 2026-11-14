@@ -62,13 +62,14 @@ fn host_functions() {
     m.func(t, &[], &[0x20, 0, 0x20, 1, 0x10, 0, 0x41, 2, 0x6C, END]).export("f", 0, 1);
     let module = module(&m.build());
     let mut h = H::default();
-    for (import, want) in [(add, Ok(Value::I32(10))), (boom, Err("boom")), (wrong, Err("wrong types"))] {
+    let cases = [(add, Ok(Value::I32(10))), (boom, Err(("boom", TrapKind::Host))), (wrong, Err(("wrong types", TrapKind::Misuse)))];
+    for (import, want) in cases {
         let i = s.instantiate(module.clone(), &[Extern::Func(import)], &mut h).unwrap();
         let r = s.invoke(func(&s, i, "f"), &[Value::I32(2), Value::I32(3)], &mut h);
         match (r, want) {
             (Ok(v), Ok(w)) => assert_eq!(v, vec![w]),
-            (Err(t), Err(m)) => {
-                assert_eq!(t.kind, TrapKind::Host);
+            (Err(t), Err((m, kind))) => {
+                assert_eq!(t.kind, kind);
                 assert!(t.message.contains(m), "{}", t.message);
             }
             (r, w) => panic!("{r:?} vs {w:?}"),
@@ -112,7 +113,7 @@ fn shared_memory_table_and_global() {
     let ib = s.instantiate(module(&b.build()), &imports, &mut h).unwrap();
     call(&mut s, ia, "poke", &[Value::I32(100), Value::I32(0x5A)]).unwrap();
     assert_eq!(call(&mut s, ib, "peek", &[Value::I32(100)]).unwrap(), vec![Value::I32(0x5A)]);
-    assert_eq!(s.memory(mem)[100], 0x5A);
+    assert_eq!(bytes(&s, mem)[100], 0x5A);
     assert_eq!(call(&mut s, ib, "g", &[]).unwrap(), vec![Value::I32(6)]);
     assert_eq!(s.global_get(g), Some(Value::I32(6)));
     // A call through the shared table runs A's code from B.
@@ -189,7 +190,7 @@ fn imported_globals_in_constant_expressions_and_start() {
     let Some(Extern::Global(copy)) = s.export(i, "copy") else { panic!() };
     assert_eq!(s.global_get(copy), Some(Value::I32(40)));
     let Some(Extern::Memory(mem)) = s.export(i, "mem") else { panic!() };
-    assert_eq!(s.memory(mem)[40], 0x77);
+    assert_eq!(bytes(&s, mem)[40], 0x77);
 }
 
 #[test]
@@ -203,8 +204,8 @@ fn partial_initialisation_stays_after_a_trap() {
     m.data(&[0x00, 0x41, 0xFF, 0xFF, 0x03, END, 3, b'x', b'y', b'z']);
     let r = s.instantiate(module(&m.build()), &[Extern::Memory(mem)], &mut H::default());
     assert!(matches!(r, Err(InstantiateError::Trap(Trap { kind: TrapKind::MemoryOutOfBounds, .. }))), "{r:?}");
-    assert_eq!(&s.memory(mem)[0..2], b"ok");
-    assert_eq!(s.memory(mem)[65_535], 0);
+    assert_eq!(&bytes(&s, mem)[0..2], b"ok");
+    assert_eq!(bytes(&s, mem)[65_535], 0);
     // Segments are written before the start function runs, and stay when it traps.
     let mut m = M::new();
     let n_ = m.ty(&[], &[]);
@@ -214,7 +215,7 @@ fn partial_initialisation_stays_after_a_trap() {
     m.data(&[0x00, 0x41, 10, END, 1, b's']);
     let r = s.instantiate(module(&m.build()), &[Extern::Memory(mem)], &mut H::default());
     assert!(matches!(r, Err(InstantiateError::Trap(Trap { kind: TrapKind::Unreachable, .. }))), "{r:?}");
-    assert_eq!(s.memory(mem)[10], b's');
+    assert_eq!(bytes(&s, mem)[10], b's');
 }
 
 /// fac(n) = n <= 1 ? 1 : n * host(n - 1), where the host calls fac again through invoke.

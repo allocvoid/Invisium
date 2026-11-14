@@ -8,6 +8,7 @@ license.workspace = true
 [dependencies]
 invisium-draw = { path = "../invisium-draw" }
 invisium-js = { path = "../invisium-js" }
+invisium-wasm = { path = "../invisium-wasm" }
 invisium-gl = { path = "../invisium-gl" }          # WebGL state machine (pure CPU)
 invisium-canvas = { path = "../invisium-canvas" }  # 2D canvas rasteriser (pure CPU)
 # --- platform plumbing only: no HTML/CSS/layout engine code comes from a crate ---

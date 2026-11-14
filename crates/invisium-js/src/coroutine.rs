@@ -55,14 +55,14 @@ impl Runtime {
         let mut handlers = Vec::new();
         while self.handlers.last().map(|h| h.frame >= fi).unwrap_or(false) {
             if let Some(mut h) = self.handlers.pop() {
-                h.sp = h.sp.saturating_sub(frame.args_base);
+                h.sp = h.sp.saturating_sub(frame.args_base as usize);
                 handlers.push(h);
             }
         }
         handlers.reverse();
-        let stack = self.stack.split_off(frame.args_base.min(self.stack.len()));
-        let locals = self.locals.split_off(frame.locals_base.min(self.locals.len()));
-        self.stack.truncate(frame.ret_sp);
+        let stack = self.stack.split_off((frame.args_base as usize).min(self.stack.len()));
+        let locals = self.locals.split_off((frame.locals_base as usize).min(self.locals.len()));
+        self.stack.truncate(frame.ret_sp as usize);
         Some(Box::new(SavedFrame { frame, locals, stack, handlers }))
     }
 
@@ -70,9 +70,9 @@ impl Runtime {
         let SavedFrame { mut frame, mut locals, mut stack, handlers } = *saved;
         let fi = self.frames.len();
         let base = self.stack.len();
-        frame.args_base = base;
-        frame.ret_sp = ret_sp;
-        frame.locals_base = self.locals.len();
+        frame.args_base = base as u32;
+        frame.ret_sp = ret_sp as u32;
+        frame.locals_base = self.locals.len() as u32;
         self.stack.append(&mut stack);
         self.locals.append(&mut locals);
         for mut h in handlers {

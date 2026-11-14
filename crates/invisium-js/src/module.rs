@@ -326,7 +326,7 @@ impl Runtime {
     pub(crate) fn module_closure(&mut self, m: usize, body: bool) -> Value {
         let rec = &self.modules.list[m];
         let code = if body { rec.code.body.clone() } else { rec.code.init.clone() };
-        let c = Closure { code, atoms: rec.atoms.clone(), env: rec.env, this_val: Value::Undefined, new_target: Value::Undefined, home: None, ctor_callee: None, fields: None };
+        let c = Closure { code: crate::rtcode::Code::new(code, rec.atoms.clone()), env: rec.env, this_val: Value::Undefined, new_target: Value::Undefined, home: None, ctor_callee: None, fields: None };
         let fp = self.intr.function_proto;
         Value::Object(self.alloc(Object::new(fp, ObjKind::Function(Box::new(FuncData::Closure(c))))))
     }

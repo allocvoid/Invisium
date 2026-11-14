@@ -223,9 +223,9 @@ fn set_integrity(rt: &mut Runtime, v: Value, level: u8) -> Value {
         let ob = rt.obj_mut(o);
         ob.extensible = false;
         if level > 0 {
-            ob.integrity = ob.integrity.max(level);
-            for (k, p) in ob.props.iter_mut() {
-                if k.is_private() {
+            ob.integrity = (ob.integrity & !INTEG_LEVEL) | (ob.integrity & INTEG_LEVEL).max(level);
+            for p in ob.props.slots_mut() {
+                if p.key.is_private() {
                     continue; // private members are not properties: freezing leaves them alone
                 }
                 p.flags &= !CONFIGURABLE;
@@ -248,7 +248,10 @@ fn test_integrity(rt: &mut Runtime, v: Value, level: u8) -> bool {
         return true;
     }
     if let ObjKind::Array(items) = &ob.kind {
-        if !items.is_empty() && ob.integrity < level {
+        if items.iter().any(|x| x.is_some()) && ob.integrity & INTEG_LEVEL < level {
+            return false;
+        }
+        if level == 2 && !Runtime::array_len_ro(ob.integrity) {
             return false;
         }
     }

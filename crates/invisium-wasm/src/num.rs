@@ -117,6 +117,7 @@ fn trunc_i64_s(x: f64) -> Result<u64, Trap> {
 
 macro_rules! un {
     ($s:ident, |$a:ident| $e:expr) => {{
+        debug_assert!(!$s.is_empty(), "operand stack underflow: translation bug");
         if let Some(slot) = $s.last_mut() {
             let $a = *slot;
             *slot = $e;
@@ -125,6 +126,7 @@ macro_rules! un {
 }
 macro_rules! bin {
     ($s:ident, |$a:ident, $b:ident| $e:expr) => {{
+        debug_assert!($s.len() >= 2, "operand stack underflow: translation bug");
         let $b = $s.pop().unwrap_or(0);
         if let Some(slot) = $s.last_mut() {
             let $a = *slot;
@@ -341,5 +343,33 @@ pub(crate) fn trunc_sat(sub: u8, s: &mut [u64]) {
             6 => f64_(a) as i64 as u64,
             _ => f64_(a) as u64,
         };
+    }
+}
+
+/// An i32 comparison or arithmetic operator applied to `a` and the constant `k` (the
+/// fused `i32.const k; op`); shifts take `k` modulo 32 like the operators.
+#[inline(always)]
+pub(crate) fn with_k(op: u8, a: u32, k: u32) -> u32 {
+    let (sa, sk) = (a as i32, k as i32);
+    match op {
+        0x46 => u32::from(a == k),
+        0x47 => u32::from(a != k),
+        0x48 => u32::from(sa < sk),
+        0x49 => u32::from(a < k),
+        0x4A => u32::from(sa > sk),
+        0x4B => u32::from(a > k),
+        0x4C => u32::from(sa <= sk),
+        0x4D => u32::from(a <= k),
+        0x4E => u32::from(sa >= sk),
+        0x4F => u32::from(a >= k),
+        0x6A => a.wrapping_add(k),
+        0x6B => a.wrapping_sub(k),
+        0x6C => a.wrapping_mul(k),
+        0x71 => a & k,
+        0x72 => a | k,
+        0x73 => a ^ k,
+        0x74 => a.wrapping_shl(k),
+        0x75 => sa.wrapping_shr(k) as u32,
+        _ => a.wrapping_shr(k), // 0x76, the only other one fused
     }
 }

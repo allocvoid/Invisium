@@ -154,7 +154,9 @@ impl Validator<'_> {
                 self.call(t)?;
             }
             0x1A => {
-                self.pop()?;
+                if self.pop()? == Some(ValType::V128) {
+                    self.mark_wide();
+                }
             }
             0x1B => {
                 self.pop_expect(I32)?;
@@ -167,6 +169,9 @@ impl Validator<'_> {
                     if a != b {
                         return Err(self.mismatch("select operands differ"));
                     }
+                }
+                if t1.or(t2) == Some(ValType::V128) {
+                    self.mark_wide();
                 }
                 self.push(t1.or(t2));
             }
@@ -285,11 +290,108 @@ impl Validator<'_> {
                 self.push(Some(FuncRef));
             }
             0xFC => self.prefixed(r)?,
+            0xFD => self.simd(r)?,
             _ => {
                 if let Some(proposal) = ops::unsupported(op) {
                     return Err(Error::unsupported(self.at, proposal));
                 }
                 return Err(Error::malformed(self.at, format!("illegal opcode 0x{op:02x}")));
+            }
+        }
+        Ok(())
+    }
+
+    /// A lane index immediate (one byte) below `lanes`.
+    fn lane(&self, r: &mut Reader, lanes: u8) -> Result<()> {
+        let at = r.offset();
+        let l = r.u8()?;
+        if l >= lanes {
+            return Err(Error::invalid(at, format!("invalid lane index {l}")));
+        }
+        Ok(())
+    }
+
+    /// The 0xFD prefix: fixed-width SIMD (spec 3.3.3 and 5.4.8 of the SIMD proposal).
+    fn simd(&mut self, r: &mut Reader) -> Result<()> {
+        use ops::Simd::*;
+        use ValType::V128;
+        let sub = r.u32()?;
+        let Some(shape) = ops::simd(sub) else {
+            if ops::relaxed_simd(sub) {
+                return Err(Error::unsupported(self.at, types::RELAXED_SIMD));
+            }
+            return Err(Error::malformed(self.at, format!("illegal opcode 0xfd {sub}")));
+        };
+        match shape {
+            Load(natural) => {
+                self.memarg(r, natural)?;
+                self.pop_expect(I32)?;
+                self.push(Some(V128));
+            }
+            Store(natural) => {
+                self.memarg(r, natural)?;
+                self.pop_expect(V128)?;
+                self.pop_expect(I32)?;
+            }
+            LoadLane(natural, lanes) | StoreLane(natural, lanes) => {
+                self.memarg(r, natural)?;
+                self.lane(r, lanes)?;
+                self.pop_expect(V128)?;
+                self.pop_expect(I32)?;
+                if matches!(shape, LoadLane(..)) {
+                    self.push(Some(V128));
+                }
+            }
+            Const => {
+                r.bytes(16)?;
+                self.push(Some(V128));
+            }
+            Shuffle => {
+                for _ in 0..16 {
+                    self.lane(r, 32)?;
+                }
+                self.pop_expect(V128)?;
+                self.pop_expect(V128)?;
+                self.push(Some(V128));
+            }
+            Splat(t) => {
+                self.pop_expect(t)?;
+                self.push(Some(V128));
+            }
+            Extract(t, lanes) => {
+                self.lane(r, lanes)?;
+                self.pop_expect(V128)?;
+                self.push(Some(t));
+            }
+            Replace(t, lanes) => {
+                self.lane(r, lanes)?;
+                self.pop_expect(t)?;
+                self.pop_expect(V128)?;
+                self.push(Some(V128));
+            }
+            Unary => {
+                self.pop_expect(V128)?;
+                self.push(Some(V128));
+            }
+            Binary => {
+                self.pop_expect(V128)?;
+                self.pop_expect(V128)?;
+                self.push(Some(V128));
+            }
+            Ternary => {
+                for _ in 0..3 {
+                    self.pop_expect(V128)?;
+                }
+                self.push(Some(V128));
+            }
+            Test => {
+                self.pop_expect(V128)?;
+                self.push(Some(I32));
+            }
+            Shift => {
+                self.pop_expect(I32)?;
+                self.pop_expect(V128)?;
+                self.push(Some(V128));
             }
         }
         Ok(())

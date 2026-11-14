@@ -382,7 +382,7 @@ impl Ctx {
         if id == 0 {
             return;
         }
-        let budget = g.ctx_cap.saturating_sub(self.gpu_bytes());
+        let budget = g.cap().saturating_sub(self.gpu_bytes());
         if let Some(t) = make_texture(g, desc, budget) {
             self.textures.insert(id, t);
         }
@@ -394,7 +394,7 @@ impl Ctx {
             return;
         }
         let desc = TexDesc { mips, ..old.desc };
-        let budget = g.ctx_cap.saturating_sub(self.gpu_bytes() - old.bytes as u64);
+        let budget = g.cap().saturating_sub(self.gpu_bytes() - old.bytes as u64);
         let Some(new) = make_texture(g, desc, budget) else { return };
         self.flush_pass(g);
         let old = self.textures.remove(&id).expect("checked above");

@@ -1,7 +1,7 @@
 //! Table instructions (spec 4.4.6), `call_indirect` resolution and the table API.
 
-use crate::code::Op;
-use crate::store::Store;
+use crate::code::{FuncCode, Op};
+use crate::store::{grow_vec, Store};
 use crate::value::{FuncId, TableId, Trap, TrapKind, Value};
 
 fn oob() -> Trap {
@@ -26,7 +26,7 @@ impl Store {
             .ok_or_else(oob)
     }
 
-    pub(crate) fn exec_table(&mut self, op: Op, inst: u32) -> Result<(), Trap> {
+    pub(crate) fn exec_table(&mut self, op: Op, inst: u32, code: &FuncCode) -> Result<(), Trap> {
         match op {
             Op::TableGet(x) => {
                 let i = pop(&mut self.stack) as u32;
@@ -64,14 +64,16 @@ impl Store {
                 }
                 data.get_mut(i as usize..(i + n) as usize).ok_or_else(oob)?.fill(v);
             }
-            Op::TableCopy { dst, src } => {
+            Op::TableCopy(k) => {
+                let (dst, src) = code.pair(k);
                 let n = pop(&mut self.stack) as u32;
                 let s = pop(&mut self.stack) as u32;
                 let d = pop(&mut self.stack) as u32;
                 let (dt, st) = (self.table_of(inst, dst)?, self.table_of(inst, src)?);
                 self.copy_table(dt, d, st, s, n)?;
             }
-            Op::TableInit { elem, table } => {
+            Op::TableInit(k) => {
+                let (elem, table) = code.pair(k);
                 let n = pop(&mut self.stack) as u32;
                 let s = pop(&mut self.stack) as u32;
                 let d = pop(&mut self.stack) as u32;
@@ -124,14 +126,18 @@ impl Store {
     }
 
     fn grow_table(&mut self, t: usize, n: u32, init: u64) -> Option<u32> {
-        let t = self.tables.get_mut(t)?;
-        let old = u32::try_from(t.data.len()).ok()?;
+        let tab = self.tables.get(t)?;
+        let old = u32::try_from(tab.data.len()).ok()?;
         let new = old.checked_add(n)?;
-        if new > t.max {
+        if new > tab.max {
             return None;
         }
-        t.data.try_reserve_exact(n as usize).ok()?;
-        t.data.resize(new as usize, init);
+        self.charge(u64::from(n) * 8).ok()?;
+        let tab = self.tables.get_mut(t)?;
+        if grow_vec(&mut tab.data, new as usize, tab.max as usize, init).is_none() {
+            self.used -= u64::from(n) * 8;
+            return None;
+        }
         Some(old)
     }
 
@@ -166,7 +172,7 @@ impl Store {
         self.check_ref(v)?;
         let t = self.tables.get_mut(t.0 as usize).ok_or_else(oob)?;
         if v.ty() != t.elem {
-            return Err(Trap::new(TrapKind::Host, "table value has the wrong type"));
+            return Err(Trap::new(TrapKind::Misuse, "table value has the wrong type"));
         }
         *t.data.get_mut(i as usize).ok_or_else(oob)? = v.to_bits();
         Ok(())

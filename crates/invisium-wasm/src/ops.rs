@@ -87,7 +87,7 @@ pub(crate) fn memory_access(op: u8) -> Option<(ValType, u32, bool)> {
 
 /// The proposal behind an opcode this engine rejects, if any.
 pub(crate) fn unsupported(op: u8) -> Option<&'static str> {
-    use crate::types::{EH, GC, SIMD, TAIL_CALL, THREADS, TYPED_REFS};
+    use crate::types::{EH, GC, TAIL_CALL, THREADS, TYPED_REFS};
     Some(match op {
         0x06..=0x0A | 0x18 | 0x19 | 0x1F => EH,
         0x12 | 0x13 => TAIL_CALL,
@@ -95,8 +95,133 @@ pub(crate) fn unsupported(op: u8) -> Option<&'static str> {
         0x14 | 0x15 | 0xD4 | 0xD5 | 0xD6 => TYPED_REFS,
         // ref.eq and the 0xFB prefix
         0xD3 | 0xFB => GC,
-        0xFD => SIMD,
         0xFE => THREADS,
         _ => return None,
     })
+}
+
+/// The typing shape of a fixed-width SIMD instruction, 0xFD 0x00..=0xFF (the finished
+/// proposal; its opcode numbers are those of the specification's binary format 5.4.8).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Simd {
+    /// `[i32] -> [v128]`, memarg with this natural alignment (log2).
+    Load(u32),
+    /// `[i32 v128] -> []`.
+    Store(u32),
+    /// `[i32 v128] -> [v128]`, memarg then a lane index below `lanes`.
+    LoadLane(u32, u8),
+    /// `[i32 v128] -> []`, memarg then a lane index.
+    StoreLane(u32, u8),
+    /// `v128.const`: 16 immediate bytes.
+    Const,
+    /// `i8x16.shuffle`: 16 lane indices, each below 32.
+    Shuffle,
+    /// `[t] -> [v128]`.
+    Splat(ValType),
+    /// `[v128] -> [t]`, a lane index below `lanes`.
+    Extract(ValType, u8),
+    /// `[v128 t] -> [v128]`, a lane index below `lanes`.
+    Replace(ValType, u8),
+    /// `[v128] -> [v128]`.
+    Unary,
+    /// `[v128 v128] -> [v128]`.
+    Binary,
+    /// `[v128 v128 v128] -> [v128]` (bitselect).
+    Ternary,
+    /// `[v128] -> [i32]` (any_true, all_true, bitmask).
+    Test,
+    /// `[v128 i32] -> [v128]`.
+    Shift,
+}
+
+pub(crate) fn simd(sub: u32) -> Option<Simd> {
+    use Simd::*;
+    Some(match sub {
+        0x00 => Load(4),
+        0x01..=0x06 => Load(3),
+        0x07 => Load(0),
+        0x08 => Load(1),
+        0x09 => Load(2),
+        0x0A => Load(3),
+        0x0B => Store(4),
+        0x0C => Const,
+        0x0D => Shuffle,
+        0x0E => Binary, // i8x16.swizzle
+        0x0F..=0x11 => Splat(I32),
+        0x12 => Splat(I64),
+        0x13 => Splat(F32),
+        0x14 => Splat(F64),
+        0x15 | 0x16 => Extract(I32, 16),
+        0x17 => Replace(I32, 16),
+        0x18 | 0x19 => Extract(I32, 8),
+        0x1A => Replace(I32, 8),
+        0x1B => Extract(I32, 4),
+        0x1C => Replace(I32, 4),
+        0x1D => Extract(I64, 2),
+        0x1E => Replace(I64, 2),
+        0x1F => Extract(F32, 4),
+        0x20 => Replace(F32, 4),
+        0x21 => Extract(F64, 2),
+        0x22 => Replace(F64, 2),
+        0x23..=0x4C => Binary, // comparisons
+        0x4D => Unary,         // v128.not
+        0x4E..=0x51 => Binary, // and andnot or xor
+        0x52 => Ternary,       // bitselect
+        0x53 => Test,          // any_true
+        0x54 => LoadLane(0, 16),
+        0x55 => LoadLane(1, 8),
+        0x56 => LoadLane(2, 4),
+        0x57 => LoadLane(3, 2),
+        0x58 => StoreLane(0, 16),
+        0x59 => StoreLane(1, 8),
+        0x5A => StoreLane(2, 4),
+        0x5B => StoreLane(3, 2),
+        0x5C => Load(2), // load32_zero
+        0x5D => Load(3), // load64_zero
+        0x5E | 0x5F => Unary,
+        0x60..=0x62 => Unary,
+        0x63 | 0x64 => Test,
+        0x65 | 0x66 => Binary,
+        0x67..=0x6A => Unary,
+        0x6B..=0x6D => Shift,
+        0x6E..=0x73 => Binary,
+        0x74 | 0x75 => Unary,
+        0x76..=0x79 => Binary,
+        0x7A => Unary,
+        0x7B => Binary,
+        0x7C..=0x81 => Unary,
+        0x82 => Binary,
+        0x83 | 0x84 => Test,
+        0x85 | 0x86 => Binary,
+        0x87..=0x8A => Unary,
+        0x8B..=0x8D => Shift,
+        0x8E..=0x93 => Binary,
+        0x94 => Unary,
+        0x95..=0x99 => Binary,
+        0x9B..=0x9F => Binary,
+        0xA0 | 0xA1 => Unary,
+        0xA3 | 0xA4 => Test,
+        0xA7..=0xAA => Unary,
+        0xAB..=0xAD => Shift,
+        0xAE | 0xB1 => Binary,
+        0xB5..=0xBA => Binary,
+        0xBC..=0xBF => Binary,
+        0xC0 | 0xC1 => Unary,
+        0xC3 | 0xC4 => Test,
+        0xC7..=0xCA => Unary,
+        0xCB..=0xCD => Shift,
+        0xCE | 0xD1 => Binary,
+        0xD5..=0xDF => Binary,
+        0xE0 | 0xE1 | 0xE3 => Unary,
+        0xE4..=0xEB => Binary,
+        0xEC | 0xED | 0xEF => Unary,
+        0xF0..=0xF7 => Binary,
+        0xF8..=0xFF => Unary,
+        _ => return None,
+    })
+}
+
+/// Relaxed SIMD (0xFD 0x100..=0x113), refused as unsupported.
+pub(crate) fn relaxed_simd(sub: u32) -> bool {
+    (0x100..=0x113).contains(&sub)
 }

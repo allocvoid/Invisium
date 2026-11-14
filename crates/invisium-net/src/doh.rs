@@ -1,21 +1,19 @@
 //! Name resolution: DNS-over-HTTPS (RFC 8484, POST to the provider's IP with its SNI) with an
-//! in-memory TTL cache, or the system resolver. Only used for direct connections.
+//! in-memory TTL cache, or the system resolver. Only used for direct connections. The DoH
+//! transport (HTTP/1.1, or one shared HTTP/2 connection to the resolver) is in `dohwire`.
 
-use crate::dns::{decode_response, encode_query, is_nxdomain, TYPE_A, TYPE_AAAA};
-use crate::http::{read_response, Reader};
+use crate::dns::{decode_response, is_nxdomain, TYPE_A, TYPE_AAAA};
+use crate::dohwire::DohWire;
 use crate::types::{DnsMode, DohProvider, NetError};
 use std::collections::HashMap;
 use std::future::Future;
 use std::net::{IpAddr, SocketAddr};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
-use tokio::io::AsyncWriteExt;
-use tokio::net::TcpStream;
 
 const MAX_CACHE_ENTRIES: usize = 1024;
 const MIN_TTL: u64 = 30;
 const MAX_TTL: u64 = 3600;
-const MAX_DNS_MESSAGE: usize = 64 * 1024;
 
 pub(crate) struct ProviderInfo {
     pub ip: IpAddr,
@@ -30,54 +28,6 @@ pub(crate) fn provider_info(p: DohProvider) -> ProviderInfo {
         DohProvider::Mullvad => ([194, 242, 2, 2], "dns.mullvad.net"),
     };
     ProviderInfo { ip: IpAddr::from(ip), sni, path: "/dns-query" }
-}
-
-/// One DoH exchange for one record type. Returns the raw DNS message of a 200 response; every
-/// failure (connect, TLS, timeout, HTTP status) is a `NetError::Dns`.
-pub(crate) async fn doh_query(
-    tls: &Arc<rustls::ClientConfig>,
-    provider: DohProvider,
-    name: &str,
-    qtype: u16,
-    timeout: Duration,
-) -> Result<Vec<u8>, NetError> {
-    let info = provider_info(provider);
-    let query = encode_query(name, qtype)?;
-    let fut = async {
-        let tcp = TcpStream::connect(SocketAddr::new(info.ip, 443))
-            .await
-            .map_err(|e| NetError::Dns(format!("DoH connect failed: {e}")))?;
-        let _ = tcp.set_nodelay(true);
-        let server = rustls::pki_types::ServerName::try_from(info.sni)
-            .map_err(|e| NetError::Dns(format!("DoH server name: {e}")))?;
-        let mut tls = tokio_rustls::TlsConnector::from(tls.clone())
-            .connect(server, tcp)
-            .await
-            .map_err(|e| NetError::Dns(format!("DoH TLS failed: {e}")))?;
-        let mut req = format!(
-            "POST {} HTTP/1.1\r\nHost: {}\r\nAccept: application/dns-message\r\n\
-             Content-Type: application/dns-message\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
-            info.path,
-            info.sni,
-            query.len()
-        )
-        .into_bytes();
-        req.extend_from_slice(&query);
-        tls.write_all(&req).await.map_err(|e| NetError::Dns(format!("DoH write failed: {e}")))?;
-        tls.flush().await.map_err(|e| NetError::Dns(format!("DoH write failed: {e}")))?;
-        let mut r = Reader::new(tls, timeout);
-        let resp = read_response(&mut r, false, MAX_DNS_MESSAGE).await?;
-        if resp.status != 200 {
-            return Err(NetError::Dns(format!("DoH server returned status {}", resp.status)));
-        }
-        Ok(resp.body)
-    };
-    match tokio::time::timeout(timeout, fut).await {
-        Err(_) => Err(NetError::Dns("DoH query timed out".into())),
-        Ok(Err(NetError::Dns(m))) => Err(NetError::Dns(m)),
-        Ok(Err(e)) => Err(NetError::Dns(format!("DoH: {e}"))),
-        Ok(Ok(v)) => Ok(v),
-    }
 }
 
 /// Outcome of one DoH query for one record type.
@@ -169,11 +119,15 @@ async fn system_lookup(host: &str, port: u16) -> Result<Vec<SocketAddr>, NetErro
 #[derive(Default)]
 pub(crate) struct Resolver {
     cache: Mutex<HashMap<String, (Vec<IpAddr>, Instant)>>,
+    /// Connections to the DoH provider: never in the page pool, never used for anything else.
+    pub(crate) wire: DohWire,
 }
 
 impl Resolver {
+    /// Forgets cached answers and closes the connection to the DoH provider.
     pub fn clear(&self) {
         self.cache.lock().unwrap_or_else(|e| e.into_inner()).clear();
+        self.wire.close();
     }
 
     /// DoH lookup of `host`; `query` performs one exchange for a record type and returns the
@@ -205,7 +159,9 @@ impl Resolver {
         Ok(ips)
     }
 
-    /// Resolves `host` (already bracket-free). IP literals are returned as-is.
+    /// Resolves `host` (already bracket-free). IP literals are returned as-is. `tls` is the
+    /// configuration for the DoH connection: offering `h2` makes it use HTTP/2 when the
+    /// provider picks it.
     pub async fn resolve(
         &self,
         tls: &Arc<rustls::ClientConfig>,
@@ -218,7 +174,7 @@ impl Resolver {
             mode,
             host,
             port,
-            |provider, qtype| doh_query(tls, provider, host, qtype, timeout),
+            |provider, qtype| self.wire.query(tls, provider, host, qtype, timeout),
             || system_lookup(host, port),
         )
         .await

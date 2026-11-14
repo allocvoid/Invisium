@@ -33,6 +33,18 @@ pub use frames::FrameRequest;
 #[path = "page_sockets.rs"]
 pub(crate) mod sockets;
 pub use sockets::{PageSocket, SocketEvent, SocketRequest};
+#[path = "page_blobs.rs"]
+pub(crate) mod blobs;
+#[path = "page_workers.rs"]
+pub(crate) mod workers;
+pub use blobs::LocalBody;
+#[path = "page_downloads.rs"]
+pub(crate) mod downloads;
+#[path = "page_images.rs"]
+pub(crate) mod images;
+#[cfg(test)]
+#[path = "page_tests.rs"]
+mod bound_tests;
 
 /// Resolves a reference against a base URL: `(base, reference) -> absolute`.
 pub type UrlJoin = Rc<dyn Fn(&str, &str) -> Option<String>>;
@@ -63,6 +75,10 @@ pub struct ResourceRequest {
     pub id: u32,
     pub url: String,
     pub kind: ResKind,
+    /// The content and type of a `blob:` address, which the page resolved itself: the
+    /// embedder only decodes these bytes (an image) and never fetches the address. It must
+    /// answer with `image_ready` or `image_failed` (the page hands out only a few at a time).
+    pub local: Option<LocalBody>,
 }
 
 /// A network request started by page script (`fetch`, `XMLHttpRequest`). The embedder must
@@ -124,6 +140,14 @@ pub enum PageAction {
     /// The user activated a file control. The embedder shows its file dialog and answers with
     /// `Page::files_chosen` (not at all if the dialog is cancelled).
     PickFiles { control: NodeId, multiple: bool, accept: String },
+    /// A link with a `download` attribute was activated: save what `url` names as a file.
+    /// `name` is the page's suggestion as written (not yet made safe; "" = none). `bytes`
+    /// names the content of a `blob:` address (of type `mime`), shared with the page, not
+    /// copied: the embedder copies it when it starts writing the file. Without them the
+    /// embedder fetches `url`, a `data:` or same-origin `http(s)` address, as a download.
+    Download { url: String, name: String, bytes: Option<LocalBody>, mime: String },
+    /// Something the page asked for was refused; the embedder tells the user (status line).
+    Notice(String),
 }
 
 /// A file the user chose for a file control. The embedder reads it; the page only ever sees
@@ -370,6 +394,9 @@ pub struct Page {
     pub(crate) forced_layouts: u32,
     /// Native stack the script engine may use (0 = its conservative default).
     pub(crate) script_stack: usize,
+    /// The tab's stop handle: every script engine of this page and its frames is attached to
+    /// it (see `set_stop_handle`).
+    pub(crate) stop: Option<crate::script::StopHandle>,
     // -- script modules --
     /// `<script type="module">` elements in document order, waiting for their graphs.
     pub(crate) module_queue: VecDeque<ModuleEntry>,
@@ -382,6 +409,16 @@ pub struct Page {
     /// Dynamic `import()` requests waiting for their graphs: (request id, address).
     pub(crate) imports: Vec<(u32, String)>,
     pub(crate) module_seq: u32,
+    /// `blob:` addresses of this document and loads of them (see `page_blobs.rs`).
+    pub(crate) blob: blobs::BlobState,
+    /// `<a download>` activation and rate bookkeeping (see `page_downloads.rs`).
+    pub(crate) dl: downloads::DownloadState,
+    /// Downloads script started, in order, until the embedder takes them.
+    pub(crate) pending_downloads: Vec<PageAction>,
+    /// Image elements' loads as script sees them (see `page_images.rs`).
+    pub(crate) img: images::ImgState,
+    /// The dedicated workers of this document's scripts (see `page_workers.rs`).
+    pub(crate) workers: workers::PageWorkers,
 }
 
 /// Decode a document's bytes to text. `charset` is the HTTP `Content-Type` charset, if any;
@@ -497,6 +534,7 @@ fn collect_font_rules(rules: &[Rule], out: &mut Vec<WebFontRule>) {
 
 impl Drop for Page {
     fn drop(&mut self) {
+        self.drop_workers();
         self.close_sockets();
         self.drop_canvases();
         // the fonts this page loaded go with it
@@ -550,7 +588,7 @@ impl Page {
     }
 
     fn blank(url: &str, join: UrlJoin, viewport: (f32, f32), cfg: PageConfig, doc: Document) -> Page {
-        Page {
+        let mut p = Page {
             url: url.to_string(),
             title: String::new(),
             base_url: url.to_string(),
@@ -634,6 +672,7 @@ impl Page {
             fonts: None,
             forced_layouts: 0,
             script_stack: 0,
+            stop: None,
             module_queue: VecDeque::new(),
             module_reqs: HashMap::new(),
             module_fetching: HashSet::new(),
@@ -641,7 +680,16 @@ impl Page {
             module_failed: HashSet::new(),
             imports: Vec::new(),
             module_seq: 0,
-        }
+            blob: blobs::BlobState::default(),
+            dl: downloads::DownloadState::default(),
+            pending_downloads: Vec::new(),
+            img: images::ImgState::default(),
+            workers: workers::PageWorkers::default(),
+        };
+        // one set of budgets for this document and the documents framed in it
+        let share = p.blob.share.clone();
+        p.img.join_tab(&share);
+        p
     }
 
     /// A page with nothing in it: what stays behind while the real page is with the script
@@ -664,6 +712,26 @@ impl Page {
     /// page runs its first script, with a size the calling thread really has to spare.
     pub fn set_script_stack(&mut self, bytes: usize) {
         self.script_stack = bytes;
+    }
+
+    /// The scope this page's web fonts are registered under (`FontSystem::drop_scope`). A page
+    /// that cannot be dropped (it panicked) has its fonts dropped through this by its owner.
+    pub fn font_scope(&self) -> u32 {
+        self.font_scope
+    }
+
+    /// Attach every script engine this page and the documents framed in it create (also one
+    /// that already runs) to `h`, so that `StopHandle::stop` from any thread ends their script.
+    pub fn set_stop_handle(&mut self, h: crate::script::StopHandle) {
+        if let Some(e) = self.script.as_mut() {
+            e.attach_stop(&h);
+        }
+        self.stop = Some(h.clone());
+        self.for_each_page(&mut |p| {
+            if p.stop.is_none() {
+                p.set_stop_handle(h.clone());
+            }
+        });
     }
 
     /// How many times scripts forced layout on this page.
@@ -701,7 +769,15 @@ impl Page {
     fn request(&mut self, url: String, kind: ResKind) -> u32 {
         let id = self.next_req;
         self.next_req += 1;
-        self.requests.push(ResourceRequest { id, url, kind });
+        let r = ResourceRequest { id, url, kind, local: None };
+        // the page answers `blob:` addresses itself, on its next `pump`, with what the
+        // address names now that the load starts
+        if blobs::is_blob(&r.url) {
+            let found = self.blob_for_load(&r.url);
+            self.blob.loads.push_back((r, found));
+        } else {
+            self.requests.push(r);
+        }
         id
     }
 
@@ -722,7 +798,8 @@ impl Page {
             }
         }
         if self.requested_images.insert(url.clone()) {
-            self.request(url, ResKind::Image);
+            let id = self.request(url.clone(), ResKind::Image);
+            self.img.reqs.insert(id, url);
         }
     }
 
@@ -852,21 +929,24 @@ impl Page {
                 a::SCRIPT if self.cfg.scripting => self.discover_script(n, parser),
                 a::IFRAME => self.discover_frame(n),
                 a::IMG => {
-                    let src = self
-                        .doc
-                        .attr(n, a::SRC)
-                        .filter(|s| !s.trim().is_empty())
-                        .or_else(|| self.doc.attr(n, a::SRCSET).and_then(srcset_pick))
-                        .or_else(|| self.doc.attr(n, a::DATA_SRC));
-                    if let Some(abs) = src.and_then(|s| self.resolve(s)) {
-                        self.request_image(abs, n);
+                    let own = self.doc.attr(n, a::SRC).filter(|s| !s.trim().is_empty()).or_else(|| self.doc.attr(n, a::SRCSET).and_then(srcset_pick));
+                    let named = self.doc.attr(n, a::SRC).is_some() || own.is_some();
+                    if named {
+                        let abs = own.and_then(|s| self.resolve(s));
+                        self.image_source(n, true, abs);
+                    } else {
+                        // `data-src`: the engine's own help for lazy loaders; no events
+                        self.image_source(n, false, None);
+                        if let Some(abs) = self.doc.attr(n, a::DATA_SRC).and_then(|s| self.resolve(s)) {
+                            self.request_image(abs, n);
+                        }
                     }
                 }
                 a::INPUT => {
                     if self.doc.attr(n, a::TYPE).map_or(false, |t| t.eq_ignore_ascii_case("image")) {
-                        if let Some(abs) = self.doc.attr(n, a::SRC).and_then(|s| self.resolve(s)) {
-                            self.request_image(abs, n);
-                        }
+                        let src = self.doc.attr(n, a::SRC).map(|s| s.trim().to_string());
+                        let abs = src.as_deref().filter(|s| !s.is_empty()).and_then(|s| self.resolve(s));
+                        self.image_source(n, src.is_some(), abs);
                     }
                 }
                 _ => {}
@@ -903,6 +983,10 @@ impl Page {
         if self.font_reqs.remove(&id).is_some() {
             return;
         }
+        if let Some(url) = self.img.reqs.remove(&id) {
+            self.image_failed(&url);
+            return;
+        }
         if let Some(pos) = self.slots.iter().position(|s| matches!(s.state, SlotState::Pending { id: i, .. } if i == id)) {
             self.slots[pos].state = SlotState::Failed;
             // a stylesheet that failed no longer blocks anything
@@ -917,15 +1001,20 @@ impl Page {
 
     /// An image was fetched, decoded and uploaded. `width`/`height` are its intrinsic size.
     pub fn image_ready(&mut self, url: &str, image: PaintImage) {
+        self.image_answered(url);
         if let Some(nodes) = self.image_nodes.get(url) {
             for &n in nodes {
-                self.images.insert(n, image);
-                self.image_sizes.insert(n, (image.width, image.height));
+                // an element given another address since does not show this one
+                if self.img.loads.get(&n).map_or(true, |l| l.url == url) {
+                    self.images.insert(n, image);
+                    self.image_sizes.insert(n, (image.width, image.height));
+                }
             }
             self.dirty_layout = true;
         }
         self.bg_images.insert(url.to_string(), image);
         self.dirty_paint = true;
+        self.images_loaded(url, image);
     }
 
     /// Attach a rasterised image to an element directly (inline `<svg>`).
@@ -1525,6 +1614,8 @@ impl Page {
         let node = self.node_at(x, y);
         // a move that is still waiting happened before the button went down
         self.flush_pointer();
+        // a new physical input: it may start one download (see `page_downloads.rs`)
+        self.dl.new_input();
         self.pointer.pressed[button.index() as usize] = Some(node);
         self.pointer.buttons |= button.mask();
         let mut proceed = true;
@@ -1578,7 +1669,7 @@ impl Page {
             let target = self.pointer_target(node);
             let p = self.pointer;
             self.script(|e| e.pointer(PointerInput::Up, target, (x, y), button.index(), p.buttons, p.mods));
-            if let Some(action) = self.pending_action.take() {
+            if let Some(action) = self.take_pending() {
                 return action;
             }
         }
@@ -1601,11 +1692,11 @@ impl Page {
                 let init = EventInit { x, y, button: 1, ..EventInit::default() };
                 let target = self.pointer_target(at);
                 let proceed = self.fire(target, "auxclick", init);
-                if let Some(action) = self.pending_action.take() {
+                if let Some(action) = self.take_pending() {
                     return action;
                 }
                 match self.link_at(at) {
-                    Some((_, url)) if proceed => PageAction::Navigate { url, new_tab: true },
+                    Some((_, url)) if proceed => self.outgoing(PageAction::Navigate { url, new_tab: true }),
                     _ => redraw(self),
                 }
             }
@@ -1698,7 +1789,7 @@ impl Page {
             let target = self.element_of(node);
             let init = EventInit { x, y, ..EventInit::default() };
             let proceed = self.fire(target, "click", init);
-            if let Some(action) = self.pending_action.take() {
+            if let Some(action) = self.take_pending() {
                 return action;
             }
             if !proceed {
@@ -1713,9 +1804,13 @@ impl Page {
                 self.fire(control, "input", EventInit::default());
                 self.fire(control, "change", EventInit::default());
             }
-            return self.pending_action.take().unwrap_or(action);
+            return self.take_pending().unwrap_or(action);
         }
         if let Some((anchor, url)) = self.link_at(node) {
+            let blank = self.doc.attr(anchor, a::TARGET).map_or(false, |t| t.eq_ignore_ascii_case("_blank"));
+            if let Some(name) = self.doc.attr(anchor, Atom::new("download")).map(|s| s.to_string()) {
+                return self.click_download(url, name, new_tab || blank);
+            }
             // same-document fragment links scroll instead of navigating
             let strip = |u: &str| u.split('#').next().unwrap_or("").to_string();
             if !new_tab && strip(&url) == strip(&self.url) {
@@ -1729,8 +1824,7 @@ impl Page {
                     }
                 }
             }
-            let blank = self.doc.attr(anchor, a::TARGET).map_or(false, |t| t.eq_ignore_ascii_case("_blank"));
-            return PageAction::Navigate { url, new_tab: new_tab || blank };
+            return self.outgoing(PageAction::Navigate { url, new_tab: new_tab || blank });
         }
         if self.needs_update() {
             PageAction::Redraw
@@ -1849,7 +1943,7 @@ impl Page {
         self.dirty_paint = true;
         if self.script.is_some() {
             self.fire(node, "input", EventInit { data: Some(text), ..EventInit::default() });
-            if let Some(action) = self.pending_action.take() {
+            if let Some(action) = self.take_pending() {
                 return action;
             }
         }
@@ -1871,6 +1965,7 @@ impl Page {
             return PageAction::None;
         }
         let node = self.focus;
+        self.dl.new_input();
         if !self.fire(node, "keydown", EventInit { key: Some("Backspace"), ..EventInit::default() }) {
             return PageAction::Redraw;
         }
@@ -1895,11 +1990,12 @@ impl Page {
             return self.text_input("\n");
         }
         let focus = self.focus;
+        self.dl.new_input();
         if self.script.is_some() {
             let key = EventInit { key: Some("Enter"), ..EventInit::default() };
             let proceed = self.fire(focus, "keydown", key);
             self.fire(focus, "keyup", key);
-            if let Some(action) = self.pending_action.take() {
+            if let Some(action) = self.take_pending() {
                 return action;
             }
             if !proceed {
@@ -1921,7 +2017,7 @@ impl Page {
         }
         if self.script.is_some() {
             let proceed = self.fire(form, "submit", EventInit { submitter, ..EventInit::default() });
-            if let Some(action) = self.pending_action.take() {
+            if let Some(action) = self.take_pending() {
                 return action;
             }
             if !proceed {
@@ -2005,7 +2101,10 @@ impl Page {
         let action = self.doc.attr(form, a::ACTION).unwrap_or("").to_string();
         let target = if action.trim().is_empty() { self.url.split('#').next().unwrap_or("").to_string() } else { action };
         let Some(abs) = self.resolve(&target) else { return PageAction::None };
-        let post = self.doc.attr(form, a::METHOD).map_or(false, |m| m.eq_ignore_ascii_case("post"));
+        if blobs::is_blob(abs.trim_start()) {
+            return self.outgoing(PageAction::Submit { url: abs, body: None, content_type: None });
+        }
+        let post =self.doc.attr(form, a::METHOD).map_or(false, |m| m.eq_ignore_ascii_case("post"));
         let multipart = post && self.doc.attr(form, a::ENCTYPE).map_or(false, |e| e.trim().eq_ignore_ascii_case("multipart/form-data"));
         if multipart {
             let (body, boundary) = multipart_body(&pairs, &files);
@@ -2152,7 +2251,8 @@ impl Page {
             if self.doc.tag(n) == a::LINK {
                 let rel = self.doc.attr(n, a::REL).unwrap_or("").to_ascii_lowercase();
                 if rel.split_ascii_whitespace().any(|r| r == "icon") {
-                    return self.doc.attr(n, a::HREF).and_then(|h| self.resolve(h));
+                    // the embedder would fetch it: an object address is not for the network
+                    return self.doc.attr(n, a::HREF).and_then(|h| self.resolve(h)).filter(|u| !blobs::is_blob(u.trim_start()));
                 }
             }
         }

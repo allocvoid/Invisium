@@ -5,7 +5,41 @@ use crate::value::*;
 use std::collections::HashSet;
 
 impl Runtime {
-    fn array_iter_pristine(&self, o: ObjId) -> bool {
+    /// Whether `k` on `o` is part of the iteration protocol the array shortcuts assume:
+    /// `next` or `return` on an array iterator, `%ArrayIteratorPrototype%`,
+    /// `%IteratorPrototype%` or `Object.prototype`. Writes there go through the generic paths
+    /// (`ic_find_own` gives no write hint), which call `note_iter_key`.
+    #[inline]
+    pub(crate) fn iter_watched_key(&self, o: ObjId, k: PropKey) -> bool {
+        (k == PropKey::Str(A_NEXT) || k == PropKey::Str(A_RETURN)) && self.iter_watched(o)
+    }
+
+    fn iter_watched(&self, o: ObjId) -> bool {
+        let i = &self.intr;
+        Some(o) == i.array_iter_proto || Some(o) == i.iterator_proto || Some(o) == i.object_proto || matches!(self.obj(o).kind, ObjKind::ArrayIter { .. })
+    }
+
+    /// Called before `k` of `o` is written, defined or deleted.
+    #[inline]
+    pub(crate) fn note_iter_key(&mut self, o: ObjId, k: PropKey) {
+        if !self.iter_dirty && self.iter_watched_key(o, k) {
+            self.iter_dirty = true;
+        }
+    }
+
+    /// Called before the prototype of `o` changes.
+    pub(crate) fn note_iter_proto(&mut self, o: ObjId) {
+        if !self.iter_dirty && self.iter_watched(o) {
+            self.iter_dirty = true;
+        }
+    }
+
+    /// The array shortcuts apply: the array has the original `Symbol.iterator` and the
+    /// iteration protocol is untouched (`iter_dirty`).
+    pub(crate) fn array_iter_pristine(&self, o: ObjId) -> bool {
+        if self.iter_dirty {
+            return false;
+        }
         let ap = self.intr.array_proto;
         if self.obj(o).proto != ap || self.obj(o).props.get(PropKey::Sym(SYM_ITERATOR)).is_some() {
             return false;
@@ -18,7 +52,7 @@ impl Runtime {
 
     pub(crate) fn new_array_iter(&mut self, target: Value, kind: IterKind) -> Value {
         let p = self.intr.array_iter_proto;
-        Value::Object(self.alloc(Object::new(p, ObjKind::ArrayIter { target, index: 0, kind, done: false })))
+        Value::Object(self.alloc(Object::new(p, ObjKind::ArrayIter { target, index: 0, kind, done: false, internal: false })))
     }
 
     pub(crate) fn get_iterator(&mut self, v: Value) -> JsResult<Value> {
@@ -29,7 +63,9 @@ impl Runtime {
     pub(crate) fn get_iterator_ex(&mut self, v: Value, at_site: bool) -> JsResult<Value> {
         if let Value::Object(o) = v {
             if matches!(self.obj(o).kind, ObjKind::Array(_)) && self.array_iter_pristine(o) {
-                return Ok(self.new_array_iter(v, IterKind::Values));
+                let p = self.intr.array_iter_proto;
+                let it = ObjKind::ArrayIter { target: v, index: 0, kind: IterKind::Values, done: false, internal: true };
+                return Ok(Value::Object(self.alloc(Object::new(p, it))));
             }
         }
         if let Value::String(s) = v {
@@ -57,51 +93,43 @@ impl Runtime {
     }
 
     /// Advances an iterator: Some(value) or None when done.
+    /// One step of a values iterator over an array, when the element is present (no getter,
+    /// no prototype lookup): Some(Some(v)), or Some(None) when exhausted. None = take
+    /// `iter_step` (other iterators, holes, done iterators, ...). Same answers as `iter_step`.
+    #[inline]
+    pub(crate) fn array_iter_fast(&mut self, it: Value) -> Option<Option<Value>> {
+        let Value::Object(o) = it else { return None };
+        if self.iter_dirty {
+            return None;
+        }
+        let (t, index) = match &self.obj(o).kind {
+            ObjKind::ArrayIter { target: Value::Object(t), index, kind: IterKind::Values, done: false, .. } => (*t, *index),
+            _ => return None,
+        };
+        let r = match &self.obj(t).kind {
+            ObjKind::Array(items) => match items.get(index as usize) {
+                Some(Some(v)) => Some(*v),
+                Some(None) => return None,
+                None => None,
+            },
+            _ => return None,
+        };
+        if let ObjKind::ArrayIter { index, done, .. } = &mut self.obj_mut(o).kind {
+            match r {
+                Some(_) => *index += 1,
+                None => *done = true,
+            }
+        }
+        Some(r)
+    }
+
     pub(crate) fn iter_step(&mut self, it: Value) -> JsResult<Option<Value>> {
         let Value::Object(o) = it else { return Err(self.type_error("iterator is not an object")) };
-        match self.obj(o).kind {
-            ObjKind::ArrayIter { target, index, kind, done } => {
-                if done {
-                    return Ok(None);
-                }
-                let len = self.length_of(target)?;
-                if index as u64 >= len {
-                    if let ObjKind::ArrayIter { done, .. } = &mut self.obj_mut(o).kind {
-                        *done = true;
-                    }
-                    return Ok(None);
-                }
-                if let ObjKind::ArrayIter { index, .. } = &mut self.obj_mut(o).kind {
-                    *index += 1;
-                }
-                let out = match kind {
-                    IterKind::Keys => Value::Number(index as f64),
-                    IterKind::Values => self.get_idx(target, index as u64)?,
-                    IterKind::Entries => {
-                        let v = self.get_idx(target, index as u64)?;
-                        self.new_array_values(&[Value::Number(index as f64), v])
-                    }
-                };
-                return Ok(Some(out));
+        // an array iterator steps itself only while nothing script sees says otherwise
+        if !(self.iter_dirty && matches!(self.obj(o).kind, ObjKind::ArrayIter { .. })) {
+            if let Some(r) = self.iter_step_builtin(o)? {
+                return Ok(r);
             }
-            ObjKind::StringIter { s, pos } => {
-                let units = self.str_units(s);
-                let p = pos as usize;
-                if p >= units.len() {
-                    return Ok(None);
-                }
-                let mut n = 1;
-                if (0xD800..0xDC00).contains(&units[p]) && p + 1 < units.len() && (0xDC00..0xE000).contains(&units[p + 1]) {
-                    n = 2;
-                }
-                let chunk = units[p..p + n].to_vec();
-                if let ObjKind::StringIter { pos, .. } = &mut self.obj_mut(o).kind {
-                    *pos += n as u32;
-                }
-                return Ok(Some(self.new_str16(chunk)));
-            }
-            ObjKind::MapIter { .. } => return Ok(self.map_iter_step(o)),
-            _ => {}
         }
         let next = self.get_prop(it, PropKey::Str(A_NEXT))?;
         let r = self.call_value(next, it, &[])?;
@@ -115,10 +143,66 @@ impl Runtime {
         Ok(Some(self.get_prop(r, PropKey::Str(A_VALUE))?))
     }
 
+    /// One step of a built-in iterator (array, string, Map/Set) by its own state: Some(step),
+    /// or None for any other object.
+    pub(crate) fn iter_step_builtin(&mut self, o: ObjId) -> JsResult<Option<Option<Value>>> {
+        match self.obj(o).kind {
+            ObjKind::ArrayIter { target, index, kind, done, .. } => {
+                if done {
+                    return Ok(Some(None));
+                }
+                if matches!(target, Value::Object(t) if matches!(self.obj(t).kind, ObjKind::TypedArray(vd) if self.buf_detached(vd.buffer))) {
+                    return Err(self.type_error("Cannot perform %ArrayIteratorPrototype%.next on a detached ArrayBuffer"));
+                }
+                let len = self.length_of(target)?;
+                if index as u64 >= len {
+                    if let ObjKind::ArrayIter { done, .. } = &mut self.obj_mut(o).kind {
+                        *done = true;
+                    }
+                    return Ok(Some(None));
+                }
+                if let ObjKind::ArrayIter { index, .. } = &mut self.obj_mut(o).kind {
+                    *index += 1;
+                }
+                let out = match kind {
+                    IterKind::Keys => Value::Number(index as f64),
+                    IterKind::Values => self.get_idx(target, index as u64)?,
+                    IterKind::Entries => {
+                        let v = self.get_idx(target, index as u64)?;
+                        self.new_array_values(&[Value::Number(index as f64), v])
+                    }
+                };
+                Ok(Some(Some(out)))
+            }
+            ObjKind::StringIter { s, pos } => {
+                let units = self.str_units(s);
+                let p = pos as usize;
+                if p >= units.len() {
+                    return Ok(Some(None));
+                }
+                let mut n = 1;
+                if (0xD800..0xDC00).contains(&units[p]) && p + 1 < units.len() && (0xDC00..0xE000).contains(&units[p + 1]) {
+                    n = 2;
+                }
+                let chunk = units[p..p + n].to_vec();
+                if let ObjKind::StringIter { pos, .. } = &mut self.obj_mut(o).kind {
+                    *pos += n as u32;
+                }
+                Ok(Some(Some(self.new_str16(chunk))))
+            }
+            ObjKind::MapIter { .. } => Ok(Some(self.map_iter_step(o))),
+            _ => Ok(None),
+        }
+    }
+
     pub(crate) fn iter_close(&mut self, it: Value) -> JsResult<()> {
         let Value::Object(o) = it else { return Ok(()) };
-        if matches!(self.obj(o).kind, ObjKind::ArrayIter { .. } | ObjKind::StringIter { .. } | ObjKind::MapIter { .. }) {
-            return Ok(());
+        match self.obj(o).kind {
+            // no `return` anywhere a built-in iterator could inherit one from
+            ObjKind::ArrayIter { .. } | ObjKind::StringIter { .. } | ObjKind::MapIter { .. } if !self.iter_dirty => return Ok(()),
+            // an array iterator that reported its end is not closed
+            ObjKind::ArrayIter { done: true, .. } => return Ok(()),
+            _ => {}
         }
         let r = self.get_prop(it, PropKey::Str(A_RETURN))?;
         if self.is_callable_val(r) {
@@ -137,7 +221,8 @@ impl Runtime {
     pub(crate) fn iterate_to_vec_ex(&mut self, v: Value, at_site: bool) -> JsResult<Vec<Value>> {
         if let Value::Object(o) = v {
             if self.array_iter_pristine(o) {
-                if let ObjKind::Array(items) = &self.obj(o).kind {
+                // (a hole reads through the prototype chain or an accessor: the iterator does it)
+                if let Some(items) = self.dense_items(o) {
                     let items: Vec<Value> = items.iter().map(|x| x.unwrap_or(Value::Undefined)).collect();
                     if self.native_active {
                         self.scratch.extend(items.iter().copied().filter(|x| matches!(x, Value::Object(_) | Value::String(_) | Value::BigInt(_))));
@@ -268,7 +353,7 @@ impl Runtime {
 
     pub(crate) fn template_object(&mut self, fi: usize, i: u32) -> Value {
         let code = self.frames[fi].code.clone();
-        let key = (std::sync::Arc::as_ptr(&code) as usize, i);
+        let key = (std::sync::Arc::as_ptr(&code.f) as usize, i);
         if let Some((_, o)) = self.template_cache.get(&key) {
             return Value::Object(*o);
         }
@@ -287,7 +372,7 @@ impl Runtime {
                 ob.integrity = 2;
                 ob.extensible = false;
             }
-            self.template_cache.insert(key, (code.clone(), c));
+            self.template_cache.insert(key, (code.f.clone(), c));
         }
         ca
     }
@@ -313,10 +398,9 @@ impl Runtime {
         };
         let proto = self.new_object(proto_parent);
         self.stack.push(Value::Object(proto));
-        let code = self.frames[fi].code.children.get(idx as usize).cloned();
+        let code = self.frames[fi].code.child(idx as usize);
         let Some(code) = code else { return Err(self.type_error("invalid class")) };
-        let atoms = self.frames[fi].atoms.clone();
-        let ctor = self.make_closure(code, atoms);
+        let ctor = self.make_closure(code);
         self.obj_mut(ctor).proto = ctor_parent;
         if let Some(c) = self.closure_mut(ctor) {
             c.home = Some(proto);

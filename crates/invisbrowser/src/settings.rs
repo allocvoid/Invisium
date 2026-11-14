@@ -251,6 +251,8 @@ impl Settings {
                 None => DnsMode::System,
             },
             https_only: self.https_only,
+            // HTTP/2 is new: off unless asked for, until it has been checked on real sites.
+            http2: std::env::var_os("INVIS_HTTP2").is_some_and(|v| v != "0"),
             block_trackers: self.block_trackers,
             third_party: match self.third_party.as_str() {
                 "allow" => ThirdPartyPolicy::Allow,

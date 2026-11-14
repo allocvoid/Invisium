@@ -4,6 +4,7 @@
 use crate::program::{Atom, Prefilter, Program};
 use crate::unicode::{canon_legacy, canonicalize, combine_surrogates, is_ascii_word, is_high_surrogate, is_line_terminator, is_low_surrogate};
 use crate::{ExecError, NONE};
+use std::sync::atomic::{AtomicBool, Ordering};
 
 /// One entry of the backtrack stack (16 bytes).
 #[derive(Clone, Copy, Debug)]
@@ -37,7 +38,7 @@ pub(crate) struct Matcher<'a> {
 }
 
 /// Find the leftmost match at or after `start`; the result is the capture slots.
-pub(crate) fn exec(prog: &Program, text: &[u16], start: usize, sticky: bool, steps: &mut u64) -> Result<Option<Vec<u32>>, ExecError> {
+pub(crate) fn exec(prog: &Program, text: &[u16], start: usize, sticky: bool, steps: &mut Budget<'_>) -> Result<Option<Vec<u32>>, ExecError> {
     if start > text.len() {
         return Ok(None);
     }
@@ -53,7 +54,7 @@ pub(crate) fn exec(prog: &Program, text: &[u16], start: usize, sticky: bool, ste
     }
     loop {
         if !sticky {
-            match m.next_candidate(at) {
+            match m.next_candidate(at, steps)? {
                 Some(p) => at = p,
                 None => return Ok(None),
             }
@@ -71,29 +72,77 @@ pub(crate) fn exec(prog: &Program, text: &[u16], start: usize, sticky: bool, ste
     }
 }
 
-pub(crate) fn charge(steps: &mut u64, n: u64) -> Result<(), ExecError> {
-    if *steps < n {
-        *steps = 0;
+/// How many steps pass between two looks at the stop flag.
+const LOOK_EVERY: u64 = 4096;
+
+/// What a match may still spend, and who may stop it from outside.
+pub(crate) struct Budget<'a> {
+    /// The caller's remaining steps; left at 0 when they run out.
+    steps: &'a mut u64,
+    /// Set by another thread to abandon the match.
+    stop: Option<&'a AtomicBool>,
+    /// Steps left until the stop flag is looked at again.
+    look: u64,
+}
+
+impl<'a> Budget<'a> {
+    pub(crate) fn new(steps: &'a mut u64, stop: Option<&'a AtomicBool>) -> Budget<'a> {
+        Budget { steps, stop, look: LOOK_EVERY }
+    }
+}
+
+pub(crate) fn charge(budget: &mut Budget<'_>, n: u64) -> Result<(), ExecError> {
+    if *budget.steps < n {
+        *budget.steps = 0;
         return Err(ExecError::StepLimit);
     }
-    *steps -= n;
-    Ok(())
+    *budget.steps -= n;
+    if budget.look > n {
+        budget.look -= n;
+        return Ok(());
+    }
+    budget.look = LOOK_EVERY;
+    match budget.stop {
+        Some(stop) if stop.load(Ordering::Relaxed) => Err(ExecError::Interrupted),
+        _ => Ok(()),
+    }
+}
+
+/// The first position at or after `from` holding `unit`. Kept out of line so the scan
+/// compiles to the same tight loop whatever the caller around it does.
+#[inline(never)]
+fn find_unit(text: &[u16], from: usize, unit: u16) -> Option<usize> {
+    Some(from + text.get(from..)?.iter().position(|&u| u == unit)?)
 }
 
 impl Matcher<'_> {
     /// The first position at or after `at` where the prefilter allows a match to start.
-    fn next_candidate(&self, at: usize) -> Option<usize> {
+    ///
+    /// The single-pass scans (for the literal's first unit, or for a unit of the first-unit
+    /// set) are free: they never revisit a position. Comparing the rest of the literal at a
+    /// candidate can, so every failed comparison is charged the units it compared.
+    fn next_candidate(&self, at: usize, budget: &mut Budget<'_>) -> Result<Option<usize>, ExecError> {
         let text = self.text;
         match &self.prog.prefilter {
-            Prefilter::None => Some(at),
+            Prefilter::None => Ok(Some(at)),
             Prefilter::Literal(units) => {
-                let first = *units.first()?;
+                let Some(&first) = units.first() else { return Ok(None) };
                 let mut i = at;
                 loop {
-                    let j = i + text.get(i..)?.iter().position(|&u| u == first)?;
-                    if text.get(j..)?.starts_with(units) {
-                        return Some(j);
+                    let Some(j) = find_unit(text, i, first) else { return Ok(None) };
+                    let here = &text[j..];
+                    // `here[0] == units[0]` is known, so compare from the second unit.
+                    let same = 1 + here[1..].iter().zip(&units[1..]).take_while(|(a, b)| a == b).count();
+                    if same == units.len() {
+                        return Ok(Some(j));
                     }
+                    if same == here.len() {
+                        // The text ended inside the literal; every later start has less text.
+                        charge(budget, same as u64)?;
+                        return Ok(None);
+                    }
+                    // `same` equal units and one that differed.
+                    charge(budget, same as u64 + 1)?;
                     i = j + 1;
                 }
             }
@@ -101,11 +150,11 @@ impl Matcher<'_> {
                 let mut i = at;
                 while let Some(&u) = text.get(i) {
                     if set.contains(u as u32) && !(self.prog.unicode && self.mid_pair(i)) {
-                        return Some(i);
+                        return Ok(Some(i));
                     }
                     i += 1;
                 }
-                None
+                Ok(None)
             }
         }
     }

@@ -34,7 +34,7 @@ fn type_section() {
     assert_eq!(module.types()[1].params.len(), 6);
     assert_eq!(kind(&raw(&[(1, vec![1, 0x61, 0, 0])])), Malformed);
     assert_eq!(kind(&raw(&[(1, vec![1, 0x5F, 0, 0])])), Unsupported); // struct type: GC
-    assert_eq!(kind(&raw(&[(1, vec![1, 0x60, 1, 0x7B, 0])])), Unsupported); // v128: SIMD
+    assert_eq!(ok(&raw(&[(1, vec![1, 0x60, 1, 0x7B, 0])])).types()[0].params[0], ValType::V128); // v128 (W4)
     assert_eq!(kind(&raw(&[(1, vec![1, 0x60, 1, 0x40, 0])])), Malformed);
     assert_eq!(kind(&raw(&[(1, vec![1, 0x60, 1])])), Malformed); // truncated
     assert_eq!(kind(&raw(&[(1, vec![5, 0x60, 0, 0])])), Malformed); // count beyond bytes
@@ -157,7 +157,11 @@ fn global_section() {
     assert_eq!(bad(I32, &[]), Invalid); // empty
     assert_eq!(bad(I32, &[0x20, 0]), Invalid); // local.get
     assert_eq!(bad(I32, &[0xD2, 0]), Invalid); // no function 0
-    assert_eq!(bad(I32, &[0xFD, 0x0C]), Unsupported); // v128.const
+    let mut v128_const = vec![0xFD, 0x0C];
+    v128_const.extend([7; 16]);
+    assert_eq!(bad(I32, &v128_const), Invalid); // v128.const is not an i32
+    assert_eq!(bad(I32, &[0xFD, 0x0C, 1, 2]), Malformed); // v128.const cut short
+    assert_eq!(bad(V128, &[0xFD, 0x0F]), Invalid); // i8x16.splat: not constant
     assert_eq!(kind(&raw(&[(6, vec![1, I32, 2, 0x41, 0, END])])), Malformed); // mutability byte
 }
 

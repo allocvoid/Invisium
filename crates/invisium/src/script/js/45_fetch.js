@@ -180,6 +180,7 @@ class FileList extends Array {
 }
 class File extends Blob {
   constructor(parts, name, opts) {
+    if (arguments.length < 2) throw new TypeError("Failed to construct 'File': 2 arguments required");
     super(parts, opts);
     this.name = String(name);
     this.lastModified = opts && opts.lastModified !== undefined ? Number(opts.lastModified) : Date.now();
@@ -204,6 +205,10 @@ class FileReader extends EventTarget {
     this.readyState = 1; this.result = null;
     g.setTimeout(function () {
       if (self.readyState !== 1) return;
+      dispatch(self, new ProgressEvent('loadstart', { lengthComputable: true, loaded: 0, total: blob.size }));
+    }, 0);
+    g.setTimeout(function () {
+      if (self.readyState !== 1) return;
       self.result = make(blobBuffer(blob), blob.type);
       self.readyState = 2;
       var done = { lengthComputable: true, loaded: blob.size, total: blob.size };
@@ -211,7 +216,10 @@ class FileReader extends EventTarget {
       dispatch(self, new ProgressEvent('loadend', done));
     }, 0);
   }
-  readAsText(blob) { this._read(blob, function (buf) { return n.decode(buf, 'utf-8'); }); }
+  readAsText(blob, label) {
+    var cs = label === undefined || label === null ? 'utf-8' : String(label);
+    this._read(blob, function (buf) { return n.decode(buf, cs); });
+  }
   readAsArrayBuffer(blob) { this._read(blob, function (buf) { return buf.slice(0); }); }
   readAsBinaryString(blob) { this._read(blob, binaryString); }
   readAsDataURL(blob) {

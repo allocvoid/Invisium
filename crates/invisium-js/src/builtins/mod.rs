@@ -1,6 +1,7 @@
 //! Standard built-in objects.
 
 mod array;
+pub(crate) use array::tick;
 mod array_fn;
 mod bigint;
 mod buffer;
@@ -40,7 +41,6 @@ mod weakref;
 
 use crate::runtime::*;
 use crate::value::*;
-use std::rc::Rc;
 
 pub(crate) use object::define_desc;
 
@@ -51,22 +51,8 @@ pub(crate) fn arg(args: &[Value], i: usize) -> Value {
 }
 
 impl Runtime {
-    pub(crate) fn exc_to_thrown(&mut self, e: Exc) -> crate::Thrown {
-        match e {
-            Exc::Throw(v) => crate::Thrown(v),
-            Exc::Abort(k) => {
-                self.pending_abort = Some(k);
-                crate::Thrown(Value::Undefined)
-            }
-        }
-    }
-
-    pub(crate) fn wrap(f: NFn) -> NativeFn {
-        Rc::new(move |rt: &mut Runtime, this: Value, args: &[Value]| f(rt, this, args).map_err(|e| rt.exc_to_thrown(e)))
-    }
-
     pub(crate) fn native_fn(&mut self, name: &str, arity: u32, f: NFn) -> ObjId {
-        self.new_native(name, arity, Self::wrap(f), false)
+        self.new_builtin(name, arity, f, false)
     }
 
     /// Defines a non-enumerable method on `o`.
@@ -91,7 +77,7 @@ impl Runtime {
 
     /// Creates a constructor bound to the global object, linked with `proto`.
     pub(crate) fn constructor(&mut self, name: &str, arity: u32, f: NFn, proto: ObjId) -> ObjId {
-        let c = self.new_native(name, arity, Self::wrap(f), true);
+        let c = self.new_builtin(name, arity, f, true);
         self.define_value(c, PropKey::Str(A_PROTOTYPE), Value::Object(proto), 0);
         self.define_value(proto, PropKey::Str(A_CONSTRUCTOR), Value::Object(c), HIDDEN);
         let g = self.global;
@@ -129,7 +115,7 @@ pub(crate) fn setup(rt: &mut Runtime) {
     rt.intr.object_proto = Some(object_proto);
     let fp = rt.alloc(Object::new(
         Some(object_proto),
-        ObjKind::Function(Box::new(FuncData::Native { f: Runtime::wrap(|_, _, _| Ok(Value::Undefined)), ctor: false })),
+        ObjKind::Function(Box::new(FuncData::Builtin { f: |_, _, _| Ok(Value::Undefined), ctor: false })),
     ));
     rt.intr.function_proto = Some(fp);
     rt.global = rt.new_object(Some(object_proto));

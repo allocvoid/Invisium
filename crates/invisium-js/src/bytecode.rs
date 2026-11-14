@@ -127,6 +127,9 @@ pub enum Op {
     IterNextOrUndef,
     IterRest,
     IterClose,
+    /// `IterClose` at the end of a destructuring pattern: the iterator is not referenced
+    /// anywhere else, so an engine-internal array iterator is freed at once.
+    IterEnd,
     /// iter exception -> ; closes the iterator (errors from `return()` are dropped), rethrows
     IterCloseThrow,
     /// Ends a generator function's prologue (parameters are bound): the frame becomes the
@@ -184,7 +187,51 @@ pub enum Op {
     /// -> value ; reads a module import binding: env (hops, slot) holds the cell that names
     /// the exporter's binding (ReferenceError while that is uninitialised)
     GetImport(u32, u32),
+
+    // Superinstructions written by `peephole::fuse` over a finished function. Each stands
+    // for the ops it was made from, which stay in place after it (a jump may land on them);
+    // when its fast path does not apply it runs as the first of those ops.
+    /// `Dup PutLocal(i) Pop`
+    SetLocalPop(u32),
+    /// `GetLocal(i) ToNumeric Dup Inc|Dec PutLocal(i) Pop` (true = Inc)
+    IncLocalStmt(u32, bool),
+    /// `Lt|Gt|Le|Ge|StrictEq|StrictNe JumpIfFalse(t)` (the comparison as a `CMP_*` code)
+    CmpJumpFalse(u8, Label),
+    // SPEED-2: operands taken straight from locals and constants. `BIN` below is one of the
+    // Number operators `Add Sub Mul Div Mod Shl Shr UShr BitAnd BitOr BitXor`; the fast path
+    // reads the constant and the operator from the original ops that follow.
+    /// `GetLocal(a) GetLocal(b) BIN`
+    LocLocBin(u32, u32),
+    /// `GetLocal(a) Num(k) BIN`
+    LocNumBin(u32),
+    /// `GetLocal(b) BIN` (left operand on the stack)
+    LocBin(u32),
+    /// `Num(k) BIN` (left operand on the stack)
+    NumBin(f64),
+    /// `GetLocal(a) GetLocal(b) <cmp> JumpIfFalse(t)` as (cmp code, a, b, t)
+    LocLocCmpJump(u8, u32, u32, Label),
+    /// `GetLocal(a) Num(k) <cmp> JumpIfFalse(t)` as (cmp code, a, t)
+    LocNumCmpJump(u8, u32, Label),
+    /// `GetLocal(a) GetProp(n)` / `GetLocal(a) GetPropKeep(n)` (true = keep)
+    LocGetProp(u32, Name, bool),
+    /// `LoadThis GetProp(n)` / `LoadThis GetPropKeep(n)`
+    ThisGetProp(Name, bool),
+    /// `GetLocal(a) GetLocal(b) GetElem`
+    LocLocElem(u32, u32),
+    /// `BIN Dup PutLocal(l) Pop` as (index into `peephole::BIN_OPS`, l)
+    BinSetLocal(u8, u32),
+    /// `GetArg(i) InitLocal(l)` as (l, i)
+    ArgInit(u32, u32),
 }
+
+const _: () = assert!(std::mem::size_of::<Op>() == 16);
+
+pub const CMP_LT: u8 = 0;
+pub const CMP_GT: u8 = 1;
+pub const CMP_LE: u8 = 2;
+pub const CMP_GE: u8 = 3;
+pub const CMP_SEQ: u8 = 4;
+pub const CMP_SNE: u8 = 5;
 
 #[derive(Debug)]
 pub struct Template {

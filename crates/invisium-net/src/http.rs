@@ -170,7 +170,7 @@ async fn read_head<R: AsyncRead + Unpin>(
     Ok((status, http11, headers))
 }
 
-fn content_length(headers: &Headers) -> Result<Option<u64>, NetError> {
+pub(crate) fn content_length(headers: &Headers) -> Result<Option<u64>, NetError> {
     let mut found: Option<u64> = None;
     for v in headers.get_all("content-length") {
         for part in v.split(',') {

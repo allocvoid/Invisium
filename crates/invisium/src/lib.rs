@@ -17,5 +17,7 @@ pub mod paint;
 pub mod script;
 pub mod style;
 pub mod text;
+pub mod worker;
 
 pub use invisium_draw as draw;
+pub use script::StopHandle;

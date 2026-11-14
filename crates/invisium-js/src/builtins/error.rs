@@ -43,7 +43,7 @@ impl Runtime {
                 break;
             }
             n += 1;
-            let p = f.code.pos_at(f.pc.saturating_sub(1));
+            let p = f.code.pos_at((f.pc as usize).saturating_sub(1));
             let name = if f.code.name.is_empty() { "<anonymous>".to_string() } else { String::from_utf16_lossy(&f.code.name) };
             out.push_str(&format!("\n    at {} ({}:{}:{})", name, f.code.script, p.line, p.col));
         }

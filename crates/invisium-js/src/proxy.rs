@@ -96,7 +96,7 @@ impl Runtime {
     pub(crate) fn own_keys_ex(&mut self, o: ObjId) -> JsResult<Vec<PropKey>> {
         let Some(p) = self.proxy_data(o) else {
             self.keys_guard(o)?;
-            return Ok(self.own_keys(o));
+            return self.own_keys_checked(o, true);
         };
         let (t, h) = self.proxy_parts(p, "ownKeys")?;
         let Some(f) = self.proxy_trap(h, A_OWN_KEYS)? else { return self.own_keys_ex(t) };
@@ -130,7 +130,7 @@ impl Runtime {
     pub(crate) fn own_enum_keys_ex(&mut self, o: ObjId) -> JsResult<Vec<PropKey>> {
         if self.proxy_data(o).is_none() {
             self.keys_guard(o)?;
-            return Ok(self.own_enum_keys(o));
+            return self.own_enum_keys_checked(o, true);
         }
         let mut out = Vec::new();
         for k in self.own_keys_ex(o)? {
@@ -288,6 +288,7 @@ impl Runtime {
         }
         // the cycle check walked the whole chain: charge it (the next safepoint enforces it)
         self.steps += guard as u64 / 16;
+        self.note_iter_proto(target);
         self.obj_mut(target).proto = proto;
         if target != o {
             self.obj_mut(o).proto = proto;

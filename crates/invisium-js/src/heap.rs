@@ -21,6 +21,12 @@ fn array_index_of(units: &[u16]) -> u32 {
     if v >= u32::MAX as u64 { u32::MAX } else { v as u32 }
 }
 
+/// Most function-data boxes / environment vectors kept for reuse.
+const FUNC_POOL_MAX: usize = 4096;
+const ENV_POOL_MAX: usize = 512;
+/// Environment vectors are pooled by exact capacity, 1 to 15 slots.
+const ENV_POOL_SIZES: usize = 16;
+
 impl Runtime {
     // ---- atoms ----
     pub(crate) fn intern16(&mut self, units: &[u16]) -> Atom {
@@ -61,17 +67,81 @@ impl Runtime {
         match s.as_atom() {
             Some(a) => self.atom_units(a),
             None => match self.strs.get(s.0 as usize) {
-                Some(Some(r)) => r,
+                Some(Some(e)) => match e.flat.get() {
+                    Some(f) => f,
+                    None => self.flat_text(e).map(|f| &**f).unwrap_or(&[]),
+                },
                 _ => &[],
             },
         }
+    }
+
+    /// Makes a rope flat. Invariant (heap limit and ropes): at no time does the process hold
+    /// much more than the heap limit in string text. Text is only ever built here or by the
+    /// collector, and both account for it first: here the text is refused (not cached; the
+    /// out-of-memory abort is armed for the next safepoint, script sees an empty string until
+    /// then) when it would take the heap total past the limit; the collector counts every live
+    /// rope's text before it flattens any (see `collect_garbage`).
+    fn flat_text<'a>(&'a self, e: &'a StrEntry) -> Option<&'a Rc<[u16]>> {
+        let need = e.len as usize * 2;
+        if self.total_heap().saturating_add(need) > self.limits.max_heap_bytes {
+            self.str_oom.set(true);
+            self.pending_steps.set(self.pending_steps.get().max(1));
+            return None;
+        }
+        let _ = e.flat.set(self.flatten(e));
+        e.flat.get()
+    }
+
+    /// Length in code units (a rope stays a rope).
+    #[inline]
+    pub(crate) fn str_len(&self, s: StrId) -> usize {
+        match s.as_atom() {
+            Some(a) => self.atom_units(a).len(),
+            None => match self.strs.get(s.0 as usize) {
+                Some(Some(e)) => e.len as usize,
+                _ => 0,
+            },
+        }
+    }
+
+    /// The text of a rope, built without recursion (a rope made by a long `+=` loop is a
+    /// chain as long as the loop); parts already flat are copied as they are.
+    fn flatten(&self, e: &StrEntry) -> Rc<[u16]> {
+        let mut out: Vec<u16> = Vec::with_capacity(e.len as usize);
+        let mut todo: Vec<StrId> = Vec::new();
+        if let Some((l, r)) = e.rope {
+            todo.push(r);
+            todo.push(l);
+        }
+        while let Some(s) = todo.pop() {
+            match s.as_atom() {
+                Some(a) => out.extend_from_slice(self.atom_units(a)),
+                None => match self.strs.get(s.0 as usize) {
+                    Some(Some(p)) => match (p.flat.get(), p.rope) {
+                        (Some(f), _) => out.extend_from_slice(f),
+                        (None, Some((l, r))) => {
+                            todo.push(r);
+                            todo.push(l);
+                        }
+                        (None, None) => {}
+                    },
+                    _ => {}
+                },
+            }
+        }
+        self.flat_bytes.set(self.flat_bytes.get() + out.len() * 2);
+        out.into()
     }
 
     pub(crate) fn str_rc(&self, s: StrId) -> Rc<[u16]> {
         match s.as_atom() {
             Some(a) => self.atoms.get(a.0 as usize).cloned().unwrap_or_else(|| Rc::from(Vec::new())),
             None => match self.strs.get(s.0 as usize) {
-                Some(Some(r)) => r.clone(),
+                Some(Some(e)) => match e.flat.get() {
+                    Some(f) => f.clone(),
+                    None => self.flat_text(e).cloned().unwrap_or_else(|| Rc::from(Vec::new())),
+                },
                 _ => Rc::from(Vec::new()),
             },
         }
@@ -79,13 +149,23 @@ impl Runtime {
 
     pub(crate) fn alloc_str_rc(&mut self, units: Rc<[u16]>) -> StrId {
         self.heap_bytes += 40 + units.len() * 2;
+        self.alloc_str_entry(StrEntry::flat(units))
+    }
+
+    /// A rope `a` + `b` (both non-empty heap strings or atoms; the caller checked the length).
+    pub(crate) fn alloc_rope(&mut self, a: StrId, b: StrId, len: usize) -> StrId {
+        self.heap_bytes += 48;
+        self.alloc_str_entry(StrEntry { flat: std::cell::OnceCell::new(), rope: Some((a, b)), len: len as u32 })
+    }
+
+    fn alloc_str_entry(&mut self, e: StrEntry) -> StrId {
         let id = match self.free_strs.pop() {
             Some(i) => {
-                self.strs[i as usize] = Some(units);
+                self.strs[i as usize] = Some(e);
                 StrId(i)
             }
             None => {
-                self.strs.push(Some(units));
+                self.strs.push(Some(e));
                 StrId(self.strs.len() as u32 - 1)
             }
         };
@@ -151,6 +231,29 @@ impl Runtime {
         id
     }
 
+    /// Frees an engine-internal object at once (an array built for a spread call's arguments,
+    /// a destructuring pattern's iterator) when the op that consumed it held the only
+    /// reference. Not inside a native call: the object may also sit in `scratch` then.
+    pub(crate) fn release_internal(&mut self, o: ObjId) {
+        if self.native_active {
+            return;
+        }
+        let Some(slot) = self.objs.get_mut(o.0 as usize) else { return };
+        if let Some(ob) = slot.take() {
+            self.heap_bytes = self.heap_bytes.saturating_sub(ob.size_estimate());
+            self.prop_pool.put(ob.props.into_storage());
+            self.free_objs.push(o.0);
+        }
+    }
+
+    /// Makes room in `o`'s property map for one more entry (from the storage pool).
+    #[inline]
+    pub(crate) fn props_room(&mut self, o: ObjId) {
+        if let Some(Some(obj)) = self.objs.get_mut(o.0 as usize) {
+            obj.props.reserve_one(&mut self.prop_pool);
+        }
+    }
+
     pub(crate) fn new_object(&mut self, proto: Option<ObjId>) -> ObjId {
         self.alloc(Object::new(proto, ObjKind::Ordinary))
     }
@@ -206,7 +309,15 @@ impl Runtime {
 
     pub(crate) fn alloc_env(&mut self, parent: Option<EnvId>, n: u32) -> EnvId {
         self.heap_bytes += 32 + n as usize * 16;
-        let e = Env { parent, slots: vec![None; n as usize] };
+        let slots = match self.env_pool.get_mut(n as usize).and_then(|b| b.pop()) {
+            Some(mut v) => {
+                v.clear();
+                v.resize(n as usize, None);
+                v
+            }
+            None => vec![None; n as usize],
+        };
+        let e = Env { parent, slots };
         let id = match self.free_envs.pop() {
             Some(i) => {
                 self.envs[i as usize] = Some(e);
@@ -230,7 +341,7 @@ impl Runtime {
     }
 
     pub(crate) fn note_alloc(&mut self) {
-        if self.heap_bytes + self.permanent_bytes > self.gc_threshold {
+        if self.heap_bytes + self.permanent_bytes + self.flat_bytes.get() > self.gc_threshold {
             self.gc_requested = true;
         }
     }
@@ -263,7 +374,7 @@ impl Runtime {
 
     /// Fails (by arming an uncatchable abort) if allocating `bytes` more would exceed the cap.
     pub(crate) fn check_alloc(&mut self, bytes: usize) -> Result<(), crate::Thrown> {
-        if self.heap_bytes.saturating_add(self.permanent_bytes).saturating_add(bytes) > self.limits.max_heap_bytes {
+        if self.total_heap().saturating_add(bytes) > self.limits.max_heap_bytes {
             self.pending_abort = Some(ErrorKind::OutOfMemory);
             return Err(crate::Thrown(Value::Undefined));
         }
@@ -271,10 +382,17 @@ impl Runtime {
     }
 
     pub(crate) fn total_heap(&self) -> usize {
-        self.heap_bytes + self.permanent_bytes
+        self.heap_bytes + self.permanent_bytes + self.flat_bytes.get()
     }
 
     pub(crate) fn measure_heap(&self) -> usize {
+        self.measure_heap_strs(None)
+    }
+
+    /// The heap's size; with `live`, only the strings it marks are counted (the collector
+    /// measures before it sweeps strings: a rope's parts are not marked, it needs them only
+    /// until it is flat).
+    fn measure_heap_strs(&self, live: Option<&[bool]>) -> usize {
         let mut n = self.objs.len() * 8 + self.strs.len() * 8 + self.envs.len() * 8 + self.jobs.len() * 64;
         // source text kept alive by closures of script-compiled code, counted once per text
         let mut sources: std::collections::HashSet<usize> = std::collections::HashSet::new();
@@ -288,8 +406,16 @@ impl Runtime {
                 }
             }
         }
-        for s in self.strs.iter().flatten() {
-            n += 40 + s.len() * 2;
+        for (i, s) in self.strs.iter().enumerate() {
+            let Some(s) = s else { continue };
+            if live.is_some_and(|m| !m.get(i).copied().unwrap_or(false)) {
+                continue;
+            }
+            n += match s.flat.get() {
+                Some(f) => 40 + f.len() * 2,
+                // a live rope is charged the text it will need (the collector builds it next)
+                None => 48 + s.len as usize * 2,
+            };
         }
         for e in self.envs.iter().flatten() {
             n += 32 + e.slots.len() * 16;
@@ -409,11 +535,7 @@ impl Runtime {
                 if let Some(p) = o.proto {
                     mark_val(Value::Object(p), &mut mo, &mut ms, &mut mb, &mut work_o);
                 }
-                for (k, p) in o.props.iter() {
-                    let _ = k;
-                    mark_val(p.value, &mut mo, &mut ms, &mut mb, &mut work_o);
-                    mark_val(p.setter, &mut mo, &mut ms, &mut mb, &mut work_o);
-                }
+                o.props.trace(&mut |v| mark_val(v, &mut mo, &mut ms, &mut mb, &mut work_o));
                 match &o.kind {
                     ObjKind::Array(items) => {
                         for v in items.iter().flatten() {
@@ -431,7 +553,7 @@ impl Runtime {
                                 mark_val(Value::Object(x), &mut mo, &mut ms, &mut mb, &mut work_o);
                             }
                         }
-                        FuncData::Native { .. } | FuncData::GenMethod(_) => {}
+                        FuncData::Native { .. } | FuncData::Builtin { .. } | FuncData::GenMethod(_) => {}
                         FuncData::Bound { target, this, args } => {
                             mark_val(Value::Object(*target), &mut mo, &mut ms, &mut mb, &mut work_o);
                             mark_val(*this, &mut mo, &mut ms, &mut mb, &mut work_o);
@@ -535,7 +657,16 @@ impl Runtime {
         for (i, m) in mo.iter().enumerate() {
             match &mut self.objs[i] {
                 Some(_) if !m => {
-                    self.objs[i] = None;
+                    if let Some(o) = self.objs[i].take() {
+                        self.prop_pool.put(o.props.into_storage());
+                        if let ObjKind::Function(mut b) = o.kind {
+                            if self.func_pool.len() < FUNC_POOL_MAX {
+                                // drop what it holds now, keep the allocation
+                                *b = FuncData::GenMethod(0);
+                                self.func_pool.push(b);
+                            }
+                        }
+                    }
                     self.free_objs.push(i as u32);
                 }
                 Some(o) => {
@@ -550,14 +681,18 @@ impl Runtime {
         }
         for (i, m) in me.iter().enumerate() {
             if !m && self.envs[i].is_some() {
-                self.envs[i] = None;
+                if let Some(e) = self.envs[i].take() {
+                    let c = e.slots.capacity();
+                    if (1..ENV_POOL_SIZES).contains(&c) {
+                        if self.env_pool.len() < ENV_POOL_SIZES {
+                            self.env_pool.resize_with(ENV_POOL_SIZES, Vec::new);
+                        }
+                        if self.env_pool[c].len() < ENV_POOL_MAX {
+                            self.env_pool[c].push(e.slots);
+                        }
+                    }
+                }
                 self.free_envs.push(i as u32);
-            }
-        }
-        for (i, m) in ms.iter().enumerate() {
-            if !m && self.strs[i].is_some() {
-                self.strs[i] = None;
-                self.free_strs.push(i as u32);
             }
         }
         for (i, m) in mb.iter().enumerate() {
@@ -571,7 +706,61 @@ impl Runtime {
         if idle > (256 << 10) || self.regex_cache.len() > 512 {
             self.regex_cache.retain(|_, p| Rc::strong_count(p) > 1);
         }
-        self.heap_bytes = self.measure_heap();
+        // the live heap, every live rope charged the text it needs (see `flat_text`); a rope's
+        // parts are not marked and not counted
+        let measured = self.measure_heap_strs(Some(&ms));
+        if measured + self.permanent_bytes <= self.limits.max_heap_bytes {
+            // live ropes are made flat here (their parts are all still present): a rope keeps a
+            // node per `+=`, so between collections at most what was concatenated since the
+            // last one is held as nodes, and parts nothing else uses are freed now
+            for (i, m) in ms.iter().enumerate() {
+                if let (true, Some(e)) = (*m, &self.strs[i]) {
+                    if e.flat.get().is_none() && e.rope.is_some() {
+                        let _ = e.flat.set(self.flatten(e));
+                    }
+                }
+            }
+        } else {
+            // all that text does not fit under the limit: none is built (the total, over the
+            // limit, makes the caller raise the out-of-memory abort), and the live ropes keep
+            // their parts
+            let mut todo: Vec<StrId> = Vec::new();
+            for (i, m) in ms.iter().enumerate() {
+                if let (true, Some(e)) = (*m, &self.strs[i]) {
+                    if let (None, Some((l, r))) = (e.flat.get(), e.rope) {
+                        todo.push(l);
+                        todo.push(r);
+                    }
+                }
+            }
+            while let Some(s) = todo.pop() {
+                let i = s.0 as usize;
+                if s.as_atom().is_some() || ms.get(i).copied().unwrap_or(true) {
+                    continue;
+                }
+                ms[i] = true;
+                if let Some(Some(e)) = self.strs.get(i) {
+                    if let (None, Some((l, r))) = (e.flat.get(), e.rope) {
+                        todo.push(l);
+                        todo.push(r);
+                    }
+                }
+            }
+        }
+        for (i, m) in ms.iter().enumerate() {
+            if !m && self.strs[i].is_some() {
+                self.strs[i] = None;
+                self.free_strs.push(i as u32);
+            } else if let Some(e) = &mut self.strs[i] {
+                // a flat rope no longer needs its parts
+                if e.rope.is_some() && e.flat.get().is_some() {
+                    e.rope = None;
+                }
+            }
+        }
+        // flat texts were already counted as the ropes' pending text (8 bytes over per rope)
+        self.heap_bytes = measured;
+        self.flat_bytes.set(0);
         let live = self.total_heap();
         let max = self.limits.max_heap_bytes;
         self.gc_threshold = (live * 2).max(4 << 20).min(max.max(live + (1 << 20)));

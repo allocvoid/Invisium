@@ -27,6 +27,8 @@ pub enum ErrorKind {
     StepBudget,
     OutOfMemory,
     StackOverflow,
+    /// Stopped from outside through an `InterruptHandle` (see `Runtime::interrupt_handle`).
+    Interrupted,
 }
 
 #[derive(Clone, Debug)]
@@ -46,6 +48,13 @@ impl std::fmt::Display for JsError {
 }
 
 impl std::error::Error for JsError {}
+
+impl JsError {
+    /// True when the call was stopped by `InterruptHandle::interrupt`.
+    pub fn is_interrupt(&self) -> bool {
+        self.kind == ErrorKind::Interrupted
+    }
+}
 
 /// What native functions return on failure: the JS value to throw.
 #[derive(Clone, Copy, Debug)]
@@ -98,6 +107,8 @@ predef_atoms! {
     A_APPLY = "apply", A_CONSTRUCT = "construct",
     A_INDEX = "index", A_INPUT = "input", A_GROUPS = "groups", A_INDICES = "indices", A_EXEC = "exec",
     A_STACK_TRACE_LIMIT = "stackTraceLimit",
+    A_OBJECT = "object", A_BOOLEAN = "boolean", A_NUMBER = "number", A_STRING = "string", A_SYMBOL = "symbol",
+    A_BIGINT = "bigint", A_FUNCTION = "function",
 }
 
 /// Most frames a `stack` string lists.
@@ -186,7 +197,13 @@ pub struct Runtime {
     pub(crate) limits: Limits,
     pub(crate) objs: Vec<Option<Object>>,
     pub(crate) free_objs: Vec<u32>,
-    pub(crate) strs: Vec<Option<Rc<[u16]>>>,
+    pub(crate) strs: Vec<Option<crate::value::StrEntry>>,
+    /// Bytes of rope texts flattened since the last collection (flattening happens behind
+    /// `&self`; the next collection measures them for real).
+    pub(crate) flat_bytes: std::cell::Cell<usize>,
+    /// Set when a rope's text was refused because building it would pass the heap limit
+    /// (behind `&self`); delivered as the out-of-memory abort at the next safepoint.
+    pub(crate) str_oom: std::cell::Cell<bool>,
     pub(crate) free_strs: Vec<u32>,
     pub(crate) envs: Vec<Option<Env>>,
     pub(crate) free_envs: Vec<u32>,
@@ -212,12 +229,24 @@ pub struct Runtime {
     pub(crate) roots: HashMap<u32, Value>,
     pub(crate) next_root: u32,
     pub(crate) scratch: Vec<Value>,
+    /// Argument vectors reused by native calls from the interpreter.
+    pub(crate) arg_pool: Vec<Vec<Value>>,
+    /// Property storage of dead objects, reused (see `PropPool`).
+    pub(crate) prop_pool: PropPool,
+    /// Function-data boxes and environment slot vectors of dead objects, reused.
+    pub(crate) func_pool: Vec<Box<FuncData>>,
+    pub(crate) env_pool: Vec<Vec<Vec<Option<Value>>>>,
     pub(crate) native_active: bool,
     /// Registered host classes; `None` = plain class (no get/set hooks).
     pub(crate) host_classes: Vec<(&'static str, Option<HostClass>)>,
     pub(crate) host_objs: HashMap<(u32, u64), ObjId>,
     pub(crate) template_cache: HashMap<(usize, u32), (Arc<FuncCode>, ObjId)>,
-    pub(crate) global_lex: HashMap<Atom, GlobalLex>,
+    pub(crate) global_lex: HandleMap<Atom, GlobalLex>,
+    /// One bit per hash of every name ever put in `global_lex` (never cleared): a clear bit
+    /// proves a name has no global lexical binding (see `ic.rs`, global hints).
+    pub(crate) lex_bloom: [u64; 16],
+    /// Atoms of the decimal strings "0".."1023", filled on first use (`A_EMPTY` = not yet).
+    pub(crate) small_int_atoms: Vec<Atom>,
 
     pub(crate) stack: Vec<Value>,
     pub(crate) locals: Vec<Option<Value>>,
@@ -232,6 +261,9 @@ pub struct Runtime {
     /// Native stack script may use below `stack_base` (see `set_native_stack_budget`).
     pub(crate) native_stack_budget: usize,
     pub(crate) pending_abort: Option<ErrorKind>,
+    /// The iteration protocol script can see has been touched (`note_iter_key`): the array
+    /// iteration shortcuts are off for good and every step goes through `next`/`return`.
+    pub(crate) iter_dirty: bool,
     /// `new.target` visible to the currently running native constructor.
     pub(crate) native_new_target: Value,
     pub(crate) stack_overflow_error: Option<ObjId>,
@@ -261,6 +293,11 @@ pub struct Runtime {
     pub(crate) regex_cache: HashMap<(Rc<[u16]>, u8), Rc<RegexProg>>,
     /// ES module records, the resolver and pending dynamic imports.
     pub(crate) modules: crate::module::Modules,
+    /// Set from any thread by an `InterruptHandle`; read (relaxed) at every safepoint.
+    pub(crate) interrupt: Arc<std::sync::atomic::AtomicBool>,
+    /// Host hook for script's `structuredClone` (see `set_clone_host`).
+    pub(crate) clone_host: Option<Box<dyn crate::CloneHost>>,
+    pub(crate) max_clone_bytes: usize,
 }
 
 pub const NATIVE_STACK_BUDGET: usize = 640 * 1024;
@@ -297,6 +334,8 @@ impl Runtime {
             objs: Vec::new(),
             free_objs: Vec::new(),
             strs: Vec::new(),
+            flat_bytes: std::cell::Cell::new(0),
+            str_oom: std::cell::Cell::new(false),
             free_strs: Vec::new(),
             envs: Vec::new(),
             free_envs: Vec::new(),
@@ -318,11 +357,17 @@ impl Runtime {
             roots: HashMap::new(),
             next_root: 1,
             scratch: Vec::new(),
+            arg_pool: Vec::new(),
+            prop_pool: PropPool::default(),
+            func_pool: Vec::new(),
+            env_pool: Vec::new(),
             native_active: false,
             host_classes: Vec::new(),
             host_objs: HashMap::new(),
             template_cache: HashMap::new(),
-            global_lex: HashMap::new(),
+            global_lex: HandleMap::default(),
+            lex_bloom: [0; 16],
+            small_int_atoms: Vec::new(),
             stack: Vec::new(),
             locals: Vec::new(),
             frames: Vec::new(),
@@ -334,6 +379,7 @@ impl Runtime {
             stack_base: 0,
             native_stack_budget: NATIVE_STACK_BUDGET,
             pending_abort: None,
+            iter_dirty: false,
             native_new_target: Value::Undefined,
             stack_overflow_error: None,
             throw_pos: (0, 0),
@@ -352,6 +398,9 @@ impl Runtime {
             unhandled: Vec::new(),
             regex_cache: HashMap::new(),
             modules: crate::module::Modules::default(),
+            interrupt: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            clone_host: None,
+            max_clone_bytes: crate::clone_data::DEFAULT_MAX_CLONE_BYTES,
         };
         // slot 0 is a permanent dummy object returned for stale handles
         rt.objs.push(Some(Object::new(None, ObjKind::Ordinary)));
@@ -363,6 +412,8 @@ impl Runtime {
             rt.syms.push(Some(u));
         }
         crate::builtins::setup(&mut rt);
+        // (the setup itself defined `next`)
+        rt.iter_dirty = false;
         rt.heap_bytes = rt.measure_heap();
         rt.gc_threshold = (rt.heap_bytes * 2).max(4 << 20);
         rt

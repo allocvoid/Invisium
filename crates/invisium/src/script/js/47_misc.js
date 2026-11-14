@@ -3,9 +3,52 @@
 
 var HAS_BYTES = typeof Uint8Array === 'function';
 
+// What TextEncoder and TextDecoder use for their own logic, taken before any page script
+// runs (a page that patches the prototypes can neither observe nor disturb them).
+var TEXT_OWN = {
+  apply: Reflect.apply, Str: String, slice: String.prototype.slice, code: String.prototype.charCodeAt,
+  wmGet: WeakMap.prototype.get, wmSet: WeakMap.prototype.set, U8: HAS_BYTES ? Uint8Array : undefined,
+  AB: typeof ArrayBuffer === 'function' ? ArrayBuffer : undefined, isView: typeof ArrayBuffer === 'function' ? ArrayBuffer.isView : undefined,
+  TypeError: TypeError, RangeError: RangeError
+};
+// decoder -> its state (pending bytes, whether text came out yet); not reachable by the page
+var TEXT_DECODERS = new WeakMap();
+
 class TextEncoder {
   get encoding() { return 'utf-8'; }
   encode(input) { return new Uint8Array(n.encode(input === undefined ? '' : String(input))); }
+  // as many whole characters as fit; read counts UTF-16 code units
+  encodeInto(source, destination) {
+    var o = TEXT_OWN;
+    if (!(destination instanceof o.U8)) throw new o.TypeError("TextEncoder.encodeInto: Argument 2 is not a Uint8Array");
+    var s = o.Str(source), room = destination.length;
+    // every code unit is at least one byte: only the first `room` units (and the trail of
+    // a pair split there) can be written, so only those go to the native
+    if (s.length > room) {
+      var k = room;
+      var lead = k > 0 ? o.apply(o.code, s, [k - 1]) : 0;
+      if (lead >= 0xD800 && lead <= 0xDBFF) k++;
+      s = o.apply(o.slice, s, [0, k]);
+    }
+    var r = n.textEncodeInto(s, destination);
+    return { read: r[0], written: r[1] };
+  }
+}
+// Encoding standard labels of the encodings TextDecoder knows -> their names
+var TEXT_ENCODINGS = (function () {
+  var m = Object.create(null);
+  function add(name, labels) { for (var i = 0; i < labels.length; i++) m[labels[i]] = name; }
+  add('utf-8', ['utf-8', 'utf8', 'unicode-1-1-utf-8', 'unicode11utf8', 'unicode20utf8', 'x-unicode20utf8']);
+  add('utf-16le', ['utf-16le', 'utf-16', 'ucs-2', 'unicode', 'csunicode', 'iso-10646-ucs-2', 'unicodefeff']);
+  add('utf-16be', ['utf-16be', 'unicodefffe']);
+  add('windows-1252', ['windows-1252', 'latin1', 'iso-8859-1', 'iso8859-1', 'iso_8859-1', 'l1', 'ascii', 'us-ascii', 'cp1252', 'x-cp1252', 'ansi_x3.4-1968', 'cp819', 'ibm819',
+    'iso88591', 'csisolatin1', 'iso-ir-100', 'iso_8859-1:1987']);
+  return m;
+})();
+function textDecoderState(d) {
+  var s = (d !== null && (typeof d === 'object' || typeof d === 'function')) ? TEXT_OWN.apply(TEXT_OWN.wmGet, TEXT_DECODERS, [d]) : undefined;
+  if (s === undefined) throw new TEXT_OWN.TypeError('Receiver is not a TextDecoder');
+  return s;
 }
 function bytesOf(v) {
   if (v === undefined || v === null) return new Uint8Array(0);
@@ -14,13 +57,38 @@ function bytesOf(v) {
   throw new TypeError('expected an ArrayBuffer or a view on one');
 }
 class TextDecoder {
-  constructor(label) {
-    var l = label === undefined ? 'utf-8' : String(label).toLowerCase();
-    if (l !== 'utf-8' && l !== 'utf8' && l !== 'unicode-1-1-utf-8') throw new RangeError("The encoding '" + label + "' is not supported");
+  constructor(label, options) {
+    var l = label === undefined ? 'utf-8' : String(label).replace(/^[\t\n\f\r ]+|[\t\n\f\r ]+$/g, '').toLowerCase();
+    var enc = TEXT_ENCODINGS[l];
+    if (enc === undefined) throw new RangeError("The encoding '" + label + "' is not supported");
+    var o = options === undefined || options === null ? {} : options;
+    var fatal = !!o.fatal, ignoreBOM = !!o.ignoreBOM;
+    // pending: the incomplete sequence a streaming call kept; start: no text came out yet
+    TEXT_OWN.apply(TEXT_OWN.wmSet, TEXT_DECODERS, [this, { enc: enc, fatal: fatal, ignoreBOM: ignoreBOM, pending: undefined, start: true }]);
   }
-  get encoding() { return 'utf-8'; }
-  // malformed bytes become U+FFFD and a leading byte-order mark is dropped, natively
-  decode(input) { var b = bytesOf(input); return b.length ? n.decode(b, 'utf-8') : ''; }
+  get encoding() { return textDecoderState(this).enc; }
+  get fatal() { return textDecoderState(this).fatal; }
+  get ignoreBOM() { return textDecoderState(this).ignoreBOM; }
+  // the work is native: malformed input becomes U+FFFD (or a TypeError when fatal)
+  decode(input, options) {
+    var s = textDecoderState(this), o = TEXT_OWN;
+    if (input === null) input = undefined;
+    if (input !== undefined && !(input instanceof o.AB) && !o.isView(input)) throw new o.TypeError("TextDecoder.decode: Argument 1 is not an ArrayBuffer or ArrayBufferView");
+    var stream = options !== undefined && options !== null && !!options.stream;
+    var r;
+    try {
+      // a byte order mark is dropped only at the start of the text (it may come after a
+      // chunk that made none: a split mark)
+      r = n.textDecode(input, s.enc, s.fatal, stream, s.pending, s.start && !s.ignoreBOM);
+    } catch (e) {
+      s.pending = undefined; s.start = true;
+      throw e;
+    }
+    s.pending = r[1] === null ? undefined : r[1];
+    if (r[2]) s.start = false;
+    if (!stream) { s.pending = undefined; s.start = true; }
+    return r[0];
+  }
 }
 
 var crypto = {

@@ -149,14 +149,19 @@ impl Runtime {
     pub(crate) fn regex_run(&mut self, re: &Regex, text: &[u16], start: usize) -> JsResult<Option<Captures>> {
         let budget = self.limits.step_budget;
         self.steps += 1;
+        self.check_interrupt()?;
         if self.steps > budget {
             return Err(Exc::Abort(ErrorKind::StepBudget));
         }
-        let mut left = budget - self.steps;
-        let r = re.exec(text, start, &mut left);
-        self.steps = budget - left.min(budget);
+        // The matcher looks at the interrupt flag itself every few thousand steps, so a match
+        // gets the whole remaining budget in one go, is charged once, and still stops at once.
+        let avail = budget - self.steps.min(budget);
+        let mut left = avail;
+        let r = re.exec_stoppable(text, start, &mut left, &self.interrupt);
+        self.steps += avail - left.min(avail);
         match r {
             Ok(m) => Ok(m),
+            Err(ExecError::Interrupted) => Err(Exc::Abort(ErrorKind::Interrupted)),
             Err(ExecError::StepLimit) => {
                 self.steps = budget.saturating_add(1);
                 Err(Exc::Abort(ErrorKind::StepBudget))

@@ -88,7 +88,8 @@ fn builtin_iter_next(rt: &mut Runtime, this: Value, _: &[Value]) -> JsResult<Val
     if !ok {
         return Err(rt.type_error("next method called on incompatible receiver"));
     }
-    match rt.iter_step(this)? {
+    let Value::Object(o) = this else { return Err(rt.type_error("next method called on incompatible receiver")) };
+    match rt.iter_step_builtin(o)?.flatten() {
         Some(v) => Ok(rt.iter_result(v, false)),
         None => Ok(rt.iter_result(Value::Undefined, true)),
     }

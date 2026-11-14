@@ -60,6 +60,10 @@ pub(crate) struct Validator<'m> {
     budget: u64,
     /// Offset of the instruction being validated.
     pub(crate) at: usize,
+    /// Offsets (from the body's code start) of each `drop` and untyped `select` whose
+    /// operand is a `v128`, which the translator cannot tell from the bytes alone.
+    pub(crate) wide: Vec<u32>,
+    code_start: usize,
 }
 
 impl<'m> Validator<'m> {
@@ -77,7 +81,7 @@ impl<'m> Validator<'m> {
         };
         intern(&[]);
         let mut singles = HashMap::new();
-        for t in [ValType::I32, ValType::I64, ValType::F32, ValType::F64, ValType::FuncRef, ValType::ExternRef] {
+        for t in [ValType::I32, ValType::I64, ValType::F32, ValType::F64, ValType::FuncRef, ValType::ExternRef, ValType::V128] {
             singles.insert(t, intern(&[t]));
         }
         let type_ids = m.types.iter().map(|t| (intern(&t.params), intern(&t.results))).collect();
@@ -97,7 +101,15 @@ impl<'m> Validator<'m> {
             work: 0,
             budget: 0,
             at: 0,
+            wide: Vec::new(),
+            code_start: 0,
         }
+    }
+
+    /// Notes that the instruction being validated works on a `v128` operand.
+    pub(crate) fn mark_wide(&mut self) {
+        let rel = self.at.saturating_sub(self.code_start);
+        self.wide.push(u32::try_from(rel).unwrap_or(u32::MAX));
     }
 
     pub(crate) fn mismatch(&self, what: &str) -> Error {
@@ -304,6 +316,8 @@ impl<'m> Validator<'m> {
     /// operand stack height and control depth seen.
     pub(crate) fn validate(&mut self, func: u32, declared: &[(u32, ValType)], r: &mut Reader) -> Result<(u32, u32)> {
         self.at = r.offset();
+        self.code_start = r.offset();
+        self.wide.clear();
         let ty = self.m.func_types.get(func as usize).copied().unwrap_or(0);
         let (params, results) = self.type_sig(ty)?;
         self.locals.clear();

@@ -39,6 +39,8 @@ pub enum Value {
     F64(f64),
     FuncRef(Option<FuncId>),
     ExternRef(Option<u32>),
+    /// A 128-bit vector; lane 0 is in the low bits (it is first in memory).
+    V128(u128),
 }
 
 impl Value {
@@ -50,6 +52,7 @@ impl Value {
             Value::F64(_) => ValType::F64,
             Value::FuncRef(_) => ValType::FuncRef,
             Value::ExternRef(_) => ValType::ExternRef,
+            Value::V128(_) => ValType::V128,
         }
     }
 
@@ -60,8 +63,10 @@ impl Value {
 
     /// The interpreter's slot encoding: numbers by their bits, references as
     /// `0` for null and `index + 1` otherwise, so zeroed locals are the default values.
+    /// A `v128` takes two slots (see `push_slots`); here it gives its low half.
     pub(crate) fn to_bits(self) -> u64 {
         match self {
+            Value::V128(x) => x as u64,
             Value::I32(x) => u64::from(x as u32),
             Value::I64(x) => x as u64,
             Value::F32(x) => u64::from(x.to_bits()),
@@ -80,7 +85,45 @@ impl Value {
             ValType::F64 => Value::F64(f64::from_bits(bits)),
             ValType::FuncRef => Value::FuncRef(reference(bits).map(FuncId)),
             ValType::ExternRef => Value::ExternRef(reference(bits)),
+            ValType::V128 => Value::V128(u128::from(bits)),
         }
+    }
+
+    /// The bits of any value, as globals keep them.
+    pub(crate) fn to_u128(self) -> u128 {
+        match self {
+            Value::V128(x) => x,
+            other => u128::from(other.to_bits()),
+        }
+    }
+
+    pub(crate) fn from_u128(bits: u128, t: ValType) -> Value {
+        match t {
+            ValType::V128 => Value::V128(bits),
+            _ => Value::from_bits(bits as u64, t),
+        }
+    }
+
+    /// Pushes the value's slots: one, or two for a `v128` (low half first).
+    pub(crate) fn push_slots(self, s: &mut Vec<u64>) {
+        match self {
+            Value::V128(x) => {
+                s.push(x as u64);
+                s.push((x >> 64) as u64);
+            }
+            other => s.push(other.to_bits()),
+        }
+    }
+
+    /// Reads a value of type `t` from `slots` at `*i`, advancing `*i` past it.
+    pub(crate) fn from_slots(slots: &[u64], i: &mut usize, t: ValType) -> Value {
+        let at = |k: usize| slots.get(k).copied().unwrap_or(0);
+        let v = match t {
+            ValType::V128 => Value::V128(u128::from(at(*i)) | (u128::from(at(*i + 1)) << 64)),
+            _ => Value::from_bits(at(*i), t),
+        };
+        *i += t.slots() as usize;
+        v
     }
 }
 
@@ -98,9 +141,17 @@ pub enum TrapKind {
     StackExhausted,
     Interrupted,
     OutOfFuel,
-    /// A host function failed, or the embedder misused the API (wrong argument types,
-    /// an id from another store, a write to an immutable global).
+    /// A host function failed (in script: the exception it threw, rethrown).
     Host,
+    /// The embedder misused the API: wrong argument or value types, an unknown id or one
+    /// from another store, a write to an immutable global, a host function returning the
+    /// wrong types, memory bytes borrowed or resized behind the store's back (a
+    /// `TypeError` in script).
+    Misuse,
+    /// A resource limit refused an allocation: memory or table size over `Limits`, the
+    /// store-wide budget, translated code over the store's limit, out of memory
+    /// (a `RangeError` in script).
+    ResourceLimit,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

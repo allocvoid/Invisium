@@ -28,6 +28,8 @@ pub enum ConstExpr {
     I64(i64),
     F32(u32),
     F64(u64),
+    /// `v128.const`, lane 0 in the low bits.
+    V128(u128),
     RefNull(ValType),
     RefFunc(u32),
     /// `global.get` of an imported immutable global.
@@ -106,6 +108,8 @@ pub struct FuncBody {
     pub max_operand_depth: u32,
     /// Deepest block nesting, counting the function's own frame.
     pub max_control_depth: u32,
+    /// Offsets in `code` of the `drop`s and untyped `select`s on a `v128` (sorted).
+    pub(crate) wide: Vec<u32>,
 }
 
 /// A decoded and validated module.
@@ -128,6 +132,9 @@ pub struct Module {
     pub(crate) data_count: Option<u32>,
     pub(crate) datas: Vec<DataSegment>,
     pub(crate) bodies: Vec<FuncBody>,
+    /// The interpreter's code: each function translated on its first call and shared by
+    /// every instance (in any store, on any thread).
+    pub(crate) code: crate::code::CodeCache,
 }
 
 impl Module {
@@ -193,5 +200,37 @@ impl Module {
     /// Bodies of the defined functions; body `i` is function `imported_func_count() + i`.
     pub fn bodies(&self) -> &[FuncBody] {
         &self.bodies
+    }
+
+    /// An estimate of the bytes this module holds in memory: the structures it was decoded
+    /// into (types, imports and exports with their names, function bodies, segments)
+    /// counted by their capacities, plus the translated code once a store has made it.
+    /// Allocator overhead and the `Arc` headers of shared type lists are approximated, so
+    /// it is an estimate, not an exact count; it is at least the bytes of the function
+    /// bodies and data segments (custom sections are skipped by the decoder and not
+    /// counted), and costs one pass over the module's tables.
+    pub fn approx_bytes(&self) -> usize {
+        use std::mem::size_of;
+        fn cap<T>(v: &Vec<T>) -> usize {
+            v.capacity().saturating_mul(size_of::<T>())
+        }
+        let ft = |t: &FuncType| (t.params.len() + t.results.len()) * size_of::<ValType>() + 32;
+        let ext = |t: &ExternType| match t {
+            ExternType::Func(f) => ft(f),
+            _ => 0,
+        };
+        let mut n = size_of::<Module>();
+        n += cap(&self.types) + self.types.iter().map(ft).sum::<usize>();
+        n += cap(&self.imports) + self.imports.iter().map(|i| i.module.capacity() + i.name.capacity() + ext(&i.ty)).sum::<usize>();
+        n += cap(&self.exports) + self.exports.iter().map(|e| e.name.capacity() + ext(&e.ty)).sum::<usize>();
+        n += cap(&self.func_types) + cap(&self.tables) + cap(&self.globals) + cap(&self.defined_globals);
+        n += cap(&self.elems)
+            + self.elems.iter().map(|e| match &e.items {
+                ElemItems::Funcs(v) => cap(v),
+                ElemItems::Exprs(v) => cap(v),
+            }).sum::<usize>();
+        n += cap(&self.datas) + self.datas.iter().map(|d| d.bytes.capacity()).sum::<usize>();
+        n += cap(&self.bodies) + self.bodies.iter().map(|b| b.code.capacity() + cap(&b.locals) + cap(&b.wide)).sum::<usize>();
+        n.saturating_add(self.code.size_bytes())
     }
 }

@@ -2407,6 +2407,7 @@ dependencies = [
  "invisium-draw",
  "invisium-gl",
  "invisium-js",
+ "invisium-wasm",
  "memmap2",
  "woff2-patched",
 ]

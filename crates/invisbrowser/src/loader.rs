@@ -39,6 +39,9 @@ pub enum NetEvent {
     Socket { tab: u64, nav: u64, page: u32, id: u32, event: WsEvent },
     /// The navigation `nav` of a tab turned out to be a file to keep: download `id`.
     Download { tab: u64, nav: u64, id: u64, update: DownloadUpdate },
+    /// The workers of the tab's pages have said something (it waits in their pool: see
+    /// `workers.rs`); only a wake-up.
+    Workers { tab: u64, nav: u64 },
 }
 
 /// News about a download.
@@ -49,6 +52,8 @@ pub enum DownloadUpdate {
     Progress(u64),
     /// The file is complete, or the transfer failed (the partial file is gone then).
     Finished(Result<(), NetError>),
+    /// A download a page asked for never started (no file was created): why, for the user.
+    Refused(String),
 }
 
 /// Where downloads go: the user's Downloads folder, if there is one. `INVIS_DOWNLOADS` names
@@ -79,6 +84,208 @@ fn unique_path(dir: &Path, name: &str) -> PathBuf {
     let path = if free(&first) { first } else { (1..1000).map(|n| dir.join(format!("{stem} ({n}){ext}"))).find(|p| free(p)).unwrap_or(first) };
     given.push(path.clone());
     path
+}
+
+static NEXT_DOWNLOAD: AtomicU64 = AtomicU64::new(1);
+
+/// The file name a page's download is saved under: the page's suggestion (`<a download>`)
+/// made safe, else the last part of a network address, else "download" with an extension
+/// that fits the type.
+pub fn download_name(suggested: &str, url: &str, mime: &str) -> String {
+    let own = safe_file_name(suggested);
+    if !own.is_empty() {
+        return own;
+    }
+    let low = url.trim_start().to_ascii_lowercase();
+    if low.starts_with("http://") || low.starts_with("https://") {
+        if let Ok(u) = Url::parse(url) {
+            let last = u.path().rsplit('/').next().unwrap_or("");
+            let name = safe_file_name(&String::from_utf8_lossy(&invisium_net::percent_decode(last)));
+            if !name.is_empty() {
+                return name;
+            }
+        }
+    }
+    let mime = mime.split(';').next().unwrap_or("").trim().to_ascii_lowercase();
+    let ext = match mime.as_str() {
+        "text/plain" => ".txt",
+        "text/html" => ".html",
+        "text/css" => ".css",
+        "text/csv" => ".csv",
+        "text/javascript" | "application/javascript" => ".js",
+        "application/json" => ".json",
+        "application/pdf" => ".pdf",
+        "application/zip" => ".zip",
+        "image/png" => ".png",
+        "image/jpeg" => ".jpg",
+        "image/gif" => ".gif",
+        "image/webp" => ".webp",
+        "image/svg+xml" => ".svg",
+        _ => "",
+    };
+    format!("download{ext}")
+}
+
+/// A single file name that is safe to create: no directory parts, no characters Windows
+/// refuses, no invisible formatting characters, no device names, bounded length; "" if
+/// nothing usable is left. The rules are the network stack's, the same ones it applies to
+/// the names servers send.
+pub fn safe_file_name(raw: &str) -> String {
+    let last = raw.rsplit(['/', '\\']).next().unwrap_or("");
+    invisium_net::sanitize_file_name(last)
+}
+
+/// The largest file a page may hand over from bytes it made itself.
+pub const MAX_PAGE_FILE: u64 = 512 << 20;
+/// Bytes of page-made files that may wait in memory to be written, all tabs together (each
+/// tab has at most one in flight).
+pub const MAX_PAGE_FILES_PENDING: u64 = 1 << 30;
+/// The largest image of a page's own bytes (`blob:`) given to the decoder.
+const MAX_LOCAL_IMAGE: usize = 64 << 20;
+
+/// Extensions Windows runs (or opens as a program) when a file is opened.
+const PROGRAM_EXTENSIONS: &[&str] = &[
+    "exe", "scr", "com", "pif", "msi", "msp", "bat", "cmd", "ps1", "vbs", "vbe", "js", "jse", "wsf", "wsh", "hta", "lnk", "url", "cpl", "dll", "jar", "reg", "scf", "inf", "appx", "msix", "application",
+    "gadget", "chm", "msc", "wsc", "sct", "vb", "ws", "shs", "ps1xml", "psm1", "psc1", "py", "pyw", "xll", "iso", "img", "vhd", "vhdx", "diagcab", "appinstaller", "appxbundle", "msixbundle",
+    "mht", "library-ms", "search-ms", "settingcontent-ms", "docm", "xlsm", "pptm",
+];
+
+/// Is `name` a program or script by its extension (also with trailing dots or spaces)?
+pub fn is_program_name(name: &str) -> bool {
+    let t = name.trim_end_matches(['.', ' ']);
+    t.rsplit_once('.').is_some_and(|(_, ext)| PROGRAM_EXTENSIONS.iter().any(|p| ext.eq_ignore_ascii_case(p)))
+}
+
+/// The name a file whose bytes a page made (`blob:` or `data:`) is saved under: a program or
+/// script gets `.download` appended so that opening it does not run it. True if renamed.
+pub fn defuse_page_file(name: String) -> (String, bool) {
+    if is_program_name(&name) {
+        (format!("{}.download", name.trim_end_matches(['.', ' '])), true)
+    } else {
+        (name, false)
+    }
+}
+
+/// Mark a finished download as coming from the internet, as Windows expects of a browser:
+/// opening it then warns or applies the internet's rules. Nothing else (no address) is
+/// written, so no browsing history lands on disk. Errors are ignored (a disk without
+/// alternate streams, for one). Called once per download, by the code that completed the
+/// file, right after it did; a file that is no longer there is left alone (writing the
+/// stream would make an empty one).
+pub fn mark_from_internet(path: &Path) {
+    #[cfg(windows)]
+    {
+        if !path.is_file() {
+            return;
+        }
+        let mut stream = path.as_os_str().to_owned();
+        stream.push(":Zone.Identifier");
+        let _ = std::fs::write(PathBuf::from(stream), b"[ZoneTransfer]\r\nZoneId=3\r\n");
+    }
+    #[cfg(not(windows))]
+    let _ = path;
+}
+
+/// Write a page's download (`<a download>` of a `blob:` address) into `dir` under `name`, or
+/// `name (1)` and so on if that is taken, and mark it as from the internet. Never overwrites
+/// a file.
+pub fn write_download(dir: &Path, name: &str, bytes: &[u8]) -> std::io::Result<PathBuf> {
+    use std::io::Write;
+    let path = unique_path(dir, name);
+    let mut f = std::fs::OpenOptions::new().write(true).create_new(true).open(&path)?;
+    if let Err(e) = f.write_all(bytes).and_then(|_| f.flush()) {
+        drop(f);
+        let _ = std::fs::remove_file(&path);
+        return Err(e);
+    }
+    drop(f);
+    mark_from_internet(&path);
+    Ok(path)
+}
+
+/// Save bytes a page handed over as a download, off the UI thread; the news arrives as
+/// `NetEvent::Download` (tab 0: no tab's navigation ends because of it): `Started`,
+/// `Progress`, `Finished` once the file exists, or `Refused` if it could not be written.
+/// Returns the download's id, or `None` if there is no Downloads folder.
+pub fn save_download(sink: &Sink, name: String, bytes: Vec<u8>) -> Option<u64> {
+    let dir = downloads_dir()?;
+    let sink = sink.clone();
+    let id = NEXT_DOWNLOAD.fetch_add(1, Ordering::SeqCst);
+    std::thread::spawn(move || {
+        let total = bytes.len() as u64;
+        match write_download(&dir, &name, &bytes) {
+            Ok(path) => {
+                let name = path.file_name().map_or_else(|| name.clone(), |n| n.to_string_lossy().into_owned());
+                sink(NetEvent::Download { tab: 0, nav: 0, id, update: DownloadUpdate::Started { name, path, total: Some(total) } });
+                sink(NetEvent::Download { tab: 0, nav: 0, id, update: DownloadUpdate::Progress(total) });
+                sink(NetEvent::Download { tab: 0, nav: 0, id, update: DownloadUpdate::Finished(Ok(())) });
+            }
+            Err(e) => sink(NetEvent::Download { tab: 0, nav: 0, id, update: DownloadUpdate::Refused(format!("Download of {name} failed: could not write the file ({e})")) }),
+        }
+    });
+    Some(id)
+}
+
+/// The file a network download is written to, once the response says where; when the
+/// transfer completes it is marked as from the internet there and then (`mark_from_internet`).
+type FilePath = Arc<std::sync::Mutex<Option<PathBuf>>>;
+
+fn mark_finished(file: &FilePath, ok: bool) {
+    if ok {
+        if let Some(p) = file.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
+            mark_from_internet(p);
+        }
+    }
+}
+
+/// Fetch `url` (a `data:` address, or one of the asking page's own origin) straight into a
+/// file in the Downloads folder, whatever the response says it is, named `name` (already
+/// safe; "" = the network stack's suggestion). `page_made`: the page wrote the bytes itself
+/// (a `data:` address), so a program's name is defused and the size is bounded. Returns
+/// the download's id and the request, or `None` if there is no Downloads folder. A failed or
+/// refused request is no download: it is reported as `Refused`.
+pub fn fetch_download(net: &NetService, sink: &Sink, url: Url, referrer: Option<Url>, name: String, page_made: bool) -> Option<(u64, RequestHandle)> {
+    let dir = downloads_dir()?;
+    let id = NEXT_DOWNLOAD.fetch_add(1, Ordering::SeqCst);
+    let mut req = Request::get(url, ResourceKind::Document);
+    req.referrer = referrer;
+    let started = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let status = Arc::new(std::sync::atomic::AtomicU32::new(0));
+    let file: FilePath = Arc::default();
+    let (on_start, on_progress, on_done, began, seen, file_done) = (sink.clone(), sink.clone(), sink.clone(), started.clone(), status.clone(), file.clone());
+    let handle = net.fetch_with(
+        req,
+        move |head: &ResponseHead| {
+            seen.store(head.status as u32, Ordering::SeqCst);
+            let too_big = page_made && head.length.is_some_and(|n| n > MAX_PAGE_FILE);
+            if !(200..300).contains(&head.status) || too_big {
+                return BodyTarget::Memory;
+            }
+            let base = safe_file_name(if name.is_empty() { &head.filename } else { &name });
+            let base = if base.is_empty() { "download".to_string() } else { base };
+            let base = if page_made { defuse_page_file(base).0 } else { base };
+            let path = unique_path(&dir, &base);
+            let shown = path.file_name().map_or_else(|| base.clone(), |n| n.to_string_lossy().into_owned());
+            began.store(true, Ordering::SeqCst);
+            *file.lock().unwrap_or_else(|e| e.into_inner()) = Some(path.clone());
+            on_start(NetEvent::Download { tab: 0, nav: 0, id, update: DownloadUpdate::Started { name: shown, path: path.clone(), total: head.length } });
+            BodyTarget::File { path, progress: Box::new(move |n| on_progress(NetEvent::Download { tab: 0, nav: 0, id, update: DownloadUpdate::Progress(n) })) }
+        },
+        move |result| {
+            let update = if started.load(Ordering::SeqCst) {
+                mark_finished(&file_done, result.is_ok());
+                DownloadUpdate::Finished(result.map(|_| ()))
+            } else {
+                match (result, status.load(Ordering::SeqCst)) {
+                    (Ok(_), s) if (200..300).contains(&s) => DownloadUpdate::Refused("Download failed: the file is larger than a page may make (512 MiB)".into()),
+                    (Ok(_), s) => DownloadUpdate::Refused(format!("Download failed: the server answered {s}")),
+                    (Err(_), _) => DownloadUpdate::Refused("Download failed: the file could not be fetched".into()),
+                }
+            };
+            on_done(NetEvent::Download { tab: 0, nav: 0, id, update });
+        },
+    );
+    Some((id, handle))
 }
 
 /// Types a tab shows itself (see `document_html`); anything else is a file to keep.
@@ -181,6 +388,14 @@ pub fn page_may_open(from: &str, to: &str) -> bool {
     !is_internal(to) || is_internal(from)
 }
 
+/// Is this a `blob:` address? Those name bytes inside a page, never anything on the network;
+/// the engine answers them itself and refuses to navigate to them, and the browser refuses
+/// them too, wherever an address would otherwise be fetched.
+pub fn is_object_address(url: &str) -> bool {
+    let t = url.trim_start_matches(|c: char| c.is_whitespace() || c.is_control());
+    t.as_bytes().get(..5).is_some_and(|b| b.eq_ignore_ascii_case(b"blob:"))
+}
+
 /// Value of a query parameter, form-decoded.
 pub fn query_param(url: &str, key: &str) -> Option<String> {
     let query = url.split_once('?')?.1.split('#').next()?;
@@ -201,7 +416,8 @@ pub type FormBody = (Vec<u8>, Option<String>);
 /// a tab shows (an attachment, an archive, a PDF, ...) is written to the Downloads folder
 /// instead and reported as `NetEvent::Download`; the tab then never gets a `Document`.
 pub fn fetch_document(net: &NetService, sink: &Sink, tab: u64, nav: u64, url: Url, body: Option<FormBody>, referrer: Option<Url>, downloads: bool) -> RequestHandle {
-    static NEXT_DOWNLOAD: AtomicU64 = AtomicU64::new(1);
+    // `Browser::navigate` refuses object addresses before this, and the network stack's
+    // policy blocks any scheme but http(s) and data
     let mut req = Request::get(url, ResourceKind::Document);
     if let Some((b, content_type)) = body {
         req.method = Method::Post;
@@ -211,7 +427,8 @@ pub fn fetch_document(net: &NetService, sink: &Sink, tab: u64, nav: u64, url: Ur
     req.referrer = referrer;
     // 0 until the response has become a download, then that download's id
     let became = Arc::new(AtomicU64::new(0));
-    let (on_start, on_progress, on_done, became_done) = (sink.clone(), sink.clone(), sink.clone(), became.clone());
+    let file: FilePath = Arc::default();
+    let (on_start, on_progress, on_done, became_done, file_done) = (sink.clone(), sink.clone(), sink.clone(), became.clone(), file.clone());
     net.fetch_with(
         req,
         move |head: &ResponseHead| {
@@ -221,34 +438,69 @@ pub fn fetch_document(net: &NetService, sink: &Sink, tab: u64, nav: u64, url: Ur
             let name = path.file_name().map_or_else(|| head.filename.clone(), |n| n.to_string_lossy().into_owned());
             let id = NEXT_DOWNLOAD.fetch_add(1, Ordering::SeqCst);
             became.store(id, Ordering::SeqCst);
+            *file.lock().unwrap_or_else(|e| e.into_inner()) = Some(path.clone());
             on_start(NetEvent::Download { tab, nav, id, update: DownloadUpdate::Started { name, path: path.clone(), total: head.length } });
             BodyTarget::File { path, progress: Box::new(move |n| on_progress(NetEvent::Download { tab, nav, id, update: DownloadUpdate::Progress(n) })) }
         },
         move |result| match became_done.load(Ordering::SeqCst) {
             0 => on_done(NetEvent::Document { tab, nav, result }),
-            id => on_done(NetEvent::Download { tab, nav, id, update: DownloadUpdate::Finished(result.map(|_| ())) }),
+            id => {
+                mark_finished(&file_done, result.is_ok());
+                on_done(NetEvent::Download { tab, nav, id, update: DownloadUpdate::Finished(result.map(|_| ())) })
+            }
         },
     )
 }
 
+/// A decoded image is on the GPU as `id`: tell the page (its elements then hear `load`). The
+/// pixels of an image the page made itself (`blob:`, `data:`) stay with the page too, for
+/// `drawImage`; the page keeps no other origin's pixels.
+pub fn image_arrived(page: &mut Page, url: &str, img: DecodedImage, id: invisium::draw::ImageId) {
+    let paint = invisium::paint::PaintImage { id, width: img.orig_w as f32, height: img.orig_h as f32 };
+    if is_own_image(url) {
+        page.image_pixels(url, img.width, img.height, img.rgba);
+    }
+    page.image_ready(url, paint);
+}
+
+/// An image of bytes the page made itself (`blob:`, `data:`): its pixels stay with the page.
+pub fn is_own_image(url: &str) -> bool {
+    is_object_address(url) || url.as_bytes().get(..5).is_some_and(|b| b.eq_ignore_ascii_case(b"data:"))
+}
+
+/// The pixels of an inline SVG element's markup at `pw` x `ph`, or `None` if it cannot be drawn.
 #[cfg(feature = "images")]
+pub fn rasterize_svg(src: &str, pw: u32, ph: u32, color: invisium::draw::Rgba) -> Option<Vec<u8>> {
+    invisium_gfx::svg::rasterize(src, pw, ph, color)
+}
+
+#[cfg(not(feature = "images"))]
+pub fn rasterize_svg(_src: &str, _pw: u32, _ph: u32, _color: invisium::draw::Rgba) -> Option<Vec<u8>> {
+    None
+}
+
 fn decode_image(resp: &Response) -> Result<DecodedImage, NetError> {
+    decode_image_bytes(&resp.body, &resp.mime)
+}
+
+#[cfg(feature = "images")]
+pub fn decode_image_bytes(body: &[u8], mime: &str) -> Result<DecodedImage, NetError> {
     use invisium_gfx::{draw::Rgba, images, svg};
-    let is_svg = resp.mime == "image/svg+xml" || resp.body.iter().take(256).collect::<Vec<_>>().windows(4).any(|w| w == [&b'<', &b's', &b'v', &b'g']);
+    let is_svg = mime == "image/svg+xml" || body.iter().take(256).collect::<Vec<_>>().windows(4).any(|w| w == [&b'<', &b's', &b'v', &b'g']);
     if is_svg {
-        let src = String::from_utf8_lossy(&resp.body);
+        let src = String::from_utf8_lossy(body);
         let (w, h) = svg::intrinsic_size(&src).unwrap_or((300.0, 150.0));
         let k = (1024.0 / w.max(h)).min(2.0).max(0.01);
         let (pw, ph) = ((w * k).round().max(1.0) as u32, (h * k).round().max(1.0) as u32);
         let rgba = svg::rasterize(&src, pw, ph, Rgba::BLACK).ok_or_else(|| NetError::Protocol("unsupported SVG".into()))?;
         return Ok(DecodedImage { width: pw, height: ph, rgba, orig_w: w.round().max(1.0) as u32, orig_h: h.round().max(1.0) as u32 });
     }
-    let d = images::decode(&resp.body, 2048, 2048, 40_000_000).map_err(NetError::Protocol)?;
+    let d = images::decode(body, 2048, 2048, 40_000_000).map_err(NetError::Protocol)?;
     Ok(DecodedImage { width: d.width, height: d.height, rgba: d.rgba, orig_w: d.orig_width, orig_h: d.orig_height })
 }
 
 #[cfg(not(feature = "images"))]
-fn decode_image(_resp: &Response) -> Result<DecodedImage, NetError> {
+pub fn decode_image_bytes(_body: &[u8], _mime: &str) -> Result<DecodedImage, NetError> {
     Err(NetError::Protocol("image support is not built in".into()))
 }
 
@@ -320,19 +572,38 @@ fn fetch_for(net: &NetService, sink: &Sink, tab: u64, nav: u64, page: &mut Page,
     // Who asks: the tab's document decides partitioning and what counts as third party; a
     // framed document is named as the initiator, so origin checks are made against it.
     // Internal pages (invis://) are not a web origin: their requests carry none of this.
+    let asker = doc.as_ref().map(|d| Asker {
+        referrer: Some(d.clone()),
+        top_level: top.cloned().unwrap_or_else(|| d.clone()),
+        initiator: framed.then(|| d.clone()),
+        top_local,
+        // only what the network stack said about this very document
+        initiator_local: framed && doc_local,
+        opaque: false,
+    });
     let stamp = |req: &mut Request| -> bool {
-        let Some(d) = doc.as_ref() else { return false };
-        req.referrer = Some(d.clone());
-        req.top_level = Some(top.cloned().unwrap_or_else(|| d.clone()));
-        req.top_local = top_local;
-        if framed {
-            req.initiator = Some(d.clone());
-            // only what the network stack said about this very document
-            req.initiator_local = doc_local;
-        }
+        let Some(a) = asker.as_ref() else { return false };
+        a.stamp(req);
         true
     };
     for r in page.take_requests() {
+        // an image the page resolved itself (a `blob:` address): only decoded, never fetched,
+        // and off the UI thread like any other image. The page hands out only a few at a
+        // time; the bytes are copied for the decoder only now that it starts.
+        if let Some(local) = r.local {
+            // (the engine already holds larger ones back; checked before anything is copied)
+            if local.bytes().len() > MAX_LOCAL_IMAGE {
+                drop(local);
+                page.image_failed(&r.url);
+                continue;
+            }
+            let (bytes, mime) = (local.bytes().to_vec(), local.mime().to_string());
+            drop(local);
+            let sink = sink.clone();
+            let u = r.url;
+            std::thread::spawn(move || sink(NetEvent::Image { tab, nav, page: pid, url: u, result: decode_image_bytes(&bytes, &mime) }));
+            continue;
+        }
         let Ok(url) = Url::parse(&r.url) else {
             page.resource_failed(r.id);
             continue;
@@ -390,34 +661,12 @@ fn fetch_for(net: &NetService, sink: &Sink, tab: u64, nav: u64, page: &mut Page,
     // requests made by the page's scripts: always sent as script requests, so the network
     // stack applies the cross-origin rules; a script request never goes out as a plain fetch
     for f in page.take_fetches() {
-        let Ok(url) = Url::parse(&f.url) else {
-            page.fetch_done(f.id, None);
+        let id = f.id;
+        let Some(req) = asker.as_ref().and_then(|a| script_request(f, a)) else {
+            page.fetch_done(id, None);
             continue;
-        };
-        let mut req = Request::get(url, ResourceKind::Xhr);
-        if !stamp(&mut req) {
-            page.fetch_done(f.id, None);
-            continue;
-        }
-        req.method = match f.method.as_str() {
-            "POST" => Method::Post,
-            "HEAD" => Method::Head,
-            "PUT" => Method::Put,
-            "DELETE" => Method::Delete,
-            "PATCH" => Method::Patch,
-            "OPTIONS" => Method::Options,
-            _ => Method::Get,
-        };
-        req.headers = f.headers;
-        req.body = f.body;
-        req.mode = if f.same_origin { FetchMode::SameOrigin } else { FetchMode::Cors };
-        req.credentials = match f.credentials {
-            0 => Credentials::Omit,
-            2 => Credentials::Include,
-            _ => Credentials::SameOrigin,
         };
         let sink = sink.clone();
-        let id = f.id;
         handles.push(net.fetch(req, move |result| sink(NetEvent::Fetch { tab, nav, page: pid, id, result })));
     }
     // the WebSockets the page's scripts opened: the network stack decides whether each may
@@ -430,17 +679,9 @@ fn fetch_for(net: &NetService, sink: &Sink, tab: u64, nav: u64, page: &mut Page,
             break;
         }
         for s in asked {
-            let (Ok(url), Some(d)) = (Url::parse(&s.url), doc.as_ref()) else {
+            let Some(req) = asker.as_ref().and_then(|a| socket_request(&s, a)) else {
                 page.socket_event(s.id, SocketEvent::Closed { code: 1006, reason: String::new(), clean: false });
                 continue;
-            };
-            let req = WsRequest {
-                url,
-                protocols: s.protocols,
-                top_level: top.cloned().unwrap_or_else(|| d.clone()),
-                initiator: framed.then(|| d.clone()),
-                top_local,
-                initiator_local: framed && doc_local,
             };
             let sink = sink.clone();
             let id = s.id;
@@ -448,6 +689,78 @@ fn fetch_for(net: &NetService, sink: &Sink, tab: u64, nav: u64, page: &mut Page,
             page.socket_opened(id, Box::new(Wire(handle)));
         }
     }
+}
+
+/// Who makes a script's request, as the network stack is told. A page's own requests and its
+/// workers' requests are both stamped here, so they follow one policy.
+#[derive(Clone, Debug)]
+pub struct Asker {
+    pub referrer: Option<Url>,
+    /// The tab's document: partitioning and what counts as third party.
+    pub top_level: Url,
+    /// The document or worker that asks, when it is not the tab's document: origin checks
+    /// (CORS, `Origin`) are made against it. A `data:` address here is the opaque origin.
+    pub initiator: Option<Url>,
+    pub top_local: bool,
+    /// What the network stack said about the initiator's own document, nothing else.
+    pub initiator_local: bool,
+    /// The asker's origin is opaque ("null"): no cookies, whatever the script asked for.
+    pub opaque: bool,
+}
+
+impl Asker {
+    pub fn stamp(&self, req: &mut Request) {
+        req.referrer = self.referrer.clone();
+        req.top_level = Some(self.top_level.clone());
+        req.top_local = self.top_local;
+        req.initiator = self.initiator.clone();
+        req.initiator_local = self.initiator.is_some() && self.initiator_local;
+    }
+}
+
+/// The network request for a script's `fetch` / `XMLHttpRequest`: always a script request,
+/// so the network stack applies the cross-origin rules. `None` if the address is not valid.
+pub fn script_request(f: invisium::page::ScriptFetch, asker: &Asker) -> Option<Request> {
+    let url = Url::parse(&f.url).ok()?;
+    let mut req = Request::get(url, ResourceKind::Xhr);
+    asker.stamp(&mut req);
+    req.method = match f.method.as_str() {
+        "POST" => Method::Post,
+        "HEAD" => Method::Head,
+        "PUT" => Method::Put,
+        "DELETE" => Method::Delete,
+        "PATCH" => Method::Patch,
+        "OPTIONS" => Method::Options,
+        _ => Method::Get,
+    };
+    req.headers = f.headers;
+    req.body = f.body;
+    req.mode = if f.same_origin { FetchMode::SameOrigin } else { FetchMode::Cors };
+    req.credentials = match f.credentials {
+        _ if asker.opaque => Credentials::Omit,
+        0 => Credentials::Omit,
+        2 => Credentials::Include,
+        _ => Credentials::SameOrigin,
+    };
+    Some(req)
+}
+
+/// The network request for a script's `WebSocket`; the network stack decides whether it may
+/// connect. `None` if the address is not valid.
+pub fn socket_request(s: &invisium::page::SocketRequest, asker: &Asker) -> Option<WsRequest> {
+    Some(WsRequest {
+        url: Url::parse(&s.url).ok()?,
+        protocols: s.protocols.clone(),
+        top_level: asker.top_level.clone(),
+        initiator: asker.initiator.clone(),
+        top_local: asker.top_local,
+        initiator_local: asker.initiator.is_some() && asker.initiator_local,
+    })
+}
+
+/// A script's end of a WebSocket.
+pub fn page_socket(handle: WsHandle) -> Box<dyn PageSocket> {
+    Box::new(Wire(handle))
 }
 
 /// What script gets to see of a response: nothing at all if the request failed or was refused.
@@ -603,6 +916,21 @@ mod tests {
     }
 }
 
+/// The one temporary folder this test process saves downloads in (`INVIS_DOWNLOADS`, set once
+/// for every test: never the user's real Downloads folder). Tests use names of their own in it.
+#[cfg(test)]
+pub(crate) fn test_downloads() -> PathBuf {
+    static DIR: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
+    DIR.get_or_init(|| {
+        let dir = std::env::temp_dir().join(format!("invis-downloads-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::env::set_var("INVIS_DOWNLOADS", &dir);
+        dir
+    })
+    .clone()
+}
+
 #[cfg(test)]
 mod download_tests {
     use super::*;
@@ -624,6 +952,236 @@ mod download_tests {
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
+    /// A page with scripting, laid out, its first scripts run.
+    fn page_of(html: &str) -> (Page, std::rc::Rc<std::cell::RefCell<invisium::text::FontSystem>>) {
+        let cfg = invisium::page::PageConfig { scripting: true, ..Default::default() };
+        let mut page = Page::new("https://example.test/dir/page", html, url_join(), (400.0, 300.0), cfg);
+        let fonts = std::rc::Rc::new(std::cell::RefCell::new(invisium::text::FontSystem::new()));
+        page.set_fonts(fonts.clone());
+        page.update(&mut fonts.borrow_mut());
+        for t in 0..4 {
+            page.pump(t as f64);
+        }
+        page.update(&mut fonts.borrow_mut());
+        (page, fonts)
+    }
+
+    /// An RGBA PNG of `w` x `h` pixels: one stored (uncompressed) deflate block.
+    fn tiny_png(w: u32, h: u32) -> Vec<u8> {
+        fn crc(data: &[u8]) -> u32 {
+            let mut c = 0xffff_ffffu32;
+            for &b in data {
+                c ^= b as u32;
+                for _ in 0..8 {
+                    c = if c & 1 != 0 { 0xedb8_8320 ^ (c >> 1) } else { c >> 1 };
+                }
+            }
+            !c
+        }
+        fn chunk(out: &mut Vec<u8>, kind: &[u8], data: &[u8]) {
+            out.extend_from_slice(&(data.len() as u32).to_be_bytes());
+            let mut typed = kind.to_vec();
+            typed.extend_from_slice(data);
+            out.extend_from_slice(&typed);
+            out.extend_from_slice(&crc(&typed).to_be_bytes());
+        }
+        let mut raw = Vec::new();
+        for y in 0..h {
+            raw.push(0); // no filter
+            for x in 0..w {
+                raw.extend_from_slice(&[(x * 80) as u8, (y * 120) as u8, 200, 255]);
+            }
+        }
+        let (mut a, mut b) = (1u32, 0u32);
+        for &x in &raw {
+            a = (a + x as u32) % 65521;
+            b = (b + a) % 65521;
+        }
+        let mut z = vec![0x78, 0x01, 0x01];
+        z.extend_from_slice(&(raw.len() as u16).to_le_bytes());
+        z.extend_from_slice(&(!(raw.len() as u16)).to_le_bytes());
+        z.extend_from_slice(&raw);
+        z.extend_from_slice(&((b << 16) | a).to_be_bytes());
+        let mut out = vec![0x89, b'P', b'N', b'G', 0x0d, 0x0a, 0x1a, 0x0a];
+        let mut ihdr = Vec::new();
+        ihdr.extend_from_slice(&w.to_be_bytes());
+        ihdr.extend_from_slice(&h.to_be_bytes());
+        ihdr.extend_from_slice(&[8, 6, 0, 0, 0]);
+        chunk(&mut out, b"IHDR", &ihdr);
+        chunk(&mut out, b"IDAT", &z);
+        chunk(&mut out, b"IEND", &[]);
+        out
+    }
+
+    #[test]
+    fn an_image_from_a_blob_address_gets_its_natural_size_without_the_network() {
+        let png = tiny_png(3, 2);
+        let list = png.iter().map(|b| b.to_string()).collect::<Vec<_>>().join(",");
+        let html = format!(
+            "<body style='margin:0'><canvas id=c width=3 height=2></canvas><script>var img = document.createElement('img'); img.id = 'i';
+            var ctx = document.getElementById('c').getContext('2d');
+            img.onload = function () {{
+                ctx.drawImage(img, 0, 0);
+                console.log('loaded ' + img.naturalWidth + 'x' + img.naturalHeight + ' ' + Array.from(ctx.getImageData(0, 0, 2, 1).data).join(','));
+            }};
+            img.src = URL.createObjectURL(new Blob([new Uint8Array([{list}])], {{ type: 'image/png' }}));
+            URL.revokeObjectURL(img.src);
+            document.body.appendChild(img);</script>"
+        );
+        let (mut page, fonts) = page_of(&html);
+        let reqs = page.take_requests();
+        assert_eq!(reqs.len(), 1);
+        let r = &reqs[0];
+        assert!(r.url.starts_with("blob:https://example.test/") && r.kind == ResKind::Image);
+        let local = r.local.as_ref().expect("the page resolved the address itself");
+        let (bytes, mime) = (local.bytes().to_vec(), local.mime().to_string());
+        assert_eq!((bytes.as_slice(), mime.as_str()), (png.as_slice(), "image/png"));
+        let img = decode_image_bytes(&bytes, &mime).expect("a valid PNG");
+        assert_eq!((img.orig_w, img.orig_h), (3, 2));
+        image_arrived(&mut page, &r.url, img, 1);
+        page.pump(10.0);
+        page.update(&mut fonts.borrow_mut());
+        let b = page.layout().box_for_node(page.document().element_by_id("i"));
+        let bx = &page.layout().boxes[b as usize];
+        assert_eq!((bx.w, bx.h), (3.0, 2.0));
+        // `load` came as a task, and the image drew on a canvas
+        let log: Vec<String> = page.take_console().into_iter().map(|m| m.text).collect();
+        assert!(log.iter().any(|l| l == "loaded 3x2 0,0,200,255,80,0,200,255"), "{log:?}");
+    }
+
+    #[test]
+    fn a_blob_download_is_saved_with_a_safe_name_and_its_exact_bytes() {
+        // never the user's real Downloads folder
+        let dir = test_downloads();
+        let (mut page, _fonts) = page_of(
+            r#"<style>body { margin: 0 } button { display: block; height: 40px }</style><button id=go>save</button><script>
+            var bytes = new Uint8Array(300);
+            for (var i = 0; i < bytes.length; i++) bytes[i] = (i * 7) & 255;
+            var url = URL.createObjectURL(new Blob([bytes], { type: 'application/octet-stream' }));
+            var names = ['..\\..\\x.bin', 'report' + String.fromCharCode(0x202E) + 'fdp.exe'];
+            document.getElementById('go').onclick = function () {
+                var a = document.createElement('a');
+                a.href = url;
+                a.download = names.shift();
+                a.click();
+            };
+            </script>"#,
+        );
+        let (url, name, bytes, mime) = match page.click(10.0, 10.0, false) {
+            invisium::page::PageAction::Download { url, name, bytes: Some(b), mime } => (url, name, b, mime),
+            other => panic!("expected a blob download, got {other:?}"),
+        };
+        let want: Vec<u8> = (0..300u32).map(|i| ((i * 7) & 255) as u8).collect();
+        assert_eq!(&*bytes, &want[..]);
+        let name = download_name(&name, &url, &mime);
+        assert_eq!(name, "x.bin");
+        // the application's path: written off the UI thread, reported as a download
+        let (tx, rx) = std::sync::mpsc::channel::<NetEvent>();
+        let tx = std::sync::Mutex::new(tx);
+        let sink: Sink = Arc::new(move |ev| {
+            let _ = tx.lock().unwrap().send(ev);
+        });
+        assert!(save_download(&sink, name.clone(), bytes.to_vec()).is_some());
+        let wait = |want_name: &str| {
+            let mut saved = None;
+            while let Ok(ev) = rx.recv_timeout(std::time::Duration::from_secs(10)) {
+                match ev {
+                    NetEvent::Download { tab: 0, update: DownloadUpdate::Started { name, path, total }, .. } => {
+                        assert_eq!((name.as_str(), total), (want_name, Some(300)));
+                        saved = Some(path);
+                    }
+                    NetEvent::Download { update: DownloadUpdate::Finished(r), .. } => {
+                        assert!(r.is_ok());
+                        break;
+                    }
+                    NetEvent::Download { update: DownloadUpdate::Refused(why), .. } => panic!("refused: {why}"),
+                    _ => {}
+                }
+            }
+            saved.expect("the download started")
+        };
+        let path = wait("x.bin");
+        assert_eq!(path, dir.join("x.bin"));
+        assert_eq!(std::fs::read(&path).unwrap(), want);
+        #[cfg(windows)]
+        assert_eq!(std::fs::read_to_string(dir.join("x.bin:Zone.Identifier")).unwrap(), "[ZoneTransfer]\r\nZoneId=3\r\n");
+        // a second one never overwrites the first
+        assert_eq!(write_download(&dir, &name, b"two").unwrap(), dir.join("x (1).bin"));
+        assert_eq!(std::fs::read(&path).unwrap(), want);
+        // a program under a name that hides its extension: made visible and defused
+        page.update(&mut _fonts.borrow_mut());
+        let (url, name, bytes, mime) = match page.click(10.0, 10.0, false) {
+            invisium::page::PageAction::Download { url, name, bytes: Some(b), mime } => (url, name, b, mime),
+            other => panic!("expected a blob download, got {other:?}"),
+        };
+        let (name, defused) = defuse_page_file(download_name(&name, &url, &mime));
+        assert_eq!((name.as_str(), defused), ("report_fdp.exe.download", true));
+        assert!(save_download(&sink, name, bytes.to_vec()).is_some());
+        let path = wait("report_fdp.exe.download");
+        assert_eq!(std::fs::read(&path).unwrap(), want);
+        #[cfg(windows)]
+        assert!(std::fs::read_to_string(dir.join("report_fdp.exe.download:Zone.Identifier")).unwrap().contains("ZoneId=3"));
+        for f in ["x.bin", "x (1).bin", "report_fdp.exe.download"] {
+            let _ = std::fs::remove_file(dir.join(f));
+        }
+    }
+
+    #[test]
+    fn a_file_that_is_gone_is_not_made_again_by_its_mark() {
+        let dir = test_downloads();
+        let moved = dir.join("moved-away.bin");
+        mark_from_internet(&moved);
+        assert!(!moved.exists(), "marking recreated a file the user moved");
+    }
+
+    #[test]
+    fn program_files_a_page_makes_are_defused_and_object_addresses_never_navigate() {
+        for program in [
+            "setup.exe", "a.EXE", "x.js", "y.Ps1", "z.lnk", "w.exe. . ", "v.msix", "u.application", "t.chm", "s.msc", "r.PY", "q.pyw", "p.iso", "o.vhdx", "n.library-ms", "m.search-ms",
+            "l.settingcontent-ms", "k.docm", "j.XLSM", "i.pptm", "h.appinstaller", "g.msixbundle", "f.psm1", "e.ps1xml", "d.mht", "c.xll", "b.ws", "a.vb", "z.sct", "y.wsc", "x.shs", "w.diagcab",
+        ] {
+            assert!(is_program_name(program), "{program}");
+        }
+        for plain in ["report.pdf", "photo.png", "noext", "exe", "archive.zip", "a.exe.txt"] {
+            assert!(!is_program_name(plain), "{plain}");
+        }
+        assert_eq!(defuse_page_file("w.exe. .".into()), ("w.exe.download".to_string(), true));
+        assert_eq!(defuse_page_file("notes.txt".into()), ("notes.txt".to_string(), false));
+        for blob in ["blob:https://example.test/x", " BLOB:null/y", "\u{0}blob:x"] {
+            assert!(is_object_address(blob), "{blob:?}");
+        }
+        for other in ["https://example.test/blob:x", "data:,blob:", "blo", "é"] {
+            assert!(!is_object_address(other), "{other:?}");
+        }
+    }
+
+    #[test]
+    fn hostile_download_names_are_made_safe() {
+        let blob = "blob:https://example.test/00000000-0000-4000-8000-000000000000";
+        assert_eq!(download_name("..\\..\\x", blob, ""), "x");
+        assert_eq!(download_name("../../etc/passwd", blob, ""), "passwd");
+        assert_eq!(download_name("C:\\Windows\\evil.dll", blob, ""), "evil.dll");
+        assert_eq!(download_name("CON", blob, ""), "_CON");
+        assert_eq!(download_name("nul.txt", blob, ""), "_nul.txt");
+        assert_eq!(download_name("lpt1", blob, ""), "_lpt1");
+        assert_eq!(download_name("a<b>c:d|e?.txt", blob, ""), "a_b_c_d_e_.txt");
+        assert_eq!(download_name(" ..hidden.. ", blob, ""), "hidden");
+        let long = download_name(&format!("{}.pdf", "a".repeat(5000)), blob, "");
+        assert!(long.len() <= 150 && long.ends_with(".pdf"), "{long}");
+        let wide = download_name(&"é".repeat(5000), blob, "");
+        assert!(!wide.is_empty() && wide.len() <= 150);
+        // nothing usable: a name from the address or the type
+        assert_eq!(download_name("", blob, "text/plain;charset=utf-8"), "download.txt");
+        assert_eq!(download_name("...", "data:image/png;base64,AAAA", "image/png"), "download.png");
+        assert_eq!(download_name("", "https://example.test/files/report%20v2.pdf", ""), "report v2.pdf");
+        assert_eq!(download_name("", "https://example.test/", ""), "download");
+        // invisible formatting is made visible before extensions and device names are judged
+        assert_eq!(download_name("report\u{202E}fdp.exe", blob, ""), "report_fdp.exe");
+        assert_eq!(download_name("a\u{2066}b\u{2069}\u{200B}\u{200F}\u{2060}\u{2064}\u{FEFF}\u{00AD}\u{061C}\u{2028}\u{2029}.txt", blob, ""), "a_b__________.txt");
+        assert_eq!(download_name("CON\u{200B}", blob, ""), "CON_");
+        assert_eq!(download_name("\u{202E}", blob, "text/plain"), "_");
+    }
+
     #[test]
     fn only_what_a_tab_cannot_show_is_kept_as_a_file() {
         for shown in ["", "text/html", "application/xhtml+xml", "image/png", "text/plain", "application/json", "image/svg+xml", "text/javascript"] {
@@ -632,5 +1190,32 @@ mod download_tests {
         for kept in ["application/pdf", "application/zip", "application/octet-stream", "video/mp4", "audio/mpeg", "application/x-msdownload"] {
             assert!(!shown_in_tab(kept), "{kept}");
         }
+    }
+}
+
+#[cfg(test)]
+mod origin_tests {
+    use super::*;
+
+    /// What the page's first script logs, with the browser's own address parser.
+    fn first_log(url: &str, script: &str) -> String {
+        let cfg = invisium::page::PageConfig { scripting: true, ..Default::default() };
+        let mut page = Page::new(url, &format!("<body><script>{script}</script>"), url_join(), (400.0, 300.0), cfg);
+        page.pump(0.0);
+        page.take_console().into_iter().map(|m| m.text).next().unwrap_or_default()
+    }
+
+    #[test]
+    fn origins_come_from_the_address_parser() {
+        let made = "console.log(URL.createObjectURL(new Blob(['x'])))";
+        // a backslash ends the host, as the parser reads it: the origin is good.test
+        let u = first_log("https://good.test\\@evil.test/", made);
+        assert!(u.starts_with("blob:https://good.test/"), "{u}");
+        // user information and case are no part of an origin; a default port is not either
+        let u = first_log("HTTPS://user:pw@Good.Test:443/x", made);
+        assert!(u.starts_with("blob:https://good.test/"), "{u}");
+        // two local files: opaque, nothing shared
+        let u = first_log("file:///C:/a.html", made);
+        assert!(u.starts_with("blob:null/"), "{u}");
     }
 }

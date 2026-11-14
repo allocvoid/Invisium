@@ -479,7 +479,7 @@ impl Compiler {
         self.dyn_count -= f.scopes.iter().filter(|s| s.obj_slot.is_some()).count() as u32;
         FuncCode {
             name,
-            ops: f.ops,
+            ops: crate::peephole::fuse(f.ops),
             children: f.children,
             templates: f.templates,
             lines: f.lines,

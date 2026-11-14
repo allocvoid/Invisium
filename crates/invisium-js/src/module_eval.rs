@@ -98,7 +98,7 @@ fn dynamic_import(rt: &mut Runtime, _: Value, a: &[Value]) -> JsResult<Value> {
 pub(crate) fn setup(rt: &mut Runtime) {
     let f = rt.native_fn("import", 1, dynamic_import);
     let a = rt.intern("*import*");
-    rt.global_lex.insert(a, GlobalLex { value: Some(Value::Object(f)), mutable: false });
+    rt.global_lex_insert(a, GlobalLex { value: Some(Value::Object(f)), mutable: false });
 }
 
 impl Runtime {

@@ -21,9 +21,11 @@ use std::sync::atomic::{AtomicU32, Ordering};
 /// with id `FRAME_IMAGE_BASE + node`, and `splice_frames` replaces that item with the
 /// frame's own display list.
 pub(crate) const FRAME_IMAGE_BASE: ImageId = 0xF000_0000;
-/// Frames one document may hold, and how deep they may nest.
-const MAX_FRAMES: usize = 32;
+/// Frames one document may hold, how deep they may nest, and how many one tab may hold at
+/// all depths together.
+pub(crate) const MAX_FRAMES: usize = 32;
 const MAX_FRAME_DEPTH: u8 = 4;
+pub(crate) const MAX_TAB_FRAMES: usize = 128;
 
 static NEXT_PAGE_ID: AtomicU32 = AtomicU32::new(1);
 
@@ -59,10 +61,35 @@ pub(crate) struct Frame {
     pub page: Box<Page>,
     /// The element's `load` event has been sent for this document.
     pub load_told: bool,
+    /// The frame's place in the tab's frame count (`TabShare::frames`).
+    _slot: super::blobs::Counted,
 }
 
 fn is_http(url: &str) -> bool {
     url.starts_with("http://") || url.starts_with("https://")
+}
+
+/// `scheme://host[:port]` of an address, as the page's own address parser (`join`) reads it; a
+/// `blob:` address has the origin of the address it wraps. Only network schemes have a host
+/// origin: every other address (`data:`, `about:`, `file:`, ...) has an opaque one ("null"),
+/// so two local files never share anything.
+pub(crate) fn origin_of(join: &super::UrlJoin, url: &str) -> String {
+    let u = if super::blobs::is_blob(url) { url.get(5..).unwrap_or("") } else { url };
+    // the root of the address, in the parser's canonical form: whatever tricks the address
+    // plays (`\`, user information, odd case), this is what a request would go to
+    let Some(root) = join(u.trim(), "/") else { return "null".to_string() };
+    let Some((scheme, rest)) = root.split_once("://") else { return "null".to_string() };
+    let scheme = scheme.to_ascii_lowercase();
+    if !matches!(scheme.as_str(), "http" | "https" | "ws" | "wss" | "ftp") {
+        return "null".to_string();
+    }
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+    // user information is no part of an origin (in canonical form its own `@` are escaped)
+    let host = authority.rsplit_once('@').map_or(authority, |(_, h)| h);
+    if host.is_empty() {
+        return "null".to_string();
+    }
+    format!("{scheme}://{}", host.to_ascii_lowercase())
 }
 
 fn without_fragment(url: &str) -> &str {
@@ -102,7 +129,9 @@ impl Page {
         if self.frame_depth >= MAX_FRAME_DEPTH {
             return;
         }
-        let room = self.frames.contains_key(&n) || self.frames.len() + self.frame_requests.len() < MAX_FRAMES;
+        // frames shown, asked of the embedder and of `blob:` addresses queued here all count
+        let queued = self.blob.frames.contains(n) || self.frame_requests.iter().any(|r| r.node == n);
+        let room = self.frames.contains_key(&n) || queued || self.frames.len() + self.frame_requests.len() + self.blob.frames.len() < MAX_FRAMES;
         if let Some(doc) = self.doc.attr(n, Atom::new("srcdoc")).map(|s| s.to_string()) {
             use std::hash::{Hash, Hasher};
             let mut h = std::collections::hash_map::DefaultHasher::new();
@@ -112,13 +141,15 @@ impl Page {
                 return;
             }
             self.frame_srcs.insert(n, key);
+            self.blob.frames.remove(n);
+            self.frame_requests.retain(|r| r.node != n);
             // an inline document belongs to the page that wrote it
             let (url, local) = (self.url.clone(), self.served_local);
             self.install_frame(n, &url, &doc, local);
             return;
         }
         let Some(src) = self.doc.attr(n, a::SRC).map(|s| s.trim().to_string()).filter(|s| !s.is_empty()) else { return };
-        let Some(abs) = self.resolve(&src).filter(|u| is_http(u)) else { return };
+        let Some(abs) = self.resolve(&src).filter(|u| is_http(u) || super::blobs::is_blob(u)) else { return };
         // a document may not frame itself, nor a document it is framed in
         let me = without_fragment(&abs);
         if me == without_fragment(&self.url) || self.ancestors.iter().any(|u| without_fragment(u) == me) {
@@ -128,7 +159,16 @@ impl Page {
             return;
         }
         self.frame_srcs.insert(n, abs.clone());
+        // (at most `MAX_FRAMES` requests are queued: the room check above)
         self.frame_requests.retain(|r| r.node != n);
+        if super::blobs::is_blob(&abs) {
+            // answered by the page itself (see `page_blobs.rs`), with what the address names
+            // now that the load starts; a newer address for the element replaces the older
+            let found = self.blob_for_load(&abs);
+            self.blob.frames.push(n, abs, found);
+            return;
+        }
+        self.blob.frames.remove(n);
         self.frame_requests.push(FrameRequest { node: n, url: abs, body: None });
     }
 
@@ -152,8 +192,14 @@ impl Page {
         }
     }
 
-    fn install_frame(&mut self, node: NodeId, url: &str, html: &str, served_local: bool) {
+    pub(crate) fn install_frame(&mut self, node: NodeId, url: &str, html: &str, served_local: bool) {
         if !self.doc.is_valid(node) || self.doc.tag(node) != a::IFRAME {
+            return;
+        }
+        // the caps hold here too, whatever asked for the document (a replacement is no new frame)
+        let new = !self.frames.contains_key(&node);
+        if new && (self.frames.len() >= MAX_FRAMES || self.blob.share.frames.get() >= MAX_TAB_FRAMES || self.frame_depth >= MAX_FRAME_DEPTH) {
+            self.frame_failed(node);
             return;
         }
         // `sandbox` without `allow-scripts` turns the frame's scripts off
@@ -164,11 +210,23 @@ impl Page {
         let attr = |name, default: f32| self.doc.attr(node, name).and_then(|v| v.trim().parse::<f32>().ok()).filter(|v| *v >= 1.0).unwrap_or(default);
         let guess = (attr(a::WIDTH, 300.0), attr(a::HEIGHT, 150.0));
         let size = self.frame_rect(node).map_or(guess, |r| (r.w.max(1.0), r.h.max(1.0)));
-        let mut child = Page::new(url, html, self.join.clone(), size, cfg);
+        let doc = crate::html::parse(html, cfg.scripting);
+        let mut child = Page::blank(url, self.join.clone(), size, cfg, doc);
         child.frame_depth = self.frame_depth + 1;
         child.ancestors = self.ancestors.clone();
         child.ancestors.push(self.url.clone());
         child.served_local = served_local;
+        // `sandbox` without `allow-same-origin` gives the frame an opaque origin: it shares
+        // `blob:` addresses with no other document
+        child.blob.opaque = sandbox.is_some_and(|s| !s.split_ascii_whitespace().any(|t| t.eq_ignore_ascii_case("allow-same-origin")));
+        child.blob.parent = Some((self.blob.registry.clone(), self.blob_origin()));
+        // the frame counts against this tab's budgets, not budgets of its own
+        child.blob.join_tab(self.blob.share.clone());
+        child.img.join_tab(&self.blob.share);
+        let slot = super::blobs::Counted::new(&self.blob.share.frames);
+        // only now that it knows where it is does the frame look at its document (an inline
+        // frame or a `blob:` address in it resolves against the right documents and budgets)
+        child.discover();
         if let Some(f) = &self.fonts {
             child.set_fonts(f.clone());
         }
@@ -177,11 +235,12 @@ impl Page {
                 child.set_cookie_access(c.clone());
             }
             child.script_stack = self.script_stack;
+            child.stop.clone_from(&self.stop);
             if let Some(d) = &self.gl_device {
                 child.set_gl_device(d.clone());
             }
         }
-        if let Some(old) = self.frames.insert(node, Frame { page: Box::new(child), load_told: false }) {
+        if let Some(old) = self.frames.insert(node, Frame { page: Box::new(child), load_told: false, _slot: slot }) {
             // the embedder releases the pictures of the document that was replaced
             self.stale_images.extend(old.page.image_ids());
         }
@@ -335,6 +394,7 @@ impl Page {
             return;
         }
         self.frame_srcs.insert(node, url.clone());
+        self.blob.frames.remove(node);
         self.frame_requests.retain(|r| r.node != node);
         self.frame_requests.push(FrameRequest { node, url, body });
     }
@@ -508,17 +568,7 @@ impl Page {
 
     /// `scheme://host[:port]` of this document's address.
     pub(crate) fn origin(&self) -> String {
-        let u = &self.url;
-        match u.find("://") {
-            Some(i) => {
-                let rest = &u[i + 3..];
-                let end = rest.find(|c| c == '/' || c == '?' || c == '#').unwrap_or(rest.len());
-                // user information is no part of an origin
-                let host = rest[..end].rsplit('@').next().unwrap_or("");
-                format!("{}://{}", &u[..i], host)
-            }
-            None => "null".to_string(),
-        }
+        origin_of(&self.join, &self.url)
     }
 
     /// Hand a message to this document's scripts if it is meant for this origin.
@@ -587,7 +637,9 @@ impl Page {
             };
             if let Some(a) = action {
                 let a = self.frame_action(n, a);
-                if !matches!(a, PageAction::None | PageAction::Redraw) && self.pending_action.is_none() {
+                if matches!(a, PageAction::Download { .. }) {
+                    self.pending_downloads.push(a);
+                } else if !matches!(a, PageAction::None | PageAction::Redraw) && self.pending_action.is_none() {
                     self.pending_action = Some(a);
                 }
                 ran = true;
@@ -625,6 +677,7 @@ impl Page {
 
     /// Frames whose document is still on its way.
     pub fn frames_loading(&self) -> usize {
-        self.frame_requests.len() + self.frames.values().map(|f| f.page.frames_loading()).sum::<usize>()
+        // `blob:` loads, script requests and frames the page answers itself count too
+        self.frame_requests.len() + self.blob.loading() + self.frames.values().map(|f| f.page.frames_loading()).sum::<usize>()
     }
 }

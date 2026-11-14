@@ -61,7 +61,9 @@ function activate(el) {
   if (n.hasAttr(el, 'disabled')) return;
   if (tag === 'a' || tag === 'area') {
     var href = n.getAttr(el, 'href');
-    if (href !== null) n.navigate(href, false);
+    if (href === null) return;
+    if (n.hasAttr(el, 'download')) n.download(href, n.getAttr(el, 'download'));
+    else n.navigate(href, false);
   } else if (tag === 'input' && type === 'checkbox') {
     el.checked = !el.checked;
     trusted(el, 'input'); trusted(el, 'change');
@@ -292,10 +294,26 @@ reflectUrl(HTMLAnchorElement.prototype, 'href', 'href');
 strs(HTMLAnchorElement.prototype, 'target rel download hreflang type ping referrerPolicy');
 class HTMLAreaElement extends HTMLAnchorElement {}
 
+// The engine keeps each image element's load: [state, natural width, natural height, address],
+// state 0 = no address, 1 = loading, 2 = loaded, 3 = broken.
 class HTMLImageElement extends HTMLElement {
-  get complete() { return true; }
-  get naturalWidth() { return Math.round(n.rect(this)[2]); }
-  get naturalHeight() { return Math.round(n.rect(this)[3]); }
+  get complete() { return n.imgState(this)[0] !== 1; }
+  get naturalWidth() { var s = n.imgState(this); return s[0] === 2 ? s[1] : 0; }
+  get naturalHeight() { var s = n.imgState(this); return s[0] === 2 ? s[2] : 0; }
+  // settles as the load does; a new address before then rejects it
+  decode() {
+    var self = this, s = n.imgState(this);
+    return new Promise(function (resolve, reject) {
+      var fail = function () { reject(new DOMException('The source image cannot be decoded.', 'EncodingError')); };
+      if (s[0] === 2) { resolve(); return; }
+      if (s[0] !== 1) { fail(); return; }
+      var done = function (ev) {
+        self.removeEventListener('load', done); self.removeEventListener('error', done);
+        if (ev.type === 'load' && n.imgState(self)[3] === s[3]) resolve(); else fail();
+      };
+      self.addEventListener('load', done); self.addEventListener('error', done);
+    });
+  }
   get currentSrc() { return this.src; }
   get width() { var v = parseInt(n.getAttr(this, 'width'), 10); return isFinite(v) ? v : Math.round(n.rect(this)[2]); }
   set width(v) { n.setAttr(this, 'width', String(v)); }

@@ -27,17 +27,17 @@ impl Runtime {
         match &obj.kind {
             ObjKind::Array(items) => {
                 if let Some(i) = self.key_index(k) {
-                    return items.get(i as usize).copied().flatten().map(|v| {
-                        let flags = match obj.integrity {
-                            2 => ENUMERABLE,
-                            1 => ENUMERABLE | WRITABLE,
-                            _ => DEFAULT_FLAGS,
-                        };
-                        Prop::data(v, flags)
-                    });
+                    if let Some(Some(v)) = items.get(i as usize) {
+                        return Some(Prop::data(*v, elem_flags(obj.integrity)));
+                    }
+                    // a hole, or an index property kept in the map (accessor, other attributes)
+                    if obj.integrity & IDX_SIDE == 0 {
+                        return None;
+                    }
+                    return obj.props.get(k);
                 }
                 if k == PropKey::Str(A_LENGTH) {
-                    let w = if obj.integrity == 2 { 0 } else { WRITABLE };
+                    let w = if Self::array_len_ro(obj.integrity) { 0 } else { WRITABLE };
                     return Some(Prop::data(Value::Number(items.len() as f64), w));
                 }
             }
@@ -63,12 +63,12 @@ impl Runtime {
                 // a mapped index reads the parameter's current value
                 if let (Some((env, slot)), Some(p)) = (self.arg_mapping(o, k), obj.props.get(k)) {
                     let live = self.env(env).and_then(|e| e.slots.get(slot).copied().flatten());
-                    return Some(Prop { value: live.unwrap_or(p.value), ..*p });
+                    return Some(Prop { value: live.unwrap_or(p.value), ..p });
                 }
             }
             _ => {}
         }
-        obj.props.get(k).copied()
+        obj.props.get(k)
     }
 
     /// The parameter binding (environment, slot) a mapped arguments object aliases at `k`.
@@ -121,7 +121,7 @@ impl Runtime {
             Value::Object(o) => self.get_from(o, k, v),
             Value::String(s) => {
                 if k == PropKey::Str(A_LENGTH) {
-                    return Ok(Value::Number(self.str_units(s).len() as f64));
+                    return Ok(Value::Number(self.str_len(s) as f64));
                 }
                 if let Some(i) = self.key_index(k) {
                     if let Some(&u) = self.str_units(s).get(i as usize) {
@@ -314,27 +314,52 @@ impl Runtime {
         if matches!(self.obj(o).kind, ObjKind::Arguments(Some(_))) {
             self.arg_write(o, k, v);
         }
+        self.note_iter_key(o, k);
         let obj = self.obj_mut(o);
-        match obj.props.get_mut(k) {
+        match obj.props.slot_mut(k) {
             Some(p) => {
                 p.value = v;
                 Ok(true)
             }
             None => {
-                obj.props.insert(k, Prop::data(v, DEFAULT_FLAGS));
+                self.props_room(o);
+                self.obj_mut(o).props.insert(k, Prop::data(v, DEFAULT_FLAGS));
                 self.grow(48);
                 Ok(true)
             }
         }
     }
 
+    /// `length` of an array with integrity bits `integ` is read-only.
+    #[inline]
+    pub(crate) fn array_len_ro(integ: u8) -> bool {
+        integ & LEN_RO != 0 || integ & INTEG_LEVEL == 2
+    }
+
+    /// Writes element `i` of an array as an own data property (the caller has checked that a
+    /// [[Set]] lands here); false when the element or the array refuses.
     pub(crate) fn array_set_index(&mut self, o: ObjId, i: u32, v: Value) -> JsResult<bool> {
-        let (len, ext, integ) = match &self.obj(o).kind {
-            ObjKind::Array(items) => (items.len(), self.obj(o).extensible, self.obj(o).integrity),
+        let ob = self.obj(o);
+        let (len, ext, integ, present) = match &ob.kind {
+            ObjKind::Array(items) => (items.len(), ob.extensible, ob.integrity, matches!(items.get(i as usize), Some(Some(_)))),
             _ => return Ok(false),
         };
+        if !present && integ & IDX_SIDE != 0 {
+            let k = self.index_key(i as u64);
+            if let Some(p) = self.obj_mut(o).props.slot_mut(k) {
+                if p.is_accessor() || p.flags & WRITABLE == 0 {
+                    return Ok(false);
+                }
+                p.value = v;
+                return Ok(true);
+            }
+        }
         let i = i as usize;
-        if integ == 2 || (i >= len && !ext) {
+        if present {
+            if integ & INTEG_LEVEL == 2 {
+                return Ok(false);
+            }
+        } else if !ext || (i >= len && Self::array_len_ro(integ)) {
             return Ok(false);
         }
         if i >= len {
@@ -353,6 +378,8 @@ impl Runtime {
         Ok(true)
     }
 
+    /// ArraySetLength: shrinking stops above the highest element that cannot be deleted
+    /// (false then, like a refused write).
     pub(crate) fn array_set_length(&mut self, o: ObjId, v: Value) -> JsResult<bool> {
         let n = self.to_num(v)?;
         if n < 0.0 || n.fract() != 0.0 || n > 4294967295.0 {
@@ -363,17 +390,124 @@ impl Runtime {
             ObjKind::Array(items) => (items.len(), self.obj(o).integrity),
             _ => return Ok(false),
         };
-        if integ == 2 && n != len {
+        if n == len {
+            return Ok(true);
+        }
+        if Self::array_len_ro(integ) {
             return Ok(false);
         }
         if n > len {
             self.check_alloc((n - len) * 16).map_err(|t| self.thrown_to_exc(t))?;
             self.grow((n - len) * 16);
+            if let ObjKind::Array(items) = &mut self.obj_mut(o).kind {
+                items.resize(n, None);
+            }
+            return Ok(true);
+        }
+        let mut stop = n;
+        if integ & INTEG_LEVEL != 0 {
+            // sealed or frozen elements cannot be deleted
+            if let ObjKind::Array(items) = &self.obj(o).kind {
+                if let Some(j) = items[n..].iter().rposition(|x| x.is_some()) {
+                    stop = n + j + 1;
+                }
+            }
+        }
+        if integ & IDX_SIDE != 0 {
+            let side: Vec<(usize, PropKey, bool)> = self
+                .obj(o)
+                .props
+                .iter()
+                .filter_map(|(k, p)| Some((self.key_index(k)? as usize, k, p.flags & CONFIGURABLE != 0)))
+                .filter(|(i, _, _)| *i >= n)
+                .collect();
+            for (i, _, conf) in &side {
+                if !conf {
+                    stop = stop.max(i + 1);
+                }
+            }
+            for (i, k, _) in side {
+                if i >= stop {
+                    self.obj_mut(o).props.remove(k);
+                }
+            }
         }
         if let ObjKind::Array(items) = &mut self.obj_mut(o).kind {
-            items.resize(n, None);
+            items.truncate(stop);
         }
-        Ok(true)
+        Ok(stop == n)
+    }
+
+    /// Whether ValidateAndApplyPropertyDescriptor lets non-configurable `e` become `p` (both
+    /// fully specified).
+    fn nonconfig_change_ok(&self, e: Prop, p: Prop) -> bool {
+        if p.flags & CONFIGURABLE != 0 || (p.flags ^ e.flags) & ENUMERABLE != 0 || e.is_accessor() != p.is_accessor() {
+            return false;
+        }
+        if e.is_accessor() {
+            return self.same_value(e.value, p.value) && self.same_value(e.setter, p.setter);
+        }
+        e.flags & WRITABLE != 0 || (p.flags & WRITABLE == 0 && self.same_value(e.value, p.value))
+    }
+
+    /// [[DefineOwnProperty]] of index `i` of an array. An element with the attributes of the
+    /// element vector stays there; any other attributes (an accessor, read-only, hidden, ...)
+    /// move the index into the property map, its element slot left a hole, and mark the array
+    /// `IDX_SIDE`. None: the index already lives in the map (ordinary rules apply).
+    fn array_define_index(&mut self, o: ObjId, k: PropKey, i: u32, p: Prop) -> Option<bool> {
+        let ob = self.obj(o);
+        let integ = ob.integrity;
+        let ext = ob.extensible;
+        let ObjKind::Array(items) = &ob.kind else { return None };
+        let len = items.len();
+        let iu = i as usize;
+        let cur = items.get(iu).copied().flatten();
+        if cur.is_none() && integ & IDX_SIDE != 0 && ob.props.find(k).is_some() {
+            return None;
+        }
+        let plain = elem_flags(integ);
+        let simple = !p.is_accessor() && p.flags == plain;
+        match cur {
+            Some(cv) => {
+                if integ & INTEG_LEVEL != 0 && !self.nonconfig_change_ok(Prop::data(cv, plain), p) {
+                    return Some(false);
+                }
+                if simple {
+                    if let ObjKind::Array(items) = &mut self.obj_mut(o).kind {
+                        items[iu] = Some(p.value);
+                    }
+                    return Some(true);
+                }
+            }
+            None => {
+                if !ext || (iu >= len && Self::array_len_ro(integ)) {
+                    return Some(false);
+                }
+                if simple && integ & INTEG_LEVEL == 0 {
+                    return Some(self.array_set_index(o, i, p.value).unwrap_or(false));
+                }
+                if iu >= len {
+                    let extra = (iu + 1 - len) * 16;
+                    if extra > 4096 && self.check_alloc(extra).map_err(|t| self.thrown_to_exc(t)).is_err() {
+                        return Some(false);
+                    }
+                    self.grow(extra);
+                }
+            }
+        }
+        if let ObjKind::Array(items) = &mut self.obj_mut(o).kind {
+            if iu >= items.len() {
+                items.resize(iu + 1, None);
+            } else {
+                items[iu] = None;
+            }
+        }
+        self.obj_mut(o).integrity |= IDX_SIDE;
+        self.props_room(o);
+        if self.obj_mut(o).props.insert(k, p) {
+            self.grow(48);
+        }
+        Some(true)
     }
 
     /// [[DefineOwnProperty]] with a fully specified property (simplified validation).
@@ -394,14 +528,20 @@ impl Runtime {
         }
         if let ObjKind::Array(_) = self.obj(o).kind {
             if let Some(i) = self.key_index(k) {
-                if !p.is_accessor() {
-                    return self.array_set_index(o, i, p.value).unwrap_or(false);
+                if let Some(r) = self.array_define_index(o, k, i, p) {
+                    return r;
                 }
-            }
-            if k == PropKey::Str(A_LENGTH) {
-                let ok = self.array_set_length(o, p.value).unwrap_or(false);
-                if p.flags & WRITABLE == 0 {
-                    self.obj_mut(o).integrity = 2;
+            } else if k == PropKey::Str(A_LENGTH) {
+                // a read-only length never becomes writable again
+                if p.flags & WRITABLE != 0 && Self::array_len_ro(self.obj(o).integrity) {
+                    return false;
+                }
+                let r = self.array_set_length(o, p.value);
+                let ok = matches!(r, Ok(true));
+                // read-only even when shrinking stopped early at an element that cannot be
+                // deleted (ArraySetLength applies it regardless)
+                if r.is_ok() && p.flags & WRITABLE == 0 {
+                    self.obj_mut(o).integrity |= LEN_RO;
                 }
                 return ok;
             }
@@ -415,21 +555,22 @@ impl Runtime {
                 self.arg_unmap(o, k);
             }
         }
-        let existing = self.obj(o).props.get(k).copied();
+        self.note_iter_key(o, k);
+        let existing = self.obj(o).props.get(k);
         if let Some(e) = existing {
             if e.flags & CONFIGURABLE == 0 {
-                // only a writable data value may change
-                if e.is_accessor() || p.is_accessor() || e.flags & WRITABLE == 0 {
-                    return self.same_value(e.value, p.value) && e.flags == p.flags;
+                // only a writable data value may change (and become read-only)
+                if !self.nonconfig_change_ok(e, p) {
+                    return false;
                 }
-                if let Some(ep) = self.obj_mut(o).props.get_mut(k) {
-                    ep.value = p.value;
-                    ep.flags = p.flags & !CONFIGURABLE & !ENUMERABLE | (e.flags & ENUMERABLE);
-                }
+                self.obj_mut(o).props.insert(k, p);
                 return true;
             }
         } else if !self.obj(o).extensible {
             return false;
+        }
+        if existing.is_none() {
+            self.props_room(o);
         }
         if self.obj_mut(o).props.insert(k, p) {
             self.grow(48);
@@ -443,19 +584,22 @@ impl Runtime {
 
     pub(crate) fn delete_prop(&mut self, o: ObjId, k: PropKey) -> bool {
         let integ = self.obj(o).integrity;
-        if matches!(self.obj(o).kind, ObjKind::Array(_)) {
+        if let ObjKind::Array(items) = &self.obj(o).kind {
             if let Some(i) = self.key_index(k) {
-                if integ > 0 {
-                    return false;
-                }
-                if let ObjKind::Array(items) = &mut self.obj_mut(o).kind {
-                    if let Some(slot) = items.get_mut(i as usize) {
-                        *slot = None;
+                if matches!(items.get(i as usize), Some(Some(_))) {
+                    if integ & INTEG_LEVEL > 0 {
+                        return false;
                     }
+                    if let ObjKind::Array(items) = &mut self.obj_mut(o).kind {
+                        items[i as usize] = None;
+                    }
+                    return true;
                 }
-                return true;
-            }
-            if k == PropKey::Str(A_LENGTH) {
+                if integ & IDX_SIDE == 0 {
+                    return true;
+                }
+                // else: an index kept in the property map
+            } else if k == PropKey::Str(A_LENGTH) {
                 return false;
             }
         }
@@ -471,6 +615,7 @@ impl Runtime {
             Some(p) if p.flags & CONFIGURABLE == 0 => false,
             Some(_) => {
                 self.arg_unmap(o, k);
+                self.note_iter_key(o, k);
                 self.obj_mut(o).props.remove(k);
                 true
             }
@@ -510,7 +655,9 @@ impl Runtime {
     }
 
     /// Own property keys in spec order: integer indices, strings (insertion), symbols.
-    pub(crate) fn own_keys(&mut self, o: ObjId) -> Vec<PropKey> {
+    /// With `check`, a long index list (a typed array over a huge buffer) passes
+    /// a safepoint every 1,024 indices.
+    pub(crate) fn own_keys_checked(&mut self, o: ObjId, check: bool) -> JsResult<Vec<PropKey>> {
         let mut idx: Vec<(u32, PropKey)> = Vec::new();
         let mut strs = Vec::new();
         let mut syms = Vec::new();
@@ -521,10 +668,13 @@ impl Runtime {
             _ => Vec::new(),
         };
         for i in count {
+            if check {
+                crate::builtins::tick(self, i as u64)?;
+            }
             let a = self.intern(&i.to_string());
             idx.push((i, PropKey::Str(a)));
         }
-        let entries: Vec<PropKey> = self.obj(o).props.iter().map(|(k, _)| *k).collect();
+        let entries: Vec<PropKey> = self.obj(o).props.keys().collect();
         for k in entries {
             match k {
                 PropKey::Str(a) => match self.atom_array_index(a) {
@@ -544,16 +694,25 @@ impl Runtime {
         let mut out: Vec<PropKey> = idx.into_iter().map(|(_, k)| k).collect();
         out.extend(strs);
         out.extend(syms);
-        out
+        Ok(out)
     }
 
     /// Own enumerable string-keyed properties, in order.
-    pub(crate) fn own_enum_keys(&mut self, o: ObjId) -> Vec<PropKey> {
-        let keys = self.own_keys(o);
-        keys.into_iter()
+    pub(crate) fn own_enum_keys_checked(&mut self, o: ObjId, check: bool) -> JsResult<Vec<PropKey>> {
+        let keys = self.own_keys_checked(o, check)?;
+        Ok(keys
+            .into_iter()
             .filter(|k| matches!(k, PropKey::Str(_)))
             .filter(|k| self.get_own_prop(o, *k).map(|p| p.flags & ENUMERABLE != 0).unwrap_or(false))
-            .collect()
+            .collect())
+    }
+
+    /// The element vector of an array without holes.
+    pub(crate) fn dense_items(&self, o: ObjId) -> Option<&Vec<Option<Value>>> {
+        match &self.obj(o).kind {
+            ObjKind::Array(items) if items.iter().all(|x| x.is_some()) => Some(items),
+            _ => None,
+        }
     }
 
     pub(crate) fn array_len(&self, o: ObjId) -> Option<usize> {

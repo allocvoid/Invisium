@@ -19,7 +19,7 @@ impl PropKey {
 impl Runtime {
     fn private_prop(&self, obj: Value, key: Value) -> Option<(ObjId, PropKey, Option<Prop>)> {
         match (obj, key) {
-            (Value::Object(o), Value::Symbol(s)) => Some((o, PropKey::Sym(s), self.obj(o).props.get(PropKey::Sym(s)).copied())),
+            (Value::Object(o), Value::Symbol(s)) => Some((o, PropKey::Sym(s), self.obj(o).props.get(PropKey::Sym(s)))),
             _ => None,
         }
     }
@@ -70,7 +70,7 @@ impl Runtime {
                 } else if p.flags & WRITABLE == 0 {
                     let n = name(self, n);
                     return Err(self.type_error(&format!("Private method '{}' is not writable", n)));
-                } else if let Some(slot) = self.obj_mut(o).props.get_mut(k) {
+                } else if let Some(slot) = self.obj_mut(o).props.slot_mut(k) {
                     slot.value = v;
                 }
                 let l = self.stack.len();

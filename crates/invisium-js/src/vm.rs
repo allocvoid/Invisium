@@ -1,20 +1,18 @@
 //! Frames, calls, construction, exception unwinding and the execution entry points.
 
-use crate::bytecode::FuncCode;
 use crate::runtime::*;
 use crate::value::*;
 use std::rc::Rc;
-use std::sync::Arc;
 
 pub(crate) struct Frame {
-    pub code: Arc<FuncCode>,
-    pub atoms: Rc<[Atom]>,
-    pub pc: usize,
-    pub locals_base: usize,
-    pub args_base: usize,
+    pub code: Rc<crate::rtcode::Code>,
+    // (positions are u32: a smaller frame is cheaper to push and pop on every call)
+    pub pc: u32,
+    pub locals_base: u32,
+    pub args_base: u32,
     pub argc: u32,
     /// Operand stack height to restore on return.
-    pub ret_sp: usize,
+    pub ret_sp: u32,
     pub env: Option<EnvId>,
     pub this: Value,
     pub new_target: Value,
@@ -60,7 +58,7 @@ impl Runtime {
     pub(crate) fn current_pos(&self) -> (u32, u32) {
         match self.frames.last() {
             Some(f) => {
-                let p = f.code.pos_at(f.pc.saturating_sub(1));
+                let p = f.code.pos_at((f.pc as usize).saturating_sub(1));
                 (p.line, p.col)
             }
             None => (0, 0),
@@ -88,10 +86,14 @@ impl Runtime {
     #[inline]
     pub(crate) fn safepoint(&mut self) -> JsResult<()> {
         self.steps += 1;
+        self.check_interrupt()?;
         let owed = self.pending_steps.get();
         if owed != 0 {
             self.pending_steps.set(0);
             self.steps = self.steps.saturating_add(owed);
+            if self.str_oom.get() {
+                return Err(Exc::Abort(ErrorKind::OutOfMemory));
+            }
         }
         if self.steps > self.limits.step_budget {
             return Err(Exc::Abort(ErrorKind::StepBudget));
@@ -105,6 +107,42 @@ impl Runtime {
             if let Some(t) = started {
                 self.profile_gc(t);
             }
+            if self.total_heap() > self.limits.max_heap_bytes {
+                return Err(Exc::Abort(ErrorKind::OutOfMemory));
+            }
+        }
+        Ok(())
+    }
+
+    /// `safepoint` for a point where `keep` exists only in Rust locals: they are rooted only
+    /// when a collection actually runs.
+    #[inline]
+    pub(crate) fn safepoint_keeping(&mut self, keep: [Value; 3]) -> JsResult<()> {
+        self.steps += 1;
+        self.check_interrupt()?;
+        let owed = self.pending_steps.get();
+        if owed != 0 {
+            self.pending_steps.set(0);
+            self.steps = self.steps.saturating_add(owed);
+            if self.str_oom.get() {
+                return Err(Exc::Abort(ErrorKind::OutOfMemory));
+            }
+        }
+        if self.steps > self.limits.step_budget {
+            return Err(Exc::Abort(ErrorKind::StepBudget));
+        }
+        if self.prof.is_some() && self.steps & 1023 == 0 {
+            self.profile_sample();
+        }
+        if self.gc_due() {
+            let mark = self.scratch.len();
+            self.scratch.extend_from_slice(&keep);
+            let started = self.prof.is_some().then(std::time::Instant::now);
+            self.collect_garbage();
+            if let Some(t) = started {
+                self.profile_gc(t);
+            }
+            self.scratch.truncate(mark);
             if self.total_heap() > self.limits.max_heap_bytes {
                 return Err(Exc::Abort(ErrorKind::OutOfMemory));
             }
@@ -139,7 +177,7 @@ impl Runtime {
                 FuncData::Closure(c) => {
                     !c.code.is_async && !c.code.is_gen && matches!(c.code.kind, crate::ast::FuncKind::Normal | crate::ast::FuncKind::BaseCtor | crate::ast::FuncKind::DerivedCtor)
                 }
-                FuncData::Native { ctor, .. } => *ctor,
+                FuncData::Native { ctor, .. } | FuncData::Builtin { ctor, .. } => *ctor,
                 FuncData::Bound { target, .. } => self.is_constructor(Value::Object(*target)),
                 FuncData::Intern { .. } | FuncData::GenMethod(_) => false,
             },
@@ -152,17 +190,12 @@ impl Runtime {
     pub(crate) fn push_frame(&mut self, f: ObjId, this: Value, new_target: Value, args_base: usize, ret_sp: usize, construct: bool) -> JsResult<()> {
         // the callee, `this` (for `new`, an object allocated just now) and `new.target` are in
         // no frame yet: keep them alive across the collection the safepoint may run
-        let mark = self.scratch.len();
-        self.scratch.extend_from_slice(&[Value::Object(f), this, new_target]);
-        let sp = self.safepoint();
-        self.scratch.truncate(mark);
-        sp?;
+        self.safepoint_keeping([Value::Object(f), this, new_target])?;
         if self.frames.len() as u32 >= self.limits.max_call_depth {
             return Err(self.stack_overflow());
         }
         let Some(c) = self.closure_data(f) else { return Err(self.type_error("not a function")) };
         let code = c.code.clone();
-        let atoms = c.atoms.clone();
         let env = c.env;
         let arrow = code.kind == crate::ast::FuncKind::Arrow;
         let (this, new_target, home, ctor_callee) = if arrow {
@@ -193,12 +226,11 @@ impl Runtime {
         };
         self.frames.push(Frame {
             code,
-            atoms,
             pc: 0,
-            locals_base,
-            args_base,
+            locals_base: locals_base as u32,
+            args_base: args_base as u32,
             argc,
-            ret_sp,
+            ret_sp: ret_sp as u32,
             env,
             this,
             new_target,
@@ -214,16 +246,19 @@ impl Runtime {
 
     /// Pops the top frame; returns Some(value) when it was the entry frame of this run.
     pub(crate) fn pop_frame(&mut self, mut v: Value, entry: usize) -> Option<Value> {
-        let f = self.frames.pop()?;
-        if f.construct && !matches!(v, Value::Object(_)) {
-            v = f.this;
+        // read what is needed in place: moving the whole frame out costs a memcpy
+        let f = self.frames.last()?;
+        let (construct, this, ret_sp, locals_base) = (f.construct, f.this, f.ret_sp as usize, f.locals_base as usize);
+        let depth = self.frames.len() - 1;
+        self.frames.truncate(depth);
+        if construct && !matches!(v, Value::Object(_)) {
+            v = this;
         }
-        let depth = self.frames.len();
         while self.handlers.last().map(|h| h.frame >= depth).unwrap_or(false) {
             self.handlers.pop();
         }
-        self.stack.truncate(f.ret_sp);
-        self.locals.truncate(f.locals_base);
+        self.stack.truncate(ret_sp);
+        self.locals.truncate(locals_base);
         if depth <= entry {
             return Some(v);
         }
@@ -263,6 +298,13 @@ impl Runtime {
     /// Ok(Some(v)) = the entry frame completed with `v` (a coroutine absorbed the exception);
     /// Err = it leaves this run, whose frames are gone.
     fn handle_exc(&mut self, e: Exc, entry: usize) -> JsResult<Option<Value>> {
+        // a native that turned an abort into an ordinary failure must not let script catch
+        // it: while interrupted (or over budget) no `catch` / `finally` runs
+        let e = match e {
+            Exc::Throw(_) if self.interrupted() => Exc::Abort(ErrorKind::Interrupted),
+            Exc::Throw(_) if self.steps > self.limits.step_budget => Exc::Abort(ErrorKind::StepBudget),
+            e => e,
+        };
         let Exc::Throw(v) = e else {
             if self.abort_stack.is_empty() {
                 self.abort_stack = self.stack_frames(None);
@@ -273,7 +315,7 @@ impl Runtime {
                     self.finish_coro(c);
                 }
             }
-            if let Some(base) = self.frames.get(entry).map(|f| (f.ret_sp, f.locals_base)) {
+            if let Some(base) = self.frames.get(entry).map(|f| (f.ret_sp as usize, f.locals_base as usize)) {
                 self.unwind_to(entry);
                 self.stack.truncate(base.0);
                 self.locals.truncate(base.1);
@@ -290,7 +332,7 @@ impl Runtime {
                 self.stack.truncate(h.sp);
                 self.stack.push(v);
                 let f = self.frames.last_mut().expect("frame");
-                f.pc = h.pc;
+                f.pc = h.pc as u32;
                 f.env = h.env;
                 return Ok(None);
             }
@@ -308,8 +350,8 @@ impl Runtime {
     fn unwind_to(&mut self, depth: usize) {
         while self.frames.len() > depth {
             if let Some(f) = self.frames.pop() {
-                self.locals.truncate(f.locals_base);
-                self.stack.truncate(f.ret_sp);
+                self.locals.truncate(f.locals_base as usize);
+                self.stack.truncate(f.ret_sp as usize);
             }
         }
         while self.handlers.last().map(|h| h.frame >= depth).unwrap_or(false) {
@@ -330,6 +372,33 @@ impl Runtime {
         self.scratch.truncate(mark);
         self.native_new_target = saved_nt;
         r.map_err(|t| self.thrown_to_exc(t))
+    }
+
+    /// Like `call_native` for a built-in: the same bookkeeping, and the same outcome as the
+    /// `Thrown` round trip a wrapped native makes (an abort armed during the call wins).
+    pub(crate) fn call_builtin(&mut self, f: BuiltinFn, this: Value, args: &[Value], new_target: Value) -> JsResult<Value> {
+        self.check_native_stack()?;
+        let saved_nt = std::mem::replace(&mut self.native_new_target, new_target);
+        let saved_active = self.native_active;
+        let mark = self.scratch.len();
+        self.native_active = true;
+        self.native_depth += 1;
+        let r = f(self, this, args);
+        self.native_depth -= 1;
+        self.native_active = saved_active;
+        self.scratch.truncate(mark);
+        self.native_new_target = saved_nt;
+        match r {
+            Ok(v) => Ok(v),
+            Err(Exc::Throw(v)) => Err(match self.pending_abort.take() {
+                Some(k) => Exc::Abort(k),
+                None => Exc::Throw(v),
+            }),
+            Err(Exc::Abort(k)) => {
+                self.pending_abort = None;
+                Err(Exc::Abort(k))
+            }
+        }
     }
 
     /// Calls an engine-internal native; its captured slots, `this` and arguments stay rooted.
@@ -395,11 +464,12 @@ impl Runtime {
         let Value::Object(fo) = f else {
             return Err(self.type_error("value is not a function"));
         };
-        enum K { Closure(bool), Native(NativeFn), Bound(ObjId, Value, Vec<Value>), Intern(InternFn, Vec<Value>), Gen(u8), Proxy(ProxyData), None }
+        enum K { Closure(bool), Native(NativeFn), Builtin(BuiltinFn), Bound(ObjId, Value, Vec<Value>), Intern(InternFn, Vec<Value>), Gen(u8), Proxy(ProxyData), None }
         let k = match &self.obj(fo).kind {
             ObjKind::Function(d) => match &**d {
                 FuncData::Closure(c) => K::Closure(matches!(c.code.kind, crate::ast::FuncKind::BaseCtor | crate::ast::FuncKind::DerivedCtor)),
                 FuncData::Native { f, .. } => K::Native(f.clone()),
+                FuncData::Builtin { f, .. } => K::Builtin(*f),
                 FuncData::Bound { target, this, args } => K::Bound(*target, *this, args.clone()),
                 FuncData::Intern { f, slots } => K::Intern(*f, slots.clone()),
                 FuncData::GenMethod(m) => K::Gen(*m),
@@ -433,6 +503,10 @@ impl Runtime {
                 self.safepoint_light()?;
                 self.call_native(&nf, this, args, Value::Undefined)
             }
+            K::Builtin(bf) => {
+                self.safepoint_light()?;
+                self.call_builtin(bf, this, args, Value::Undefined)
+            }
             K::Bound(t, bt, mut bargs) => {
                 bargs.extend_from_slice(args);
                 self.call_value(Value::Object(t), bt, &bargs)
@@ -454,6 +528,7 @@ impl Runtime {
 
     fn safepoint_light(&mut self) -> JsResult<()> {
         self.steps += 1;
+        self.check_interrupt()?;
         if self.steps > self.limits.step_budget {
             return Err(Exc::Abort(ErrorKind::StepBudget));
         }
@@ -465,10 +540,14 @@ impl Runtime {
     /// loops that compare or key values call this after each element.
     #[inline]
     pub(crate) fn drain_pending_steps(&mut self) -> JsResult<()> {
+        self.check_interrupt()?;
         let owed = self.pending_steps.get();
         if owed != 0 {
             self.pending_steps.set(0);
             self.steps = self.steps.saturating_add(owed);
+            if self.str_oom.get() {
+                return Err(Exc::Abort(ErrorKind::OutOfMemory));
+            }
             if self.steps > self.limits.step_budget {
                 return Err(Exc::Abort(ErrorKind::StepBudget));
             }
@@ -490,11 +569,12 @@ impl Runtime {
             return Err(self.type_error("value is not a constructor"));
         }
         let Value::Object(fo) = f else { return Err(self.type_error("value is not a constructor")) };
-        enum K { Closure(bool), Native(NativeFn), Bound(ObjId, Vec<Value>) }
+        enum K { Closure(bool), Native(NativeFn), Builtin(BuiltinFn), Bound(ObjId, Vec<Value>) }
         let k = match &self.obj(fo).kind {
             ObjKind::Function(d) => match &**d {
                 FuncData::Closure(c) => K::Closure(c.code.kind == crate::ast::FuncKind::DerivedCtor),
                 FuncData::Native { f, .. } => K::Native(f.clone()),
+                FuncData::Builtin { f, .. } => K::Builtin(*f),
                 FuncData::Bound { target, args, .. } => K::Bound(*target, args.clone()),
                 FuncData::Intern { .. } | FuncData::GenMethod(_) => return Err(self.type_error("value is not a constructor")),
             },
@@ -508,6 +588,10 @@ impl Runtime {
             K::Native(nf) => {
                 self.safepoint_light()?;
                 self.call_native(&nf, Value::Undefined, args, new_target)
+            }
+            K::Builtin(bf) => {
+                self.safepoint_light()?;
+                self.call_builtin(bf, Value::Undefined, args, new_target)
             }
             K::Bound(t, mut bargs) => {
                 bargs.extend_from_slice(args);
@@ -545,7 +629,7 @@ impl Runtime {
         Ok(fallback)
     }
 
-    pub(crate) fn make_closure(&mut self, code: Arc<FuncCode>, atoms: Rc<[Atom]>) -> ObjId {
+    pub(crate) fn make_closure(&mut self, code: Rc<crate::rtcode::Code>) -> ObjId {
         use crate::ast::FuncKind;
         let (env, this_val, new_target, home, ctor_callee) = match self.frames.last() {
             Some(fr) if code.kind == FuncKind::Arrow => (fr.env, fr.this, fr.new_target, fr.home, fr.ctor_callee),
@@ -554,13 +638,27 @@ impl Runtime {
         };
         let kind = code.kind;
         let length = code.length;
-        let name = code.name.clone();
         let (is_async, is_gen) = (code.is_async, code.is_gen);
-        let c = Closure { code, atoms, env, this_val, new_target, home, ctor_callee, fields: None };
+        let name_atom = match code.name_atom.get() {
+            Some(a) => a,
+            None => {
+                let a = if code.name.is_empty() { A_EMPTY } else { self.intern16(&code.name) };
+                code.name_atom.set(Some(a));
+                a
+            }
+        };
+        let c = Closure { code, env, this_val, new_target, home, ctor_callee, fields: None };
         let proto = self.intr.function_proto;
-        let f = self.alloc(Object::new(proto, ObjKind::Function(Box::new(FuncData::Closure(c)))));
+        let data = match self.func_pool.pop() {
+            Some(mut b) => {
+                *b = FuncData::Closure(c);
+                b
+            }
+            None => Box::new(FuncData::Closure(c)),
+        };
+        let f = self.alloc(Object::new(proto, ObjKind::Function(data)));
         self.define_value(f, PropKey::Str(A_LENGTH), Value::Number(length as f64), CONFIGURABLE);
-        let nv = if name.is_empty() { self.atom_value(A_EMPTY) } else { Value::String(StrId::from_atom(self.intern16(&name))) };
+        let nv = Value::String(StrId::from_atom(name_atom));
         self.define_value(f, PropKey::Str(A_NAME), nv, CONFIGURABLE);
         if is_gen {
             // generator functions are not constructors; `prototype` is what their generators inherit from
@@ -578,9 +676,20 @@ impl Runtime {
     pub(crate) fn new_native(&mut self, name: &str, arity: u32, f: NativeFn, ctor: bool) -> ObjId {
         let proto = self.intr.function_proto;
         let o = self.alloc(Object::new(proto, ObjKind::Function(Box::new(FuncData::Native { f, ctor }))));
+        self.name_function(o, name, arity);
+        o
+    }
+
+    pub(crate) fn new_builtin(&mut self, name: &str, arity: u32, f: BuiltinFn, ctor: bool) -> ObjId {
+        let proto = self.intr.function_proto;
+        let o = self.alloc(Object::new(proto, ObjKind::Function(Box::new(FuncData::Builtin { f, ctor }))));
+        self.name_function(o, name, arity);
+        o
+    }
+
+    fn name_function(&mut self, o: ObjId, name: &str, arity: u32) {
         self.define_value(o, PropKey::Str(A_LENGTH), Value::Number(arity as f64), CONFIGURABLE);
         let n = self.new_str(name);
         self.define_value(o, PropKey::Str(A_NAME), n, CONFIGURABLE);
-        o
     }
 }

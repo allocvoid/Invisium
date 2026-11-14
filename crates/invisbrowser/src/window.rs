@@ -4,7 +4,8 @@ use crate::app::Browser;
 use crate::loader::{NetEvent, Sink};
 use invis_chrome::{Action, Chrome, ChromeState, CursorKind, Input, Key, Mods, MouseButton, Theme};
 use invisium::draw::{DrawList, Glyph, Layer, Rect, Rgba, NO_RADII};
-use invisium::page::{PageAction, PointerButton, PointerKind};
+use crate::msg::{PageKey, Pointer, ToPage};
+use invisium::page::{PointerButton, PointerKind};
 use invisium_gfx::{GpuOptions, Renderer};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -17,6 +18,8 @@ use winit::window::{CursorIcon, Window, WindowId};
 
 pub enum UserEvent {
     Net(NetEvent),
+    /// A page thread has news (see `Browser::poll_pages`).
+    PageNews,
 }
 
 struct Clip(Option<arboard::Clipboard>);
@@ -115,7 +118,9 @@ struct App {
     /// The buttons that went down on the page and are still held (see `press_bit`), and the
     /// page they went down on.
     page_press: u8,
-    page_press_id: u32,
+    /// (tab, navigation)
+    page_press_id: u64,
+    page_press_nav: u64,
     /// Where the page is drawn, in logical pixels.
     page_rect: Rect,
     last_click: (Instant, f32, f32, u8),
@@ -145,6 +150,13 @@ struct App {
     shown_tab: u64,
     start_url: Option<String>,
     quit: bool,
+    /// `INVIS_WINDOW_SHOT="<ms> <path.png>"`: when to write what the window shows, and where.
+    shot: Option<(Instant, std::path::PathBuf)>,
+    exit_code: i32,
+    /// A `UserEvent::PageNews` is on its way (page threads wake the loop once per batch).
+    news_flag: Arc<std::sync::atomic::AtomicBool>,
+    /// `take_shot` is bringing the picture up to date (nothing is presented meanwhile).
+    shooting: bool,
 }
 
 impl App {
@@ -226,6 +238,7 @@ impl App {
         match a {
             Action::NewTab => {
                 self.browser.active = self.browser.new_tab("invis://newtab");
+                self.browser.tell_active();
                 self.chrome.focus_address(true);
             }
             Action::CloseTab(id) => {
@@ -260,23 +273,106 @@ impl App {
         }
     }
 
-    fn page_action(&mut self, a: PageAction) {
-        let active = self.browser.active;
-        match a {
-            PageAction::None => {}
-            PageAction::Redraw => self.redraw_soon(),
-            PageAction::Navigate { url, new_tab } => {
-                let from = self.browser.shown_url(active);
-                self.browser.navigate_from_page(active, &from, &url, None, new_tab);
-                self.sync();
+    /// Send a message to the visible tab's pages.
+    fn to_active(&mut self, msg: ToPage) {
+        let a = self.browser.active;
+        self.browser.to_page(a, msg);
+    }
+
+    /// Act on what the pages said: the pointer's cursor and link, a wheel no frame took, a file
+    /// dialog, pixels for the GPU, chrome state and pictures that changed.
+    fn page_news(&mut self) {
+        // web font faces no page holds any more get their ids back (`app_fonts.rs`)
+        let renderer = &mut self.renderer;
+        self.browser.font_upkeep(&mut || {
+            if let Some(r) = renderer.as_mut() {
+                r.trim();
             }
-            PageAction::Submit { url, body, content_type } => {
-                let from = self.browser.shown_url(active);
-                self.browser.navigate_from_page(active, &from, &url, body.map(|b| (b, content_type)), false);
-                self.sync();
+        });
+        if let Some((cursor, link)) = self.browser.hover.take() {
+            self.set_cursor(match cursor {
+                Some(PointerKind::Pointer) => CursorKind::Pointer,
+                Some(PointerKind::Text) => CursorKind::Text,
+                _ => CursorKind::Default,
+            });
+            if link != self.browser.status {
+                self.browser.status = link;
+                self.browser.changed = true;
             }
-            PageAction::PickFiles { control, multiple, accept } => self.pick_files(control, multiple, &accept),
         }
+        if let Some(dy) = self.browser.wheel_left.take() {
+            self.scroll_smoothly(dy);
+        }
+        if let Some((tab, control, multiple, accept)) = self.browser.pick.take() {
+            if self.browser.tabs.get(self.browser.active).is_some_and(|t| t.id == tab) {
+                self.pick_files(control, multiple, &accept);
+            }
+        }
+        if self.flush_uploads() {
+            self.browser.redraw = true;
+        }
+        if self.browser.fresh_frame && !self.wants_frames() {
+            // a page thread's new picture: show it now (while the page animates, the next
+            // animation frame shows it and asks for the one after: one picture per frame, as
+            // on the window's thread)
+            self.browser.redraw = true;
+        }
+        if self.not_responding_shown() && !self.browser.active_not_responding() {
+            self.browser.changed = true;
+        }
+        if std::mem::take(&mut self.browser.changed) {
+            self.sync();
+        }
+        if std::mem::take(&mut self.browser.redraw) {
+            self.redraw_soon();
+        }
+    }
+
+    /// The status area shows that the visible page does not answer.
+    fn not_responding_shown(&self) -> bool {
+        self.state.status.as_deref() == Some(crate::app_nav::NOT_RESPONDING_LINE)
+    }
+
+    /// The user asked to stop the page that does not answer (Escape, or a click on the line).
+    fn stop_unresponsive(&mut self) -> bool {
+        if !self.not_responding_shown() || !self.browser.active_not_responding() {
+            return false;
+        }
+        let a = self.browser.active;
+        self.browser.tabs[a].pages.stop_script();
+        self.sync();
+        true
+    }
+
+    /// (x, y) in the window is on the status line (the chrome draws it at the bottom left of
+    /// the page area, 24 px high, at most 60 % of its width).
+    fn on_status_line(&self, x: f32, y: f32) -> bool {
+        let r = self.page_rect;
+        x >= r.x && x <= r.x + r.w * 0.6 && y >= r.y + r.h - 24.0 && y <= r.y + r.h
+    }
+
+    /// Put the pixels pages handed over on the GPU and tell them the ids. True if any.
+    fn flush_uploads(&mut self) -> bool {
+        let mut any = false;
+        for _ in 0..4 {
+            let ups = std::mem::take(&mut self.browser.uploads);
+            if ups.is_empty() {
+                break;
+            }
+            any = true;
+            let mut by_tab: Vec<(u64, Vec<(u64, invisium::draw::ImageId)>)> = Vec::new();
+            for (tab, key, w, h, rgba) in ups {
+                let id = self.renderer.as_mut().map_or(0, |r| r.create_image(w, h, &rgba));
+                match by_tab.iter_mut().find(|t| t.0 == tab) {
+                    Some(t) => t.1.push((key, id)),
+                    None => by_tab.push((tab, vec![(key, id)])),
+                }
+            }
+            for (tab, ids) in by_tab {
+                self.browser.images_uploaded(tab, ids);
+            }
+        }
+        any
     }
 
     /// The page asked for files (the user activated a file control): show the system dialog,
@@ -308,10 +404,7 @@ impl App {
         if files.is_empty() {
             return;
         }
-        if let Some(page) = self.browser.active_page() {
-            page.files_chosen(control, files);
-        }
-        self.browser.tick();
+        self.to_active(ToPage::Files { control, files });
         self.sync();
         self.redraw_soon();
     }
@@ -330,11 +423,25 @@ impl App {
                 'm' => self.mouse_move(x, y),
                 'd' => self.mouse_down(WButton::Left),
                 'w' => self.wheel(step.x),
+                'e' => self.key(&WKey::Named(NamedKey::Escape), None),
+                'n' => {
+                    self.action(Action::NewTab);
+                    self.sync();
+                }
+                'x' => {
+                    // close the first tab, and say how long that took the window
+                    let t = Instant::now();
+                    if let Some(id) = self.browser.tabs.first().map(|t| t.id) {
+                        self.action(Action::CloseTab(id));
+                    }
+                    eprintln!("[test] closing the first tab took {:.1} ms", t.elapsed().as_secs_f64() * 1000.0);
+                    self.sync();
+                }
                 _ => self.mouse_up(MouseButton::Left),
             }
             if std::env::var_os("INVIS_TEST_QUIET").is_none() {
                 let title = self.browser.tabs.get(self.browser.active).map_or(String::new(), |t| t.title.clone());
-                let scroll = self.browser.active_page().map(|p| p.scroll());
+                let scroll = self.browser.tabs.get(self.browser.active).map(|t| t.state.scroll);
                 eprintln!("[test] {} at page {},{} (viewport {:?}, scroll {scroll:?}, title {title:?})", step.what, step.x, step.y, self.browser.viewport);
             }
         }
@@ -347,10 +454,10 @@ impl App {
         if std::mem::take(&mut self.page_press) == 0 {
             return;
         }
-        let id = self.page_press_id;
-        let page = self.browser.tabs.iter_mut().filter_map(|t| t.page.as_mut()).map(|lp| &mut lp.page).find(|p| p.id() == id);
-        if page.map_or(false, |p| p.release_all()) {
-            self.redraw_soon();
+        // the tab whose page the press went to (its page may have changed since: the host
+        // answers for the page it shows)
+        if let Some(idx) = self.browser.index_of(self.page_press_id) {
+            self.browser.to_page(idx, ToPage::Pointer(Pointer::ReleaseAll));
         }
     }
 
@@ -359,8 +466,8 @@ impl App {
         if self.page_press == 0 {
             return false;
         }
-        let id = self.page_press_id;
-        if self.browser.active_page().map(|p| p.id()) != Some(id) {
+        let front = self.browser.tabs.get(self.browser.active).map(|t| (t.id, t.state.nav));
+        if front != Some((self.page_press_id, self.page_press_nav)) {
             self.cancel_page_press();
         }
         self.page_press != 0
@@ -368,9 +475,12 @@ impl App {
 
     /// The pointer is over the window but not over the page.
     fn page_left(&mut self) {
-        if self.browser.active_page().map_or(false, |p| p.mouse_leave()) {
-            self.redraw_soon();
-        }
+        self.to_active(ToPage::Pointer(Pointer::Leave));
+    }
+
+    fn send_mods(&mut self) {
+        let m = self.mods;
+        self.to_active(ToPage::Mods { ctrl: m.ctrl, shift: m.shift, alt: m.alt });
     }
 
     fn mouse_move(&mut self, x: f32, y: f32) {
@@ -396,21 +506,9 @@ impl App {
             self.page_left();
             return;
         };
-        let mods = self.mods;
-        let Some(page) = self.browser.active_page() else { return };
-        page.set_modifiers(mods.ctrl, mods.shift, mods.alt);
-        let h = page.mouse_move(px, py);
-        self.set_cursor(match h.pointer {
-            Some(PointerKind::Pointer) => CursorKind::Pointer,
-            Some(PointerKind::Text) => CursorKind::Text,
-            _ => CursorKind::Default,
-        });
-        if h.link != self.browser.status {
-            self.browser.status = h.link;
-            self.sync();
-        } else if h.changed {
-            self.redraw_soon();
-        }
+        self.send_mods();
+        // the answer (cursor, link) comes back as news
+        self.to_active(ToPage::Pointer(Pointer::Move { x: px, y: py }));
     }
 
     fn mouse_down(&mut self, button: WButton) {
@@ -438,24 +536,23 @@ impl App {
         let clicks = if b == MouseButton::Left && now.duration_since(t) < Duration::from_millis(450) && (x - lx).abs() < 4.0 && (y - ly).abs() < 4.0 { (n % 3) + 1 } else { 1 };
         if b == MouseButton::Left {
             self.last_click = (now, x, y, clicks);
+            if self.on_status_line(x, y) && self.stop_unresponsive() {
+                return;
+            }
         }
         if self.chrome_input(Input::MouseDown { x, y, button: b, clicks }) {
-            if let Some(p) = self.browser.active_page() {
-                p.blur();
-            }
+            self.to_active(ToPage::Key(PageKey::Blur));
             return;
         }
         // the page hears the button go down now; what a click does happens when it comes up
         let Some((px, py)) = self.page_point(x, y) else { return };
         let pb = page_button(b);
-        let mods = self.mods;
         self.page_pressed();
-        let Some(page) = self.browser.active_page() else { return };
-        page.set_modifiers(mods.ctrl, mods.shift, mods.alt);
-        page.press(px, py, pb);
-        let id = page.id();
+        let Some(front) = self.browser.tabs.get(self.browser.active).filter(|t| t.state.nav != 0).map(|t| (t.id, t.state.nav)) else { return };
+        self.send_mods();
+        self.to_active(ToPage::Pointer(Pointer::Down { x: px, y: py, button: pb }));
         self.page_press |= press_bit(pb);
-        self.page_press_id = id;
+        (self.page_press_id, self.page_press_nav) = front;
         self.redraw_soon();
     }
 
@@ -468,19 +565,15 @@ impl App {
         }
         self.page_press &= !press_bit(pb);
         let point = self.page_point(x, y);
-        let mods = self.mods;
-        let Some(page) = self.browser.active_page() else { return };
-        page.set_modifiers(mods.ctrl, mods.shift, mods.alt);
+        let ctrl = self.mods.ctrl;
+        self.send_mods();
         match point {
             Some((px, py)) => {
-                let a = page.release(px, py, pb, mods.ctrl);
                 self.caret_on = true;
                 self.caret_elapsed = 0;
-                self.page_action(a);
+                self.to_active(ToPage::Pointer(Pointer::Up { x: px, y: py, button: pb, new_tab: ctrl }));
             }
-            None => {
-                page.release_outside(pb);
-            }
+            None => self.to_active(ToPage::Pointer(Pointer::UpOutside { button: pb })),
         }
         self.redraw_soon();
     }
@@ -491,13 +584,11 @@ impl App {
             return;
         }
         let z = self.zoom();
-        // a frame under the pointer scrolls first; the page moves once the frame cannot
+        // a frame under the pointer scrolls first; the page moves once the frame cannot (the
+        // host answers `WheelLeft` and the news glides the document)
         if let Some((px, py)) = self.page_point(x, y) {
-            let in_frame = self.browser.active_page().map_or(false, |p| p.scroll_frame_at(px, py, 0.0, dy_px / z));
-            if in_frame {
-                self.redraw_soon();
-                return;
-            }
+            self.to_active(ToPage::Wheel { x: px, y: py, dy: dy_px / z });
+            return;
         }
         self.scroll_smoothly(dy_px / z);
     }
@@ -507,9 +598,11 @@ impl App {
     fn scroll_smoothly(&mut self, dy: f32) -> bool {
         let Some(tab) = self.browser.tabs.get(self.browser.active) else { return false };
         let key = (tab.id, tab.nav);
-        let Some(page) = self.browser.active_page() else { return false };
-        let (_, sy) = page.scroll();
-        let max = (page.content_size().1 - page.viewport().1).max(0.0);
+        if tab.state.nav == 0 {
+            return false;
+        }
+        let sy = tab.state.scroll.1;
+        let max = (tab.state.content.1 - tab.state.viewport.1).max(0.0);
         // further input adds to where the page is already heading
         let from = match self.scroll_goal {
             Some((t, n, goal)) if (t, n) == key => goal,
@@ -528,12 +621,12 @@ impl App {
     /// Move a gliding scroll one frame along. `dt_ms` is the time since the previous frame.
     fn step_scroll(&mut self, dt_ms: f32) {
         let Some((t, n, goal)) = self.scroll_goal else { return };
-        let same = self.browser.tabs.get(self.browser.active).map_or(false, |tab| (tab.id, tab.nav) == (t, n));
-        let Some(page) = self.browser.active_page().filter(|_| same) else {
+        let active = self.browser.active;
+        let Some(tab) = self.browser.tabs.get_mut(active).filter(|tab| (tab.id, tab.nav) == (t, n) && tab.state.nav != 0) else {
             self.scroll_goal = None;
             return;
         };
-        let (sx, sy) = page.scroll();
+        let (sx, sy) = tab.state.scroll;
         let left = goal - sy;
         let k = 1.0 - (-dt_ms.clamp(1.0, 100.0) / SCROLL_EASE_MS).exp();
         let mut step = left * k;
@@ -541,13 +634,21 @@ impl App {
             step = left.signum() * left.abs().min(1.0);
         }
         let done = (left - step).abs() < 0.5;
-        let moved = page.scroll_to(sx, if done { goal } else { sy + step });
+        // the window paints the new position at once; the page's answer confirms (or clamps) it
+        let max = (tab.state.content.1 - tab.state.viewport.1).max(0.0);
+        let y = (if done { goal } else { sy + step }).clamp(0.0, max);
+        let moved = (y - sy).abs() > 0.01;
+        tab.state.scroll.1 = y;
+        self.to_active(ToPage::ScrollTo { x: sx, y });
         if done || !moved {
             self.scroll_goal = None;
         }
     }
 
     fn key(&mut self, key: &WKey, text: Option<&str>) {
+        if matches!(key, WKey::Named(NamedKey::Escape)) && self.stop_unresponsive() {
+            return;
+        }
         let mapped = match key {
             WKey::Named(n) => match n {
                 NamedKey::Enter => Some(Key::Enter),
@@ -583,12 +684,11 @@ impl App {
                 if self.chrome_input(Input::Text(t.to_string())) {
                     return;
                 }
-                let has_focus = self.browser.active_page().map_or(false, |p| p.has_text_focus());
+                let has_focus = self.browser.tabs.get(self.browser.active).is_some_and(|t| t.state.text_focus);
                 if has_focus {
-                    let a = self.browser.active_page().map(|p| p.text_input(t)).unwrap_or(PageAction::None);
                     self.caret_on = true;
                     self.caret_elapsed = 0;
-                    self.page_action(a);
+                    self.to_active(ToPage::Text(t.to_string()));
                     return;
                 }
             }
@@ -596,18 +696,13 @@ impl App {
         // keys the chrome did not want go to the page
         let z = self.zoom();
         let view_h = self.page_rect.h / z;
-        let Some(page) = self.browser.active_page() else { return };
-        let text_focus = page.has_text_focus();
-        let action = match mapped {
-            Some(Key::Backspace) if text_focus => page.backspace(),
-            Some(Key::Enter) if text_focus => page.enter(),
-            Some(Key::Escape) if text_focus => {
-                page.blur();
-                PageAction::Redraw
-            }
+        let Some(tab) = self.browser.tabs.get(self.browser.active).filter(|t| t.state.nav != 0) else { return };
+        let text_focus = tab.state.text_focus;
+        match mapped {
+            Some(Key::Backspace) if text_focus => self.to_active(ToPage::Key(PageKey::Backspace)),
+            Some(Key::Enter) if text_focus => self.to_active(ToPage::Key(PageKey::Enter)),
+            Some(Key::Escape) if text_focus => self.to_active(ToPage::Key(PageKey::Escape)),
             Some(k) if !text_focus => {
-                let (_, sy) = page.scroll();
-                let _ = sy;
                 let glide = match k {
                     Key::Down => Some(48.0),
                     Key::Up => Some(-48.0),
@@ -615,20 +710,11 @@ impl App {
                     Key::PageUp => Some(-view_h * 0.9),
                     _ => None,
                 };
-                let moved = match k {
-                    Key::Home => page.scroll_to(0.0, 0.0),
-                    Key::End => page.scroll_to(0.0, f32::MAX),
-                    _ => false,
-                };
                 if let Some(dy) = glide {
                     self.scroll_smoothly(dy);
-                } else if moved {
+                } else if matches!(k, Key::Home | Key::End) {
                     self.scroll_goal = None;
-                }
-                if moved {
-                    PageAction::Redraw
-                } else {
-                    PageAction::None
+                    self.to_active(ToPage::Key(if matches!(k, Key::Home) { PageKey::Home } else { PageKey::End }));
                 }
             }
             _ => {
@@ -636,10 +722,8 @@ impl App {
                 if typing && !text_focus && text == Some(" ") {
                     self.scroll_smoothly(view_h * 0.9);
                 }
-                PageAction::None
             }
-        };
-        self.page_action(action);
+        }
     }
 
     fn tick(&mut self) {
@@ -655,25 +739,22 @@ impl App {
         if self.chrome.tick(dt, &self.state) {
             self.redraw_soon();
         }
-        if self.browser.tick() {
-            self.sync();
-        }
+        self.browser.tick();
         self.caret_elapsed += dt;
         if self.caret_elapsed >= 530 {
             self.caret_elapsed = 0;
             self.caret_on = !self.caret_on;
             let on = self.caret_on;
-            if let Some(p) = self.browser.active_page() {
-                if p.has_text_focus() {
-                    p.set_caret(on);
-                    self.redraw_soon();
-                }
+            if self.browser.tabs.get(self.browser.active).is_some_and(|t| t.state.text_focus) {
+                self.to_active(ToPage::Caret(on));
             }
         }
-        // the Tor indicator changes without any input while bootstrapping
-        if self.browser.settings.uses_tor() {
+        self.page_news();
+        // the Tor indicator changes without any input while bootstrapping, and the
+        // not-responding line comes and goes while a page is busy
+        if self.browser.settings.uses_tor() || self.browser.active_busy() || self.not_responding_shown() {
             let s = self.browser.chrome_state();
-            if s.tor != self.state.tor {
+            if s.tor != self.state.tor || s.status != self.state.status {
                 self.sync();
             }
         }
@@ -698,7 +779,7 @@ impl App {
 
     fn animating(&mut self) -> bool {
         let loading = self.browser.tabs.iter().any(|t| t.loading());
-        let typing = self.chrome.address_focused() || self.browser.active_page().map_or(false, |p| p.has_text_focus());
+        let typing = self.chrome.address_focused() || self.browser.tabs.get(self.browser.active).is_some_and(|t| t.state.text_focus);
         let tor_boot = self.browser.settings.uses_tor() && self.state.tor != invis_chrome::TorIndicator::On;
         loading || typing || tor_boot
     }
@@ -738,53 +819,29 @@ impl App {
         }
         self.page_rect = Rect::new(content.x + ((content.w - vw * zoom) / 2.0).floor(), content.y, vw * zoom, vh * zoom);
         self.browser.viewport = (vw, vh);
+        self.browser.raster_scale = scale * zoom;
 
-        // release textures of pages that went away
+        // this frame's share of a gliding scroll, then what the page itself has queued for it:
+        // a new picture if anything changed (inline SVGs and canvases go to the GPU and come
+        // back as images, which takes one more round)
+        changed |= self.scroll_goal.is_some();
+        self.step_scroll(dt_ms);
+        // a page thread's picture that came in since the last frame is drawn now (`fresh_frame`)
+        // while the page makes the next one: it answers later, never while the window waits
+        self.browser.poll_pages();
+        self.browser.frame_active();
+        self.browser.poll_pages();
+        if self.flush_uploads() {
+            self.browser.frame_active();
+        }
+        changed |= std::mem::take(&mut self.browser.fresh_frame);
+        self.page_news();
+
+        // release textures of pages that went away (after the page let go of them)
         if let Some(r) = self.renderer.as_mut() {
             for id in self.browser.dropped_images.drain(..) {
                 r.drop_image(id);
             }
-        }
-
-        // this frame's share of a gliding scroll, then what the page itself has queued for it
-        changed |= self.scroll_goal.is_some();
-        self.step_scroll(dt_ms);
-        let (tab_before, title_before) = self.browser.tabs.get(self.browser.active).map_or((0, String::new()), |t| (t.nav, t.title.clone()));
-        self.browser.frame_active();
-        if self.browser.tabs.get(self.browser.active).map_or(false, |t| t.nav != tab_before || t.title != title_before) {
-            self.sync();
-        }
-
-        let active = self.browser.active;
-        let mut canvas = Rgba::WHITE;
-        let mut scroll = (0.0, 0.0);
-        let mut content_h = 0.0;
-        {
-            let Browser { tabs, fonts, .. } = &mut self.browser;
-            if let Some(lp) = tabs.get_mut(active).and_then(|t| t.page.as_mut()) {
-                lp.page.set_viewport(vw, vh);
-                changed |= lp.page.update(&mut fonts.borrow_mut());
-                if let Some(r) = self.renderer.as_mut() {
-                    let mut upload = |w: u32, h: u32, px: &[u8]| r.create_image(w, h, px);
-                    if crate::loader::rasterize_inline_svgs(&mut lp.page, scale * zoom, &mut upload) {
-                        changed |= lp.page.update(&mut fonts.borrow_mut());
-                    }
-                    if crate::loader::upload_canvases(&mut lp.page, &mut upload) {
-                        changed |= lp.page.update(&mut fonts.borrow_mut());
-                    }
-                    // an inline SVG that was drawn again leaves its old texture behind
-                    for id in lp.page.take_stale_images() {
-                        r.drop_image(id);
-                    }
-                }
-                canvas = lp.page.canvas_color();
-                scroll = lp.page.scroll();
-                content_h = lp.page.content_size().1;
-            }
-        }
-        // layout can reveal more resources (background images)
-        if active < self.browser.tabs.len() {
-            self.browser.pump(active);
         }
 
         // a frame that exists only because the page is animating, and in which nothing moved
@@ -793,7 +850,29 @@ impl App {
             return;
         }
         self.redraw_wanted.set(false);
+        if self.shooting {
+            // (`take_shot` draws offscreen: presenting to a covered window can block)
+            return;
+        }
         self.presented = true;
+        if let Err(e) = self.draw(None) {
+            eprintln!("render: {e}");
+        }
+    }
+
+    /// Draw the chrome and the visible page's latest picture: to the window, or (`png`) into
+    /// an offscreen picture of the window's size written to that file.
+    fn draw(&mut self, png: Option<&std::path::Path>) -> Result<(), String> {
+        let Some(window) = self.window.clone() else { return Err("no window".into()) };
+        let size = window.inner_size();
+        let scale = window.scale_factor() as f32;
+        let zoom = self.zoom();
+        let vh = self.browser.viewport.1;
+        let active = self.browser.active;
+        let (canvas, scroll, content_h) = match self.browser.tabs.get(active) {
+            Some(t) => (t.frame.as_ref().map_or(Rgba::WHITE, |f| f.canvas), t.state.scroll, t.state.content.1),
+            None => (Rgba::WHITE, (0.0, 0.0), 0.0),
+        };
 
         self.chrome_list.clear();
         self.chrome_glyphs.clear();
@@ -815,19 +894,40 @@ impl App {
 
         let full = Rect::new(0.0, 0.0, size.width as f32, size.height as f32);
         let no_glyphs: [Glyph; 0] = [];
-        let page = self.browser.tabs.get(active).and_then(|t| t.page.as_ref()).map(|lp| &lp.page);
+        // (a picture of the page the tab no longer shows is never drawn)
+        let page = self.browser.tabs.get(active).and_then(|t| t.frame.as_ref().filter(|f| f.nav == t.state.nav));
         let mut layers: Vec<Layer> = Vec::with_capacity(4);
         layers.push(Layer { list: &self.under, glyphs: &no_glyphs, viewport: full, scroll: (0.0, 0.0), scale: 1.0 });
-        if let Some(p) = page {
-            layers.push(Layer { list: p.display_list(), glyphs: p.glyphs(), viewport: pr, scroll, scale: scale * zoom });
+        if let Some(f) = page {
+            layers.push(Layer { list: &f.list, glyphs: &f.glyphs, viewport: pr, scroll, scale: scale * zoom });
         }
         layers.push(Layer { list: &self.over, glyphs: &no_glyphs, viewport: full, scroll: (0.0, 0.0), scale: 1.0 });
         layers.push(Layer { list: &self.chrome_list, glyphs: &self.chrome_glyphs, viewport: full, scroll: (0.0, 0.0), scale });
-        if let Some(r) = self.renderer.as_mut() {
-            if let Err(e) = r.render(&layers, &*self.browser.fonts.borrow(), BACKDROP) {
-                eprintln!("render: {e}");
-            }
+        let Some(r) = self.renderer.as_mut() else { return Err("no renderer".into()) };
+        match png {
+            Some(path) => r.render_to_png(&layers, &*self.browser.fonts.borrow(), BACKDROP, path),
+            None => r.render(&layers, &*self.browser.fonts.borrow(), BACKDROP),
         }
+    }
+
+    /// `INVIS_WINDOW_SHOT`: bring the picture up to date, write what the window shows as a
+    /// PNG, and end the program.
+    fn take_shot(&mut self, el: &ActiveEventLoop) {
+        let Some((_, path)) = self.shot.take() else { return };
+        self.redraw_wanted.set(true);
+        self.shooting = true;
+        self.frame();
+        self.exit_code = match self.draw(Some(&path)) {
+            Ok(()) => {
+                eprintln!("[shot] wrote {}", path.display());
+                0
+            }
+            Err(e) => {
+                eprintln!("[shot] failed: {e}");
+                1
+            }
+        };
+        el.exit();
     }
 }
 
@@ -857,10 +957,7 @@ impl ApplicationHandler<UserEvent> for App {
                 // pages that run scripts draw their WebGL canvases with the renderer's device
                 let dev = r.gl_device();
                 for tab in &mut self.browser.tabs {
-                    let pages = tab.incoming.iter_mut().map(|(lp, _)| lp).chain(tab.page.iter_mut());
-                    for lp in pages.filter(|lp| !lp.internal) {
-                        lp.page.for_each_page(&mut |p| p.set_gl_device(dev.clone()));
-                    }
+                    tab.pages.set_gl_device(dev.clone());
                 }
                 self.browser.gl_device = Some(dev);
                 self.renderer = Some(r);
@@ -872,8 +969,10 @@ impl ApplicationHandler<UserEvent> for App {
             }
         }
         self.window = Some(window);
+        self.shot = window_shot();
         let start = self.start_url.take().unwrap_or_else(|| "invis://newtab".into());
         self.browser.active = self.browser.new_tab(&start);
+        self.browser.tell_active();
         if start == "invis://newtab" {
             self.chrome.focus_address(true);
         }
@@ -882,20 +981,24 @@ impl ApplicationHandler<UserEvent> for App {
 
     fn user_event(&mut self, _el: &ActiveEventLoop, event: UserEvent) {
         self.stats.user_events += 1;
-        let UserEvent::Net(ev) = event;
-        let App { browser, renderer, .. } = self;
-        let mut upload = |w: u32, h: u32, rgba: &[u8]| match renderer.as_mut() {
-            Some(r) => r.create_image(w, h, rgba),
-            None => 0,
-        };
-        browser.on_net(ev, &mut upload);
-        // a result can unblock scripts or complete the load: let them run now, not at the next timer
-        browser.tick();
-        self.sync();
+        match event {
+            UserEvent::Net(ev) => {
+                self.browser.on_net(ev);
+                // a result can unblock scripts or complete the load: let them run now, not at
+                // the next timer
+                self.browser.tick();
+            }
+            UserEvent::PageNews => {
+                self.news_flag.store(false, std::sync::atomic::Ordering::SeqCst);
+                self.browser.poll_pages();
+            }
+        }
+        self.page_news();
     }
 
     fn window_event(&mut self, el: &ActiveEventLoop, _id: WindowId, event: WindowEvent) {
         self.stats.window_events += 1;
+        let redraw_event = matches!(event, WindowEvent::RedrawRequested);
         match event {
             WindowEvent::CloseRequested => el.exit(),
             WindowEvent::Resized(size) => {
@@ -928,10 +1031,7 @@ impl ApplicationHandler<UserEvent> for App {
             WindowEvent::ModifiersChanged(m) => {
                 let s = m.state();
                 self.mods = Mods { ctrl: s.control_key(), shift: s.shift_key(), alt: s.alt_key() };
-                let m = self.mods;
-                if let Some(p) = self.browser.active_page() {
-                    p.set_modifiers(m.ctrl, m.shift, m.alt);
-                }
+                self.send_mods();
             }
             WindowEvent::CursorMoved { position, .. } => {
                 let scale = self.window.as_ref().map_or(1.0, |w| w.scale_factor() as f32);
@@ -940,11 +1040,11 @@ impl ApplicationHandler<UserEvent> for App {
             WindowEvent::CursorLeft { .. } => {
                 self.chrome_input(Input::MouseLeave);
                 // a page that holds the pointer for a press keeps it beyond the window's edge
-                let changed = !self.page_pressed() && self.browser.active_page().map_or(false, |p| p.mouse_leave());
+                if !self.page_pressed() {
+                    self.page_left();
+                }
                 if self.browser.status.take().is_some() {
                     self.sync();
-                } else if changed {
-                    self.redraw_soon();
                 }
             }
             WindowEvent::MouseInput { state, button, .. } => match state {
@@ -977,6 +1077,9 @@ impl ApplicationHandler<UserEvent> for App {
             }
             _ => {}
         }
+        if !redraw_event {
+            self.page_news();
+        }
         if self.quit {
             el.exit();
         }
@@ -993,7 +1096,36 @@ impl ApplicationHandler<UserEvent> for App {
         }
     }
 
+    fn exiting(&mut self, _el: &ActiveEventLoop) {
+        // never waits for a script: they are stopped, and a thread that does not end soon is
+        // left to end alone
+        self.browser.shutdown_pages(Duration::from_millis(500));
+    }
+
     fn about_to_wait(&mut self, el: &ActiveEventLoop) {
+        // a minimised or covered window's front tab is throttled like a background tab
+        let visible = self.window.is_some() && !self.out_of_sight();
+        if visible != self.browser.window_visible {
+            self.browser.window_visible = visible;
+            self.browser.tell_active();
+        }
+        self.wait(el);
+        // a window picture that is due wakes the loop in any case, and so does a busy page (its
+        // not-responding line has to come up even though the page says nothing)
+        let busy = (self.browser.active_busy() || self.not_responding_shown()).then(|| Instant::now() + Duration::from_millis(250));
+        // WebGL work left over from this turn's budget is served in the next one, soon
+        let gl = self.browser.gl_backlog().then(|| Instant::now() + Duration::from_millis(2));
+        if let Some(due) = self.shot.as_ref().map(|s| s.0).into_iter().chain(busy).chain(gl).min() {
+            match el.control_flow() {
+                ControlFlow::WaitUntil(t) if t <= due => {}
+                _ => el.set_control_flow(ControlFlow::WaitUntil(due)),
+            }
+        }
+    }
+}
+
+impl App {
+    fn wait(&mut self, el: &ActiveEventLoop) {
         // Sleep until input arrives unless something on screen is still changing.
         // A page timer also wakes the loop, but never more often than every 4 ms (once a
         // second while the window cannot be seen).
@@ -1013,6 +1145,12 @@ impl ApplicationHandler<UserEvent> for App {
             self.stats.branch[branch] += 1;
             let extra = format!("out-of-sight {} page-wants-frame {}", self.out_of_sight(), self.browser.active_wants_frame());
             self.stats.report(&extra);
+        }
+        if let Some(due) = self.shot.as_ref().map(|s| s.0) {
+            if Instant::now() >= due {
+                self.take_shot(el);
+                return;
+            }
         }
         if let Some(due) = self.play_test_input() {
             // a step of the test input is waiting: come back for it even if nothing else happens
@@ -1083,6 +1221,16 @@ fn test_steps(start: Instant) -> Vec<TestStep> {
     out
 }
 
+/// `INVIS_WINDOW_SHOT="<milliseconds> <path.png>"`: that long after the window opened, write
+/// what it shows (chrome and page, at the window's size) as a PNG and exit with code 0.
+fn window_shot() -> Option<(Instant, std::path::PathBuf)> {
+    let text = std::env::var("INVIS_WINDOW_SHOT").ok()?;
+    let (ms, path) = text.trim().split_once(char::is_whitespace)?;
+    let ms: u64 = ms.trim().parse().ok()?;
+    let path = path.trim();
+    (!path.is_empty()).then(|| (Instant::now() + Duration::from_millis(ms), std::path::PathBuf::from(path)))
+}
+
 fn page_button(b: MouseButton) -> PointerButton {
     match b {
         MouseButton::Left => PointerButton::Primary,
@@ -1113,9 +1261,22 @@ pub fn run(start_url: Option<String>) -> i32 {
         let _ = proxy.send_event(UserEvent::Net(ev));
     });
     let now = Instant::now();
+    let mut browser = Browser::new(sink);
+    // every tab's pages on a thread of their own, unless INVIS_PAGE_THREAD=0 (same-thread mode,
+    // for comparison and as a fallback)
+    let news_flag = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    if std::env::var("INVIS_PAGE_THREAD").map_or(true, |v| v.trim() != "0") {
+        let proxy = event_loop.create_proxy();
+        let flag = news_flag.clone();
+        browser.page_wake = Some(Arc::new(move || {
+            if !flag.swap(true, std::sync::atomic::Ordering::SeqCst) {
+                let _ = proxy.send_event(UserEvent::PageNews);
+            }
+        }));
+    }
     let mut app = App {
         stats: LoopStats { on: std::env::var_os("INVIS_LOOP_DEBUG").is_some(), ..LoopStats::default() },
-        browser: Browser::new(sink),
+        browser,
         chrome: Chrome::new(Theme::invis()),
         state: ChromeState::default(),
         window: None,
@@ -1129,6 +1290,7 @@ pub fn run(start_url: Option<String>) -> i32 {
         cursor: (0.0, 0.0),
         page_press: 0,
         page_press_id: 0,
+        page_press_nav: 0,
         page_rect: Rect::ZERO,
         last_click: (now, 0.0, 0.0, 0),
         test_input: test_steps(now),
@@ -1146,9 +1308,13 @@ pub fn run(start_url: Option<String>) -> i32 {
         shown_tab: 0,
         start_url,
         quit: false,
+        shot: None,
+        exit_code: 0,
+        news_flag,
+        shooting: false,
     };
     match event_loop.run_app(&mut app) {
-        Ok(()) => 0,
+        Ok(()) => app.exit_code,
         Err(e) => {
             eprintln!("event loop error: {e}");
             1

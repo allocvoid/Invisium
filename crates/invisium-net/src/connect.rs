@@ -20,9 +20,32 @@ use tokio::net::TcpStream;
 pub(crate) trait Io: AsyncRead + AsyncWrite + Unpin + Send {}
 impl<T: AsyncRead + AsyncWrite + Unpin + Send> Io for T {}
 
+/// TLS for everything but fetches that may use HTTP/2: ALPN offers `http/1.1` only.
 pub(crate) fn tls_config() -> Arc<rustls::ClientConfig> {
+    tls_config_with(&[b"http/1.1"])
+}
+
+/// TLS for fetches with HTTP/2 on: ALPN offers `h2`, then `http/1.1`.
+pub(crate) fn tls_config_h2() -> Arc<rustls::ClientConfig> {
+    tls_config_with(&[b"h2", b"http/1.1"])
+}
+
+fn tls_config_with(alpn: &[&[u8]]) -> Arc<rustls::ClientConfig> {
     let mut roots = rustls::RootCertStore::empty();
     roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
+    tls_config_roots(alpn, roots)
+}
+
+/// `tls_config()` and `tls_config_h2()` trusting only the test CA (tests' TLS servers).
+#[cfg(test)]
+pub(crate) fn test_tls_configs() -> (Arc<rustls::ClientConfig>, Arc<rustls::ClientConfig>) {
+    let mut roots = rustls::RootCertStore::empty();
+    let ca = rustls::pki_types::CertificateDer::from(&include_bytes!("testdata/test-ca.der")[..]);
+    roots.add(ca).expect("test CA");
+    (tls_config_roots(&[b"http/1.1"], roots.clone()), tls_config_roots(&[b"h2", b"http/1.1"], roots))
+}
+
+fn tls_config_roots(alpn: &[&[u8]], roots: rustls::RootCertStore) -> Arc<rustls::ClientConfig> {
     let mut cfg = rustls::ClientConfig::builder_with_provider(Arc::new(
         rustls::crypto::ring::default_provider(),
     ))
@@ -30,7 +53,7 @@ pub(crate) fn tls_config() -> Arc<rustls::ClientConfig> {
     .expect("the ring provider supports the default TLS versions")
     .with_root_certificates(roots)
     .with_no_client_auth();
-    cfg.alpn_protocols = vec![b"http/1.1".to_vec()];
+    cfg.alpn_protocols = alpn.iter().map(|p| p.to_vec()).collect();
     // Session tickets / IDs let servers link visits together.
     cfg.resumption = rustls::client::Resumption::disabled();
     Arc::new(cfg)
@@ -52,6 +75,8 @@ pub(crate) struct Conn {
     /// Dialled directly to a host that resolved to a local address: a request guarded by
     /// private-network protection must never be given this connection from the pool.
     pub local_peer: bool,
+    /// The server picked `h2` in the TLS handshake: the connection speaks HTTP/2.
+    pub h2: bool,
     _guard: ConnGuard,
 }
 
@@ -112,6 +137,13 @@ pub(crate) struct Dialer<'a> {
     /// The request comes from a public page and is not a navigation: refuse to connect when
     /// the name resolves to a local address (see `privnet`).
     pub guard_local: bool,
+    /// TLS for the DoH resolver: offers `h2` when HTTP/2 is on (see `dohwire`).
+    pub tls_doh: &'a Arc<rustls::ClientConfig>,
+    /// TLS to the origin with this configuration instead of `tls` (HTTP/2 offered).
+    pub tls_fetch: Option<&'a Arc<rustls::ClientConfig>>,
+    /// Test seam: a plain-text connection speaks HTTP/2 (prior knowledge).
+    #[cfg(test)]
+    pub prior_knowledge: bool,
     #[cfg(test)]
     pub host_map: Option<TestRoute>,
 }
@@ -189,7 +221,7 @@ impl Dialer<'_> {
             return Ok(r.addrs.iter().map(|(ip, _)| SocketAddr::new(*ip, port)).collect());
         }
         let bare = host.trim_start_matches('[').trim_end_matches(']');
-        self.resolver.resolve(self.tls, self.cfg.dns, bare, port, self.timeout()).await
+        self.resolver.resolve(self.tls_doh, self.cfg.dns, bare, port, self.timeout()).await
     }
 
     /// Resolves and connects directly. The private-network test runs on the resolved addresses
@@ -238,19 +270,24 @@ impl Dialer<'_> {
         check_dns_name(&host)?;
         let fut = async {
             let (stream, route, local_peer) = self.transport(&host, port).await?;
-            let io: Box<dyn Io> = if url.is_secure() {
+            let (io, h2): (Box<dyn Io>, bool) = if url.is_secure() {
                 let bare = host.trim_start_matches('[').trim_end_matches(']').to_string();
                 let name = rustls::pki_types::ServerName::try_from(bare)
                     .map_err(|e| NetError::Tls(format!("invalid server name: {e}")))?;
-                let tls = tokio_rustls::TlsConnector::from(self.tls.clone())
+                let tls = tokio_rustls::TlsConnector::from(self.tls_fetch.unwrap_or(self.tls).clone())
                     .connect(name, stream)
                     .await
                     .map_err(|e| NetError::Tls(e.to_string()))?;
-                Box::new(tls)
+                let h2 = self.tls_fetch.is_some() && tls.get_ref().1.alpn_protocol() == Some(b"h2");
+                (Box::new(tls), h2)
             } else {
-                stream
+                #[cfg(test)]
+                let h2 = self.prior_knowledge;
+                #[cfg(not(test))]
+                let h2 = false;
+                (stream, h2)
             };
-            Ok::<_, NetError>((io, route, local_peer))
+            Ok::<_, NetError>((io, route, local_peer, h2))
         };
         // Tor bootstrapping can take minutes; it gets its own generous bound.
         let limit = if self.cfg.proxy == ProxyConfig::Tor {
@@ -258,7 +295,7 @@ impl Dialer<'_> {
         } else {
             self.timeout()
         };
-        let (io, route, local_peer) =
+        let (io, route, local_peer, h2) =
             tokio::time::timeout(limit, fut).await.map_err(|_| NetError::Timeout)??;
         self.open.fetch_add(1, Ordering::Relaxed);
         Ok(Conn {
@@ -266,6 +303,7 @@ impl Dialer<'_> {
             route,
             generation: self.generation,
             local_peer,
+            h2,
             _guard: ConnGuard(self.open.clone()),
         })
     }

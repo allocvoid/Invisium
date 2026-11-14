@@ -124,7 +124,7 @@ impl Compiler {
                     }
                     None => {
                         // close the iterator so that a generator's `finally` blocks run
-                        self.emit(Op::IterClose);
+                        self.emit(Op::IterEnd);
                     }
                 }
             }

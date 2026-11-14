@@ -3,13 +3,15 @@
 //! identity change, including the ones that were in flight when it happened.
 
 use crate::connect::Conn;
-use std::collections::HashMap;
+use crate::h2client::{H2Conn, Slot};
+use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
+use tokio::sync::watch;
 
-const IDLE_TIMEOUT: Duration = Duration::from_secs(60);
+pub(crate) const IDLE_TIMEOUT: Duration = Duration::from_secs(60);
 const MAX_PER_KEY: usize = 6;
 const MAX_TOTAL: usize = 64;
 
@@ -45,9 +47,68 @@ pub(crate) struct PoolKey {
 
 type Idle = HashMap<PoolKey, Vec<(Conn, Instant)>>;
 
+/// Shared HTTP/2 connections, at most one dial in progress per key, and the keys whose
+/// server picked HTTP/1.1 (their requests do not wait for each other's dials).
+#[derive(Default)]
+struct H2Pool {
+    conns: HashMap<PoolKey, Vec<Arc<H2Conn>>>,
+    dialing: HashMap<PoolKey, (u64, watch::Receiver<()>)>,
+    next_dial: u64,
+    h1_only: HashSet<PoolKey>,
+    /// Dials in progress per key that may become HTTP/2 connections (count toward the cap).
+    pending: HashMap<PoolKey, usize>,
+}
+
+impl H2Pool {
+    /// Whether one more HTTP/2 connection for `key` stays within the per-key cap. Every
+    /// connection whose task has not ended counts, going-away ones included.
+    fn has_room(&mut self, key: &PoolKey, generation: u64) -> bool {
+        let open = self.conns.get_mut(key).map_or(0, |l| {
+            l.retain(|c| !c.ended() && c.generation == generation);
+            l.len()
+        });
+        open + self.pending.get(key).copied().unwrap_or(0) < MAX_PER_KEY
+    }
+}
+
+/// What a request without a usable connection does next.
+pub(crate) enum Turn<'a> {
+    /// Dial; the guard tells the waiters when the dial is over.
+    Dial(DialGuard<'a>),
+    /// Another request is dialling this key: wait for it, then look again.
+    Wait(watch::Receiver<()>),
+    /// The server speaks HTTP/1.1: dial without waiting.
+    H1,
+    /// The key has as many HTTP/2 connections as it may: wait for a stream or a slot.
+    Full,
+}
+
+pub(crate) struct DialGuard<'a> {
+    pool: &'a Pool,
+    key: PoolKey,
+    id: u64,
+    _tx: watch::Sender<()>,
+}
+
+impl Drop for DialGuard<'_> {
+    fn drop(&mut self) {
+        let mut h2 = self.pool.lock_h2();
+        if h2.dialing.get(&self.key).is_some_and(|(id, _)| *id == self.id) {
+            h2.dialing.remove(&self.key);
+        }
+        if let Some(n) = h2.pending.get_mut(&self.key) {
+            *n = n.saturating_sub(1);
+            if *n == 0 {
+                h2.pending.remove(&self.key);
+            }
+        }
+    }
+}
+
 #[derive(Default)]
 pub(crate) struct Pool {
     idle: Mutex<Idle>,
+    h2: Mutex<H2Pool>,
     /// Only changed and compared while `idle` is locked, so a `put` can never slip a
     /// connection in behind a concurrent `reset`.
     generation: AtomicU64,
@@ -56,6 +117,83 @@ pub(crate) struct Pool {
 impl Pool {
     fn lock(&self) -> std::sync::MutexGuard<'_, Idle> {
         self.idle.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn lock_h2(&self) -> std::sync::MutexGuard<'_, H2Pool> {
+        self.h2.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// A stream on a shared HTTP/2 connection for `key` of the current generation, if one
+    /// has room. Connections that ended are dropped from the pool here.
+    pub fn h2_slot(&self, key: &PoolKey, generation: u64) -> Option<(Arc<H2Conn>, Slot)> {
+        let mut h2 = self.lock_h2();
+        if generation != self.generation() {
+            return None;
+        }
+        let list = h2.conns.get_mut(key)?;
+        // Ended connections leave; dead ones still sending their last frames stay counted.
+        list.retain(|c| !c.ended() && c.generation == generation);
+        let found = list.iter().find_map(|c| c.try_reserve().map(|s| (c.clone(), s)));
+        if list.is_empty() {
+            h2.conns.remove(key);
+        }
+        found
+    }
+
+    /// Shares a new HTTP/2 connection under `key`. One dialled under an older generation is
+    /// not shared and is retired (it still carries the request that dialled it).
+    pub fn h2_put(&self, key: PoolKey, conn: Arc<H2Conn>) {
+        let mut h2 = self.lock_h2();
+        if conn.generation != self.generation() {
+            conn.retire();
+            return;
+        }
+        h2.h1_only.remove(&key);
+        h2.conns.entry(key).or_default().push(conn);
+    }
+
+    /// Whether this request dials, waits for another request's dial, dials HTTP/1.1, or
+    /// waits because the key is at its HTTP/2 connection cap.
+    pub fn h2_turn(&self, key: &PoolKey) -> Turn<'_> {
+        let mut h2 = self.lock_h2();
+        if h2.h1_only.contains(key) {
+            return Turn::H1;
+        }
+        if let Some((_, rx)) = h2.dialing.get(key) {
+            return Turn::Wait(rx.clone());
+        }
+        if !h2.has_room(key, self.generation()) {
+            return Turn::Full;
+        }
+        let (tx, rx) = watch::channel(());
+        h2.next_dial += 1;
+        let id = h2.next_dial;
+        h2.dialing.insert(key.clone(), (id, rx));
+        *h2.pending.entry(key.clone()).or_default() += 1;
+        Turn::Dial(DialGuard { pool: self, key: key.clone(), id, _tx: tx })
+    }
+
+    /// A dial of its own for a request that already waited once for another's dial; `None`
+    /// when the key is at its HTTP/2 connection cap.
+    pub fn h2_extra_dial(&self, key: &PoolKey) -> Option<DialGuard<'_>> {
+        let mut h2 = self.lock_h2();
+        if !h2.h1_only.contains(key) && !h2.has_room(key, self.generation()) {
+            return None;
+        }
+        *h2.pending.entry(key.clone()).or_default() += 1;
+        // Id 0 is never in `dialing`: nobody waits for this dial.
+        Some(DialGuard { pool: self, key: key.clone(), id: 0, _tx: watch::channel(()).0 })
+    }
+
+    /// The server for `key` answered with HTTP/1.1 (ALPN or HTTP_1_1_REQUIRED).
+    pub fn mark_h1_only(&self, key: &PoolKey) {
+        self.lock_h2().h1_only.insert(key.clone());
+    }
+
+    /// Open HTTP/2 connections (tests).
+    #[cfg(test)]
+    pub fn h2_count(&self) -> usize {
+        self.lock_h2().conns.values().flatten().filter(|c| !c.dead()).count()
     }
 
     /// The current generation. A request reads it together with its configuration and stamps
@@ -108,8 +246,14 @@ impl Pool {
     /// flight are closed when their exchange completes instead of coming back to the pool.
     pub fn reset(&self) {
         let mut map = self.lock();
+        let mut h2 = self.lock_h2();
         self.generation.fetch_add(1, Ordering::SeqCst);
         map.clear();
+        for c in h2.conns.drain().flat_map(|(_, l)| l) {
+            c.retire();
+        }
+        h2.dialing.clear();
+        h2.h1_only.clear();
     }
 }
 
@@ -153,6 +297,9 @@ mod tests {
                 isolation: "",
                 generation,
                 guard_local: false,
+                tls_doh: &tls_config(),
+                tls_fetch: None,
+                prior_knowledge: false,
                 host_map: None,
             };
             self.rt.block_on(dialer.connect(&self.url)).unwrap()
@@ -226,5 +373,50 @@ mod tests {
             let shown = format!("{alice:?}");
             assert!(!shown.contains("alice-user") && !shown.contains("s3cret-pass"), "{shown}");
         }
+    }
+}
+
+#[cfg(test)]
+mod h2_tests {
+    use super::*;
+    use crate::connect::pool_key;
+    use crate::h2client::H2Conn;
+    use crate::h2conn::Limits;
+    use crate::types::{NetConfig, ProxyConfig, Route};
+    use crate::url::Url;
+    use std::sync::atomic::AtomicU64;
+
+    #[test]
+    fn http2_connections_are_never_shared_between_pool_keys() {
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        rt.block_on(async {
+            let pool = Pool::default();
+            let g = pool.generation();
+            let url = Url::parse("https://site.test/").unwrap();
+            let tor = NetConfig { proxy: ProxyConfig::Tor, ..NetConfig::default() };
+            let socks = |user: &str| NetConfig {
+                proxy: ProxyConfig::Socks5 { host: "127.0.0.1".into(), port: 9050, auth: Some((user.into(), "p".into())) },
+                ..NetConfig::default()
+            };
+            let mine = pool_key(&url, &tor, "site-a.test");
+            let others = [
+                pool_key(&url, &tor, "site-b.test"),
+                pool_key(&url, &NetConfig::default(), "site-a.test"),
+                pool_key(&url, &socks("alice"), ""),
+                pool_key(&Url::parse("https://other.test/").unwrap(), &tor, "site-a.test"),
+                pool_key(&Url::parse("http://site.test/").unwrap(), &tor, "site-a.test"),
+            ];
+            assert_ne!(pool_key(&url, &socks("alice"), ""), pool_key(&url, &socks("bob"), ""));
+            let (c, _s) = tokio::io::duplex(1024);
+            let conn = H2Conn::start(Box::new(c), Limits::standard(), Arc::new(AtomicU64::new(0)), None, Route::Tor, false, g);
+            pool.h2_put(mine.clone(), conn);
+            for other in &others {
+                assert!(pool.h2_slot(other, g).is_none(), "{other:?} got a connection of {mine:?}");
+            }
+            assert!(pool.h2_slot(&mine, g).is_some());
+            assert!(pool.h2_slot(&mine, g + 1).is_none(), "a request of another generation");
+            pool.reset();
+            assert!(pool.h2_slot(&mine, pool.generation()).is_none(), "reset drops shared connections");
+        });
     }
 }

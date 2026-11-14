@@ -130,6 +130,8 @@ pub enum ExecError {
     StepLimit,
     /// The backtrack stack reached its memory cap.
     StackLimit,
+    /// The caller's stop flag was set while the match ran (`Regex::exec_stoppable`).
+    Interrupted,
 }
 
 impl std::fmt::Display for ExecError {
@@ -137,6 +139,7 @@ impl std::fmt::Display for ExecError {
         f.write_str(match self {
             ExecError::StepLimit => "regular expression step limit exceeded",
             ExecError::StackLimit => "regular expression backtrack stack limit exceeded",
+            ExecError::Interrupted => "regular expression match was stopped",
         })
     }
 }
@@ -208,13 +211,27 @@ impl Regex {
     ///
     /// One step is one matcher instruction. Instructions that do more work are charged for
     /// it: a single-character loop costs a step per character, a backreference a step per
-    /// code unit compared. Skipping to the next possible start position costs nothing.
+    /// code unit compared. Skipping to the next possible start position is free while it is
+    /// a single pass over the text; when the pattern begins with a literal of several units,
+    /// each place where its first unit occurs but the rest does not follow is charged a step
+    /// per code unit compared there.
     /// At zero the result is `ExecError::StepLimit` and `*steps` is left at 0.
     ///
     /// In Unicode mode a `start` between the halves of a surrogate pair is moved back to the
     /// pair's first half, as the specification requires, so a match may begin at `start - 1`.
     pub fn exec(&self, text: &[u16], start: usize, steps: &mut u64) -> Result<Option<Captures>, ExecError> {
-        let slots = exec::exec(&self.program, text, start, self.flags.sticky, steps)?;
+        let mut budget = exec::Budget::new(steps, None);
+        let slots = exec::exec(&self.program, text, start, self.flags.sticky, &mut budget)?;
+        Ok(slots.map(|slots| Captures { slots }))
+    }
+
+    /// `exec`, for a caller that another thread may want to stop: `stop` is looked at every
+    /// few thousand steps, and once it is set the match is abandoned with
+    /// `ExecError::Interrupted` (the steps spent so far stay charged). A flag that is never
+    /// set changes nothing about the result.
+    pub fn exec_stoppable(&self, text: &[u16], start: usize, steps: &mut u64, stop: &std::sync::atomic::AtomicBool) -> Result<Option<Captures>, ExecError> {
+        let mut budget = exec::Budget::new(steps, Some(stop));
+        let slots = exec::exec(&self.program, text, start, self.flags.sticky, &mut budget)?;
         Ok(slots.map(|slots| Captures { slots }))
     }
 

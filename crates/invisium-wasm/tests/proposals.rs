@@ -190,7 +190,8 @@ fn mutable_globals_import_and_export() {
 #[test]
 fn rejected_proposals_are_unsupported() {
     let cases: &[(&[u8], &str)] = &[
-        (&[0xFD, 0x0F], "SIMD"),                      // i8x16.splat
+        (&[0xFD, 0x80, 0x02], "relaxed SIMD"),        // i8x16.relaxed_swizzle (0x100)
+        (&[0xFD, 0x93, 0x02], "relaxed SIMD"),        // i32x4.relaxed_dot_i8x16_i7x16_add_s (0x113)
         (&[0xFE, 0x03, 0x00], "threads"),             // atomic.fence
         (&[0x06, 0x40, END], "exception"),            // try
         (&[0x08, 0x00], "exception"),                 // throw
@@ -203,7 +204,7 @@ fn rejected_proposals_are_unsupported() {
         (&[0xD6, 0x00], "typed function references"), // br_on_non_null
         (&[0xD3], "garbage collection"),              // ref.eq
         (&[0xFB, 0x00, 0x00], "garbage collection"),  // struct.new
-        (&[0x02, 0x7B, END], "SIMD"),                 // block (result v128)
+
         (&[0x02, 0x69, END], "exception"),            // block (result exnref)
         (&[0x02, 0x64, 0x70, END], "typed function references"),
         (&[0x41, 0, 0x28, 0x42, 1, 0, 0x1A], "multiple memories"),
@@ -256,5 +257,20 @@ fn large_br_table_is_linear() {
     code.push(0);
     code.extend(std::iter::repeat_n(END, depth + 1));
     m.func(t, &[], &code);
+    assert!(run(&m).is_ok());
+}
+
+#[test]
+fn fixed_width_simd_is_accepted() {
+    // W4: every instruction of the finished SIMD proposal decodes and validates; v128
+    // in a block type, a local, a global and a typed select. Relaxed SIMD stays refused
+    // (`rejected_proposals_are_unsupported`).
+    assert!(decode(&builder::simd_corpus::simd_module(), &Limits::default()).is_ok());
+    let mut code = vec![0x02, V128, 0xFD, 0x0C];
+    code.extend([0; 16]);
+    code.extend([END, 0x20, 0, 0x41, 1, 0x1C, 1, V128, 0x1A, END]);
+    let mut m = M::new();
+    let t = m.ty(&[], &[]);
+    m.global(V128, false, &[[0xFD, 0x0C].as_slice(), &[9; 16]].concat()).func(t, &[(1, V128)], &code);
     assert!(run(&m).is_ok());
 }

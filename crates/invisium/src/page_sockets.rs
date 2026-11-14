@@ -139,6 +139,12 @@ impl Page {
         self.sockets.len()
     }
 
+    /// Close the connections of this document and of every document framed in it (the
+    /// embedder cancelled what the tab had going).
+    pub fn close_all_sockets(&mut self) {
+        self.for_each_page(&mut |p| p.close_sockets());
+    }
+
     /// The document goes away: its connections close.
     pub(crate) fn close_sockets(&mut self) {
         for (_, s) in self.sockets.drain() {

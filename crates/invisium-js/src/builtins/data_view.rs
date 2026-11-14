@@ -20,15 +20,18 @@ fn view_ctor(rt: &mut Runtime, _: Value, a: &[Value]) -> JsResult<Value> {
         return Err(rt.type_error("Constructor DataView requires 'new'"));
     }
     let buffer = match arg(a, 0) {
-        Value::Object(o) if rt.buffer_ref(o).is_some() => o,
+        Value::Object(o) if rt.is_buffer(o) => o,
         _ => return Err(rt.type_error("First argument to DataView constructor must be an ArrayBuffer")),
     };
+    if rt.buf_detached(buffer) {
+        return Err(rt.type_error("Cannot construct a DataView on a detached ArrayBuffer"));
+    }
     let offset = rt.to_index(arg(a, 1), "offset")?;
     let given = match arg(a, 2) {
         Value::Undefined => None,
         v => Some(rt.to_index(v, "DataView length")?),
     };
-    let buf_len = rt.buffer_ref(buffer).map(|b| b.len()).unwrap_or(0);
+    let buf_len = rt.buf_len(buffer).unwrap_or(0);
     if offset > buf_len {
         return Err(rt.range_error("Start offset is outside the bounds of the buffer"));
     }
@@ -45,17 +48,27 @@ fn view_ctor(rt: &mut Runtime, _: Value, a: &[Value]) -> JsResult<Value> {
 fn get_buffer(rt: &mut Runtime, this: Value, _: &[Value]) -> JsResult<Value> {
     Ok(Value::Object(this_view(rt, this)?.buffer))
 }
+fn live_view(rt: &mut Runtime, this: Value) -> JsResult<ViewData> {
+    let v = this_view(rt, this)?;
+    if rt.buf_detached(v.buffer) {
+        return Err(rt.type_error("Cannot perform DataView operation on a detached ArrayBuffer"));
+    }
+    Ok(v)
+}
 fn get_byte_length(rt: &mut Runtime, this: Value, _: &[Value]) -> JsResult<Value> {
-    Ok(Value::Number(this_view(rt, this)?.length as f64))
+    Ok(Value::Number(live_view(rt, this)?.length as f64))
 }
 fn get_byte_offset(rt: &mut Runtime, this: Value, _: &[Value]) -> JsResult<Value> {
-    Ok(Value::Number(this_view(rt, this)?.offset as f64))
+    Ok(Value::Number(live_view(rt, this)?.offset as f64))
 }
 
 /// The absolute byte position of an element access, or a RangeError when it leaves the view.
 fn locate(rt: &mut Runtime, view: &ViewData, index: usize, size: usize) -> JsResult<usize> {
     let inside = index.checked_add(size).is_some_and(|end| end <= view.length);
-    let fits = rt.buffer_ref(view.buffer).is_some_and(|b| view.offset.saturating_add(view.length) <= b.len());
+    if rt.buf_detached(view.buffer) {
+        return Err(rt.type_error("Cannot perform DataView operation on a detached ArrayBuffer"));
+    }
+    let fits = rt.buf_len(view.buffer).is_some_and(|n| view.offset.saturating_add(view.length) <= n);
     if !(inside && fits) {
         return Err(rt.range_error("Offset is outside the bounds of the DataView"));
     }
@@ -69,9 +82,8 @@ fn read(rt: &mut Runtime, this: Value, a: &[Value], kind: TypedKind) -> JsResult
     let size = kind.size();
     let at = locate(rt, &view, index, size)?;
     let mut tmp = [0u8; 8];
-    if let Some(src) = rt.buffer_ref(view.buffer).and_then(|b| b.get(at..at + size)) {
-        tmp[..size].copy_from_slice(src);
-    }
+    // bytes the embedder's (shortened) Vec does not hold read as zeros
+    rt.with_buf(view.buffer, |b| b.get(at..at + size).map(|src| tmp[..size].copy_from_slice(src)));
     if !little {
         tmp[..size].reverse();
     }
@@ -97,11 +109,7 @@ fn write(rt: &mut Runtime, this: Value, a: &[Value], kind: TypedKind) -> JsResul
     if !little {
         tmp[..size].reverse();
     }
-    if let ObjKind::ArrayBuffer(b) = &mut rt.obj_mut(view.buffer).kind {
-        if let Some(dst) = b.get_mut(at..at + size) {
-            dst.copy_from_slice(&tmp[..size]);
-        }
-    }
+    rt.with_buf_mut(view.buffer, |b| b.get_mut(at..at + size).map(|dst| dst.copy_from_slice(&tmp[..size])));
     Ok(Value::Undefined)
 }
 

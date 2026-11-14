@@ -11,9 +11,9 @@
 use crate::internal::{self, Info, Internal};
 use crate::loader::{self, NetEvent, Sink};
 use crate::settings::Settings;
+use crate::workers::{WorkerPool, WorkerStops};
 use invisium::draw::{DrawList, Layer, Rect, Rgba};
 use invisium::page::{Page, PageConfig};
-use invisium::paint::PaintImage;
 use invisium::text::FontSystem;
 use invisium_gfx::{GpuOptions, Renderer};
 use invisium_net::{NetService, Url};
@@ -33,7 +33,7 @@ fn arg_value<T: std::str::FromStr>(args: &[String], name: &str, default: T) -> T
 /// Which navigation a network result belongs to.
 fn event_nav(e: &NetEvent) -> u64 {
     match e {
-        NetEvent::Document { nav, .. } | NetEvent::Sheet { nav, .. } | NetEvent::Script { nav, .. } | NetEvent::Fetch { nav, .. } | NetEvent::Image { nav, .. } | NetEvent::Font { nav, .. } | NetEvent::Frame { nav, .. } | NetEvent::Socket { nav, .. } | NetEvent::Download { nav, .. } => *nav,
+        NetEvent::Document { nav, .. } | NetEvent::Sheet { nav, .. } | NetEvent::Script { nav, .. } | NetEvent::Fetch { nav, .. } | NetEvent::Image { nav, .. } | NetEvent::Font { nav, .. } | NetEvent::Frame { nav, .. } | NetEvent::Socket { nav, .. } | NetEvent::Download { nav, .. } | NetEvent::Workers { nav, .. } => *nav,
     }
 }
 
@@ -175,6 +175,9 @@ pub fn run(args: &[String]) -> i32 {
         // WebGL canvases draw with the renderer's device
         page.set_gl_device(renderer.gl_device());
     }
+    // the page's workers, on threads of their own; what they say wakes this loop
+    let new_pool = |nav: u64| WorkerPool::new(net.clone(), crate::workers::sink_wake(&sink, 1, nav), WorkerStops::default());
+    let mut workers = new_pool(nav);
 
     // ── subresources and scripts ──
     let mut outstanding = 0usize;
@@ -188,6 +191,8 @@ pub fn run(args: &[String]) -> i32 {
     let now_ms = |t: Instant| t.duration_since(started).as_secs_f64() * 1000.0;
     loop {
         if scripting {
+            let d = workers.deliver(&mut page);
+            console.extend(d.console);
             for _ in 0..16 {
                 if !page.pump(now_ms(Instant::now())) {
                     break;
@@ -197,13 +202,19 @@ pub fn run(args: &[String]) -> i32 {
                 page.frame(now_ms(Instant::now()));
             }
             console.extend(page.take_console());
+            workers.sync(&mut page, served_local);
             if let Some(action) = page.take_action() {
                 let (target, body) = match action {
                     invisium::page::PageAction::Navigate { url, .. } => (url, None),
                     invisium::page::PageAction::Submit { url, body, content_type } => (url, body.map(|b| (b, content_type))),
+                    invisium::page::PageAction::Download { url, .. } => {
+                        // headless mode never writes downloads
+                        eprintln!("page asked to download {url}; not saved in headless mode");
+                        continue;
+                    }
                     _ => (String::new(), None),
                 };
-                if target.is_empty() || script_hops >= 4 || !loader::page_may_open(&page.url, &target) {
+                if target.is_empty() || script_hops >= 4 || !loader::page_may_open(&page.url, &target) || loader::is_object_address(&target) {
                     eprintln!("script asked to navigate to {target}; not followed");
                 } else {
                     // leave this page: results still in flight for it are ignored from here on
@@ -218,6 +229,8 @@ pub fn run(args: &[String]) -> i32 {
                         Err(code) => return code,
                     };
                     served_local = local;
+                    // (the old page's workers stop with their pool)
+                    workers = new_pool(nav);
                     handles.clear();
                     outstanding = 0;
                     page = Page::new(&url, &html, loader::url_join(), viewport, cfg.clone());
@@ -237,7 +250,8 @@ pub fn run(args: &[String]) -> i32 {
             // layout may reveal more (background images); stop when it asks for nothing new
             page.update(&mut fonts.borrow_mut());
             let more = loader::fetch_subresources(&net, &sink, 1, nav, &mut page, served_local);
-            if more.is_empty() {
+            // (images of the page's own bytes being decoded are no request, but still loading)
+            if more.is_empty() && page.frames_loading() == 0 {
                 // the network is quiet: give timers that are due soon a chance, then stop
                 // a page that animates gets a frame every 16 ms, as it would on screen
                 let frame_due = if page.wants_frame() { Some(now_ms(Instant::now()) + 16.0) } else { None };
@@ -253,7 +267,8 @@ pub fn run(args: &[String]) -> i32 {
                         continue;
                     }
                     // an open socket may still bring news: listen for it while settle time is left
-                    _ if page.sockets() > 0 && !settle_left.is_zero() && !wait.is_zero() => {
+                    // and so may a worker that is still running
+                    _ if (page.sockets() > 0 || workers.live() > 0) && !settle_left.is_zero() && !wait.is_zero() => {
                         let step = settle_left.min(Duration::from_millis(50)).min(wait);
                         settle_left -= step;
                         wait = step;
@@ -345,14 +360,20 @@ pub fn run(args: &[String]) -> i32 {
             }
             Ok(NetEvent::Image { page: pid, url, result, .. }) => {
                 let Some(page) = page.page_by_id(pid) else { continue };
-                outstanding = outstanding.saturating_sub(1);
+                // a page's own image (`blob:`) was only decoded: no request was counted for it
+                if !loader::is_object_address(&url) {
+                    outstanding = outstanding.saturating_sub(1);
+                }
                 match result {
                     Ok(img) => {
                         images += 1;
                         let id = renderer.create_image(img.width, img.height, &img.rgba);
-                        page.image_ready(&url, PaintImage { id, width: img.orig_w as f32, height: img.orig_h as f32 });
+                        loader::image_arrived(page, &url, img, id);
                     }
-                    Err(e) => count_failure(&e),
+                    Err(e) => {
+                        count_failure(&e);
+                        page.image_failed(&url);
+                    }
                 }
             }
             Ok(NetEvent::Font { page: pid, req, result, .. }) => {
@@ -390,11 +411,22 @@ pub fn run(args: &[String]) -> i32 {
             }
             // not asked for here (see `load_document`): nothing is ever saved in screenshot mode
             Ok(NetEvent::Document { .. }) | Ok(NetEvent::Download { .. }) => {}
+            // what the workers said is handed over at the top of the loop
+            Ok(NetEvent::Workers { .. }) => {}
             Err(mpsc::RecvTimeoutError::Timeout) => {} // a timer is due, or the deadline passed (checked above)
             Err(mpsc::RecvTimeoutError::Disconnected) => break,
         }
     }
     drop(handles);
+    // the workers stop now; their threads get a moment to end before the process does
+    if workers.live() > 0 {
+        eprintln!("{} worker(s) were still running when the run ended and were stopped (--settle <ms> waits longer)", workers.live());
+    }
+    drop(workers);
+    let until = Instant::now() + Duration::from_millis(500);
+    while crate::workers::LIVE_THREADS.load(std::sync::atomic::Ordering::SeqCst) > 0 && Instant::now() < until {
+        std::thread::sleep(Duration::from_millis(2));
+    }
     if let (true, Some(code)) = (scripting, pre.as_ref()) {
         page.update(&mut fonts.borrow_mut());
         page.eval(code);
@@ -525,6 +557,15 @@ pub fn run(args: &[String]) -> i32 {
         );
         eprintln!("network: {} requests, {} blocked, {} KB received", n.requests, n.blocked, n.bytes_received / 1024);
         eprintln!("web fonts: {web_fonts} loaded, {} KB", fonts.borrow().web_font_bytes() / 1024);
+        let fs = FontSystem::face_stats();
+        eprintln!(
+            "font faces: {} in the process ({} web, {} dropped), web {} KB, files mapped {} KB",
+            fs.faces,
+            fs.web_faces,
+            fs.dropped,
+            fs.web_bytes / 1024,
+            fs.mapped_bytes / 1024
+        );
         // canvases with a context, in every document of the page, and what WebGL holds on the GPU
         let (mut canvases, mut canvas_bytes) = (0usize, 0usize);
         page.for_each_page(&mut |p| {

@@ -9,7 +9,17 @@ use std::rc::Rc;
 #[derive(Clone, Copy, PartialEq)]
 pub enum Hint { Default, Number, String }
 
+#[inline]
 pub fn to_int32(n: f64) -> i32 {
+    // the common case without `fmod`: truncating a value inside (-2^31 - 1, 2^32) is exact and
+    // the wrap to 32 bits is a plain cast (NaN fails the range test)
+    if n > -2147483649.0 && n < 4294967296.0 {
+        return n as i64 as u32 as i32;
+    }
+    to_int32_slow(n)
+}
+
+fn to_int32_slow(n: f64) -> i32 {
     if !n.is_finite() {
         return 0;
     }
@@ -35,6 +45,10 @@ pub fn number_op(op: Op, x: f64, y: f64) -> f64 {
         Op::Mul => x * y,
         Op::Div => x / y,
         Op::Mod => {
+            // non-negative integers below 2^53: an exact integer remainder (no `fmod` call)
+            if x.is_sign_positive() && y > 0.0 && x < 9007199254740992.0 && y < 9007199254740992.0 && x.fract() == 0.0 && y.fract() == 0.0 {
+                return ((x as u64) % (y as u64)) as f64;
+            }
             if y.is_infinite() && x.is_finite() { x } else { x % y }
         }
         Op::Exp => {
@@ -89,15 +103,16 @@ impl Runtime {
     }
 
     pub(crate) fn typeof_str(&self, v: Value) -> &'static str {
-        match v {
-            Value::Undefined => "undefined",
-            Value::Null => "object",
-            Value::Bool(_) => "boolean",
-            Value::Number(_) => "number",
-            Value::String(_) => "string",
-            Value::Symbol(_) => "symbol",
-            Value::BigInt(_) => "bigint",
-            Value::Object(o) => if self.is_callable_obj(o) { "function" } else { "object" },
+        // one classification for the API, the loop and the slow path: `typeof_atom`
+        match self.typeof_atom(v) {
+            A_UNDEFINED => "undefined",
+            A_BOOLEAN => "boolean",
+            A_NUMBER => "number",
+            A_STRING => "string",
+            A_SYMBOL => "symbol",
+            A_BIGINT => "bigint",
+            A_FUNCTION => "function",
+            _ => "object",
         }
     }
 
@@ -208,9 +223,45 @@ impl Runtime {
     }
 
     pub(crate) fn number_str(&mut self, n: f64) -> StrId {
-        if n >= 0.0 && n < 1000.0 && n.fract() == 0.0 && !(n == 0.0 && n.is_sign_negative()) {
-            let s = numfmt::number_to_string(n);
-            return StrId::from_atom(self.intern(&s));
+        // integers below 2^53 in magnitude: digits written straight to UTF-16 (`-0` gives "0");
+        // 0..1023 come from a small per-runtime table of atoms
+        if n.abs() < 9007199254740992.0 && (n as i64) as f64 == n {
+            let i = n as i64;
+            if (0..1024).contains(&i) {
+                if let Some(&a) = self.small_int_atoms.get(i as usize) {
+                    if a != A_EMPTY {
+                        return StrId::from_atom(a);
+                    }
+                }
+            }
+            let mut buf = [0u16; 24];
+            let mut at = buf.len();
+            let mut m = i.unsigned_abs();
+            loop {
+                at -= 1;
+                buf[at] = b'0' as u16 + (m % 10) as u16;
+                m /= 10;
+                if m == 0 {
+                    break;
+                }
+            }
+            if i < 0 {
+                at -= 1;
+                buf[at] = b'-' as u16;
+            }
+            let units = &buf[at..];
+            if (0..1024).contains(&i) {
+                let a = self.intern16(units);
+                if self.small_int_atoms.is_empty() {
+                    self.small_int_atoms = vec![A_EMPTY; 1024];
+                }
+                self.small_int_atoms[i as usize] = a;
+                return StrId::from_atom(a);
+            }
+            if units.len() <= 1 {
+                return StrId::from_atom(self.intern16(units));
+            }
+            return self.alloc_str_rc(Rc::from(units));
         }
         let s = numfmt::number_to_string(n);
         match self.new_str(&s) {
@@ -219,7 +270,20 @@ impl Runtime {
         }
     }
 
+    /// ToString of a string or a number (the cases that cannot throw or call script).
+    #[inline]
+    pub(crate) fn to_str_quick(&mut self, v: Value) -> Option<StrId> {
+        match v {
+            Value::String(s) => Some(s),
+            Value::Number(n) => Some(self.number_str(n)),
+            _ => None,
+        }
+    }
+
     pub(crate) fn to_str(&mut self, v: Value) -> JsResult<StrId> {
+        if let Some(s) = self.to_str_quick(v) {
+            return Ok(s);
+        }
         Ok(match v {
             Value::Undefined => StrId::from_atom(A_UNDEFINED),
             Value::Null => StrId::from_atom(A_NULL),
@@ -370,7 +434,9 @@ impl Runtime {
     }
 
     pub(crate) fn concat(&mut self, a: StrId, b: StrId) -> JsResult<Value> {
-        let (lx, ly) = (self.str_units(a).len(), self.str_units(b).len());
+        /// Shorter results are copied at once (a rope costs a string slot of its own).
+        const ROPE_MIN: usize = 64;
+        let (lx, ly) = (self.str_len(a), self.str_len(b));
         if lx == 0 {
             return Ok(Value::String(b));
         }
@@ -384,11 +450,14 @@ impl Runtime {
         if len > 4096 {
             self.check_alloc(len * 2).map_err(|t| self.thrown_to_exc(t))?;
         }
+        if len >= ROPE_MIN {
+            // a rope: `s += x` in a loop costs no copy until the text is used
+            return Ok(Value::String(self.alloc_rope(a, b, len)));
+        }
+        // one allocation, straight into the shared form (both parts are non-empty: len >= 2)
         let (x, y) = (self.str_units(a), self.str_units(b));
-        let mut v = Vec::with_capacity(len);
-        v.extend_from_slice(x);
-        v.extend_from_slice(y);
-        Ok(self.new_str16(v))
+        let units: Rc<[u16]> = x.iter().chain(y.iter()).copied().collect();
+        Ok(Value::String(self.alloc_str_rc(units)))
     }
 
     pub(crate) fn add(&mut self, a: Value, b: Value) -> JsResult<Value> {

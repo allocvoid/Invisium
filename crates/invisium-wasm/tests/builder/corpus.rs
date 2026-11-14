@@ -156,5 +156,7 @@ pub fn corpus() -> Vec<Vec<u8>> {
         elements_module(),
         globals_imports_exports_module(),
         custom_and_types_module(),
+        super::simd_corpus::simd_module(),
+        super::simd_corpus::simd_loop_module(),
     ]
 }

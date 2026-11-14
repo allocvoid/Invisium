@@ -61,7 +61,16 @@ impl Decoder<'_> {
                 }
                 (ConstExpr::GlobalGet(g), gt.val)
             }
-            0xFD => return Err(Error::unsupported(at, types::SIMD)),
+            0xFD => {
+                let sub_at = s.offset();
+                if s.u32()? != 0x0C {
+                    return Err(Error::invalid(sub_at, "constant expression required"));
+                }
+                let b = s.bytes(16)?;
+                let mut a = [0u8; 16];
+                a.copy_from_slice(b);
+                (ConstExpr::V128(u128::from_le_bytes(a)), ValType::V128)
+            }
             0x0B => return Err(Error::invalid(at, "type mismatch: empty constant expression")),
             _ => return Err(Error::invalid(at, "constant expression required")),
         };
@@ -249,7 +258,9 @@ impl Decoder<'_> {
                 return Err(Error::malformed(b.offset(), "section size mismatch: bytes after the function's end"));
             }
             let code = b.slice_from(start).to_vec();
+            let wide = std::mem::take(&mut v.wide);
             bodies.push(FuncBody {
+                wide,
                 locals,
                 local_count,
                 code,

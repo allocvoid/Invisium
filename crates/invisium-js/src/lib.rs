@@ -10,9 +10,12 @@ mod analyze;
 mod ast;
 mod bigint;
 mod bigint_bits;
+mod buffers;
 mod builtins;
 mod bytecode;
 mod class_private;
+mod clone_data;
+mod clone_in;
 mod compile_eval;
 mod compile_expr;
 mod compile_module;
@@ -22,6 +25,8 @@ mod compiler;
 mod coroutine;
 mod embed;
 mod heap;
+mod ic;
+mod interrupt;
 mod ident_table;
 mod interp;
 mod interp_slow;
@@ -38,18 +43,24 @@ mod parser_func;
 mod parser_module;
 mod parser_primary;
 mod parser_stmt;
+mod peephole;
 mod profile;
 mod promise;
 mod props;
 mod proxy;
+mod rtcode;
 mod runtime;
 mod scope;
+#[cfg(test)]
+mod speed_sizes;
 mod value;
 mod vm;
 
+pub use clone_data::{CloneData, CloneFailure, CloneHost};
+pub use interrupt::InterruptHandle;
 pub use profile::ProfileRow;
 pub use runtime::{ClassId, ErrorKind, HostClass, JsError, Limits, RootId, Runtime, Thrown};
-pub use value::{BigId, NativeFn, ObjId, StrId, SymId, Value};
+pub use value::{BigId, NativeFn, ObjId, SharedBytes, StrId, SymId, Value};
 
 use runtime::{Exc, A_MESSAGE, A_NAME, A_STACK};
 use std::rc::Rc;
@@ -124,6 +135,7 @@ impl Runtime {
         if self.entry_depth == 0 {
             self.steps = 0;
             self.pending_steps.set(0);
+            self.str_oom.set(false);
             self.abort_stack.clear();
             self.stack_base = vm::stack_addr();
             let over = self.total_heap() > self.limits.max_heap_bytes;
@@ -180,6 +192,7 @@ impl Runtime {
                 let message = match kind {
                     ErrorKind::StepBudget => "script step budget exhausted",
                     ErrorKind::OutOfMemory => "out of memory: heap limit exceeded",
+                    ErrorKind::Interrupted => "script interrupted",
                     _ => "aborted",
                 };
                 let stack = format!("InternalError: {}{}", message, std::mem::take(&mut self.abort_stack));
@@ -209,6 +222,11 @@ impl Runtime {
     }
 
     pub(crate) fn finish<T>(&mut self, r: Result<T, Exc>) -> Result<T, JsError> {
+        // a rope text refused after the last safepoint: the result may hold an empty stand-in
+        let r = match r {
+            Ok(_) | Err(Exc::Throw(_)) if self.str_oom.get() => Err(Exc::Abort(ErrorKind::OutOfMemory)),
+            r => r,
+        };
         let r = r.map_err(|e| self.to_js_error(e));
         self.host_exit();
         if self.entry_depth == 0 && matches!(&r, Err(e) if e.kind == ErrorKind::OutOfMemory) {
@@ -245,8 +263,7 @@ impl Runtime {
         let atoms: Rc<[Atom]> = script.names.iter().map(|n| self.intern16(n)).collect::<Vec<Atom>>().into();
         let fp = self.intr.function_proto;
         let c = value::Closure {
-            code: script.top.clone(),
-            atoms,
+            code: rtcode::Code::new(script.top.clone(), atoms),
             env: None,
             this_val: Value::Undefined,
             new_target: Value::Undefined,

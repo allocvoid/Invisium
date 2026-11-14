@@ -39,6 +39,7 @@ pub fn bits(v: &Value) -> u64 {
         Value::F64(x) => x.to_bits(),
         Value::FuncRef(f) => f.map_or(u64::MAX, |f| f.index() as u64),
         Value::ExternRef(h) => h.map_or(u64::MAX, u64::from),
+        Value::V128(x) => x as u64,
     }
 }
 
@@ -50,6 +51,7 @@ pub fn valtype_byte(v: &Value) -> u8 {
         Value::F64(_) => super::F64,
         Value::FuncRef(_) => super::FUNCREF,
         Value::ExternRef(_) => super::EXTERNREF,
+        Value::V128(_) => super::V128,
     }
 }
 
@@ -75,4 +77,9 @@ pub fn one_func(params: &[u8], results: &[u8], locals: &[(u32, u8)], code: &[u8]
     let t = m.ty(params, results);
     m.func(t, locals, code).export("f", 0, 0);
     instance(&m.build())
+}
+
+/// A copy of a memory's bytes.
+pub fn bytes(s: &Store, m: MemoryId) -> Vec<u8> {
+    s.with_memory(m, |b| b.to_vec()).expect("memory")
 }

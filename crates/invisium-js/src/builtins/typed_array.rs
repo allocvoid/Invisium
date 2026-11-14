@@ -6,11 +6,20 @@ use super::array::tick;
 use crate::runtime::*;
 use crate::value::*;
 
-fn this_view(rt: &mut Runtime, this: Value) -> JsResult<(ObjId, ViewData)> {
+fn view_of(rt: &mut Runtime, this: Value) -> JsResult<(ObjId, ViewData)> {
     match (this, rt.typed_view(this)) {
         (Value::Object(o), Some(v)) => Ok((o, v)),
         _ => Err(rt.type_error("this is not a typed array")),
     }
+}
+
+/// ValidateTypedArray: a typed array whose buffer is not detached.
+fn this_view(rt: &mut Runtime, this: Value) -> JsResult<(ObjId, ViewData)> {
+    let (o, v) = view_of(rt, this)?;
+    if rt.buf_detached(v.buffer) {
+        return Err(rt.type_error("Cannot perform this operation on a detached ArrayBuffer"));
+    }
+    Ok((o, v))
 }
 
 impl Runtime {
@@ -28,7 +37,13 @@ impl Runtime {
     /// The elements of a typed array, iterable or array-like, rooted for the current native.
     fn list_from(&mut self, src: Value) -> JsResult<Vec<Value>> {
         let items: Vec<Value> = if let (Value::Object(o), Some(v)) = (src, self.typed_view(src)) {
-            (0..v.length).map(|i| self.typed_value(o, i).unwrap_or(Value::Number(0.0))).collect()
+            self.check_alloc(v.length.saturating_mul(16)).map_err(|t| self.thrown_to_exc(t))?;
+            let mut out = Vec::with_capacity(v.length);
+            for i in 0..v.length {
+                tick(self, i as u64)?;
+                out.push(self.typed_value(o, i).unwrap_or(Value::Number(0.0)));
+            }
+            out
         } else {
             let it = self.get_prop(src, PropKey::Sym(SYM_ITERATOR))?;
             if !it.is_nullish() {
@@ -54,6 +69,7 @@ impl Runtime {
     fn typed_from_list(&mut self, kind: TypedKind, items: &[Value], proto: Option<ObjId>) -> JsResult<Value> {
         let o = self.typed_alloc(kind, items.len(), proto)?;
         for (i, v) in items.iter().enumerate() {
+            tick(self, i as u64)?;
             self.typed_store(o, i, *v)?;
         }
         Ok(Value::Object(o))
@@ -72,7 +88,7 @@ fn typed_ctor(rt: &mut Runtime, a: &[Value], kind: TypedKind) -> JsResult<Value>
         let len = rt.to_index(first, "typed array length")?;
         return Ok(Value::Object(rt.typed_alloc(kind, len, proto)?));
     };
-    if rt.buffer_ref(src).is_none() {
+    if !rt.is_buffer(src) {
         let items = rt.list_from(first)?;
         return rt.typed_from_list(kind, &items, proto);
     }
@@ -83,7 +99,10 @@ fn typed_ctor(rt: &mut Runtime, a: &[Value], kind: TypedKind) -> JsResult<Value>
         Value::Undefined => None,
         v => Some(rt.to_index(v, "typed array length")?),
     };
-    let buf_len = rt.buffer_ref(src).map(|b| b.len()).unwrap_or(0);
+    if rt.buf_detached(src) {
+        return Err(rt.type_error("Cannot construct a typed array on a detached ArrayBuffer"));
+    }
+    let buf_len = rt.buf_len(src).unwrap_or(0);
     if offset % sz != 0 {
         return Err(rt.range_error(&format!("start offset of {} should be a multiple of {}", kind.name(), sz)));
     }
@@ -98,17 +117,18 @@ fn typed_ctor(rt: &mut Runtime, a: &[Value], kind: TypedKind) -> JsResult<Value>
 }
 
 fn get_buffer(rt: &mut Runtime, this: Value, _: &[Value]) -> JsResult<Value> {
-    Ok(Value::Object(this_view(rt, this)?.1.buffer))
+    Ok(Value::Object(view_of(rt, this)?.1.buffer))
 }
 fn get_byte_length(rt: &mut Runtime, this: Value, _: &[Value]) -> JsResult<Value> {
-    let v = this_view(rt, this)?.1;
+    let v = view_of(rt, this)?.1;
     Ok(Value::Number((v.length * v.kind.size()) as f64))
 }
 fn get_byte_offset(rt: &mut Runtime, this: Value, _: &[Value]) -> JsResult<Value> {
-    Ok(Value::Number(this_view(rt, this)?.1.offset as f64))
+    let v = view_of(rt, this)?.1;
+    Ok(Value::Number(if rt.buf_detached(v.buffer) { 0.0 } else { v.offset as f64 }))
 }
 fn get_length(rt: &mut Runtime, this: Value, _: &[Value]) -> JsResult<Value> {
-    Ok(Value::Number(this_view(rt, this)?.1.length as f64))
+    Ok(Value::Number(view_of(rt, this)?.1.length as f64))
 }
 fn get_tag(rt: &mut Runtime, this: Value, _: &[Value]) -> JsResult<Value> {
     Ok(match rt.typed_view(this) {
@@ -123,7 +143,13 @@ fn set(rt: &mut Runtime, this: Value, a: &[Value]) -> JsResult<Value> {
     if offset < 0.0 {
         return Err(rt.range_error("offset is out of bounds"));
     }
+    if rt.buf_detached(view.buffer) {
+        return Err(rt.type_error("Cannot perform %TypedArray%.prototype.set on a detached ArrayBuffer"));
+    }
     let src = Value::Object(rt.to_object(arg(a, 0))?);
+    if rt.is_detached(src) && matches!(src, Value::Object(so) if matches!(rt.obj(so).kind, ObjKind::TypedArray(_))) {
+        return Err(rt.type_error("Cannot perform %TypedArray%.prototype.set from a detached ArrayBuffer"));
+    }
     let n = rt.length_of(src)?;
     if offset + n as f64 > view.length as f64 {
         return Err(rt.range_error("offset is out of bounds"));
@@ -151,6 +177,9 @@ fn range(rt: &mut Runtime, a: &[Value], len: usize) -> JsResult<(usize, usize)> 
 fn subarray(rt: &mut Runtime, this: Value, a: &[Value]) -> JsResult<Value> {
     let (o, v) = this_view(rt, this)?;
     let (from, to) = range(rt, a, v.length)?;
+    if rt.buf_detached(v.buffer) {
+        return Err(rt.type_error("Cannot perform this operation on a detached ArrayBuffer"));
+    }
     let begin = v.offset + from * v.kind.size();
     let args = [Value::Object(v.buffer), Value::Number(begin as f64), Value::Number((to - from) as f64)];
     if let Some(s) = rt.typed_species(this, v.kind, &args, 0)? {
@@ -164,10 +193,14 @@ fn subarray(rt: &mut Runtime, this: Value, a: &[Value]) -> JsResult<Value> {
 fn slice(rt: &mut Runtime, this: Value, a: &[Value]) -> JsResult<Value> {
     let (o, v) = this_view(rt, this)?;
     let (from, to) = range(rt, a, v.length)?;
+    if to > from && rt.buf_detached(v.buffer) {
+        return Err(rt.type_error("Cannot perform this operation on a detached ArrayBuffer"));
+    }
     let sz = v.kind.size();
     if let Some(s) = rt.typed_species(this, v.kind, &[Value::Number((to - from) as f64)], to - from)? {
         // another constructor's array: copy element by element (the kinds may differ)
         for i in from..to {
+            tick(rt, i as u64)?;
             if let Some(x) = rt.typed_value(o, i) {
                 rt.typed_store(s, i - from, x)?;
             }
@@ -176,15 +209,33 @@ fn slice(rt: &mut Runtime, this: Value, a: &[Value]) -> JsResult<Value> {
     }
     let proto = rt.obj(o).proto;
     let out = rt.typed_alloc(v.kind, to - from, proto)?;
-    let bytes = rt.view_bytes(&v, v.length * sz).get(from * sz..to * sz).unwrap_or(&[]).to_vec();
+    let part = ViewData { offset: v.offset + from * sz, ..v };
+    let bytes = rt.view_bytes(&part, (to - from) * sz);
     if let Some(ov) = rt.typed_view(Value::Object(out)) {
-        if let ObjKind::ArrayBuffer(b) = &mut rt.obj_mut(ov.buffer).kind {
-            if let Some(dst) = b.get_mut(..bytes.len()) {
-                dst.copy_from_slice(&bytes);
-            }
-        }
+        rt.with_buf_mut(ov.buffer, |b| b.get_mut(..bytes.len()).map(|dst| dst.copy_from_slice(&bytes)));
     }
     Ok(Value::Object(out))
+}
+
+/// %TypedArray%.prototype.fill: the value is converted once, before the range.
+fn fill(rt: &mut Runtime, this: Value, a: &[Value]) -> JsResult<Value> {
+    let (o, v) = this_view(rt, this)?;
+    let value = if v.kind.is_big() {
+        let b = rt.to_bigint(arg(a, 0))?;
+        rt.alloc_big((*b).clone())
+    } else {
+        Value::Number(rt.to_num(arg(a, 0))?)
+    };
+    rt.scratch.push(value);
+    let (from, to) = range(rt, &a[a.len().min(1)..], v.length)?;
+    if rt.buf_detached(v.buffer) {
+        return Err(rt.type_error("Cannot perform this operation on a detached ArrayBuffer"));
+    }
+    for i in from..to {
+        tick(rt, i as u64)?;
+        rt.typed_store(o, i, value)?;
+    }
+    Ok(this)
 }
 
 fn copy_within(rt: &mut Runtime, this: Value, a: &[Value]) -> JsResult<Value> {
@@ -192,14 +243,17 @@ fn copy_within(rt: &mut Runtime, this: Value, a: &[Value]) -> JsResult<Value> {
     let len = v.length as f64;
     let target = rt.rel_index(arg(a, 0), len, 0.0)? as usize;
     let (from, to) = range(rt, &a[a.len().min(1)..], v.length)?;
+    if rt.buf_detached(v.buffer) {
+        return Err(rt.type_error("Cannot perform this operation on a detached ArrayBuffer"));
+    }
     let count = (to - from).min(v.length.saturating_sub(target));
     let sz = v.kind.size();
-    if let ObjKind::ArrayBuffer(b) = &mut rt.obj_mut(v.buffer).kind {
+    rt.with_buf_mut(v.buffer, |b| {
         let (src, dst) = (v.offset + from * sz, v.offset + target * sz);
         if src + count * sz <= b.len() && dst + count * sz <= b.len() {
             b.copy_within(src..src + count * sz, dst);
         }
-    }
+    });
     Ok(this)
 }
 
@@ -252,7 +306,7 @@ fn sort(rt: &mut Runtime, this: Value, a: &[Value]) -> JsResult<Value> {
         let signed = v.kind == TypedKind::BigInt64;
         rt.steps = rt.steps.saturating_add(v.length as u64 / 4);
         rt.safepoint_counted()?;
-        let bytes = rt.view_bytes(&v, v.length * 8).to_vec();
+        let bytes = rt.view_bytes(&v, v.length * 8);
         let mut vals: Vec<i128> = bytes
             .chunks_exact(8)
             .map(|c| {
@@ -261,7 +315,7 @@ fn sort(rt: &mut Runtime, this: Value, a: &[Value]) -> JsResult<Value> {
                 if signed { i64::from_le_bytes(b) as i128 } else { u64::from_le_bytes(b) as i128 }
             })
             .collect();
-        vals.sort_unstable();
+        super::array_fn::sort_checked(rt, &mut vals, |x, y| x.cmp(y))?;
         for (i, x) in vals.into_iter().enumerate() {
             rt.typed_put_bits(o, i, x as u64);
         }
@@ -271,7 +325,7 @@ fn sort(rt: &mut Runtime, this: Value, a: &[Value]) -> JsResult<Value> {
     rt.steps = rt.steps.saturating_add(v.length as u64 / 4);
     rt.safepoint_counted()?;
     let mut nums: Vec<f64> = (0..v.length).map(|i| rt.typed_get(o, i).map(|x| if x.is_nan() { f64::NAN } else { x }).unwrap_or(0.0)).collect();
-    nums.sort_by(|x, y| x.total_cmp(y));
+    super::array_fn::sort_checked(rt, &mut nums, |x, y| x.total_cmp(y))?;
     for (i, n) in nums.into_iter().enumerate() {
         rt.typed_put(o, i, n);
     }
@@ -313,8 +367,8 @@ pub(super) fn setup(rt: &mut Runtime) {
     rt.getter(tap, "length", get_length);
     let tag = rt.native_fn("get [Symbol.toStringTag]", 0, get_tag);
     rt.define_own(tap, PropKey::Sym(SYM_TO_STRING_TAG), Prop { value: Value::Object(tag), setter: Value::Undefined, flags: ACCESSOR | CONFIGURABLE });
-    let own: [(&str, u32, super::NFn); 7] =
-        [("set", 1, set), ("subarray", 2, subarray), ("slice", 2, slice), ("copyWithin", 2, copy_within), ("map", 1, map), ("filter", 1, filter), ("sort", 1, sort)];
+    let own: [(&str, u32, super::NFn); 8] =
+        [("set", 1, set), ("subarray", 2, subarray), ("slice", 2, slice), ("copyWithin", 2, copy_within), ("map", 1, map), ("filter", 1, filter), ("sort", 1, sort), ("fill", 1, fill)];
     for (n, ar, f) in own {
         rt.method(tap, n, ar, f);
     }
@@ -323,7 +377,7 @@ pub(super) fn setup(rt: &mut Runtime) {
     if let Some(ap) = rt.intr.array_proto {
         for name in [
             "forEach", "some", "every", "find", "findIndex", "findLast", "findLastIndex", "indexOf", "lastIndexOf", "includes", "join",
-            "reduce", "reduceRight", "reverse", "fill", "keys", "values", "entries", "at", "toString",
+            "reduce", "reduceRight", "reverse", "keys", "values", "entries", "at", "toString",
         ] {
             let k = rt.key_str(name);
             if let Some(p) = rt.get_own_prop(ap, k) {

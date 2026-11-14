@@ -2,7 +2,9 @@
 //! drives each request through the privacy pipeline hop by hop.
 
 use crate::cache::{freshness, Cache, Cached};
-use crate::connect::{pool_key, tls_config, Conn, Dialer};
+use crate::connect::{pool_key, tls_config, tls_config_h2, Conn, Dialer};
+use crate::h2client::{self, H2Body, H2Conn};
+use crate::h2conn::{Fail, Limits};
 use crate::cookies::{unix_now, CookieJar, Ctx};
 use crate::cors;
 use crate::decode::decode_body;
@@ -12,13 +14,14 @@ use crate::http::{
     Head, RawResponse,
 };
 use crate::policy::{self, Outgoing};
-use crate::pool::{Pool, PoolKey};
+use crate::pool::{Pool, PoolKey, Turn};
 use crate::privnet;
 use crate::psl::{registrable_domain, same_site};
 use crate::tor::Tor;
 use crate::types::*;
 use crate::url::{parse_data_url, Url};
 use crate::ws::WsHandle;
+use crate::netdebug::{self, netlog};
 use crate::{download, filename, framing};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, RwLock};
@@ -36,9 +39,11 @@ pub(crate) struct Inner {
     resolver: Resolver,
     tor: Tor,
     tls: Arc<rustls::ClientConfig>,
+    /// TLS for fetches that offer HTTP/2.
+    tls_h2: Arc<rustls::ClientConfig>,
     requests: AtomicU64,
     blocked: AtomicU64,
-    bytes: AtomicU64,
+    bytes: Arc<AtomicU64>,
     open: Arc<AtomicUsize>,
     /// Site-data epoch: `clear_site_data` bumps it, and a response that started under an older
     /// epoch stores no cookies or cache entries.
@@ -47,6 +52,10 @@ pub(crate) struct Inner {
     pub(crate) ws_close: tokio::sync::watch::Sender<u64>,
     #[cfg(test)]
     host_map: Mutex<std::collections::HashMap<String, crate::connect::TestRoute>>,
+    /// Test seam for plain-text connections: 0 as in production, 1 HTTP/2 is offered and the
+    /// server picks it (prior knowledge), 2 HTTP/2 is offered and the server picks HTTP/1.1.
+    #[cfg(test)]
+    pub(crate) prior_knowledge: std::sync::atomic::AtomicU8,
 }
 
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -94,6 +103,10 @@ impl Inner {
             isolation,
             generation,
             guard_local,
+            tls_doh: if cfg.http2 { &self.tls_h2 } else { &self.tls },
+            tls_fetch: None,
+            #[cfg(test)]
+            prior_knowledge: false,
             #[cfg(test)]
             host_map: lock(&self.host_map).get(_host).cloned(),
         }
@@ -125,12 +138,35 @@ impl RequestHandle {
 
 impl NetService {
     pub fn new(config: NetConfig) -> NetService {
+        NetService::build(config, tls_config(), tls_config_h2())
+    }
+
+    /// A service whose TLS trusts only the test CA (`src/testdata`).
+    #[cfg(test)]
+    pub(crate) fn with_test_root(config: NetConfig) -> NetService {
+        let (tls, tls_h2) = crate::connect::test_tls_configs();
+        NetService::build(config, tls, tls_h2)
+    }
+
+    /// The ALPN lists the service's TLS configurations offer: (WebSocket and DoH, fetches
+    /// with HTTP/2 on), and whether `dialer` (used by WebSocket) has a fetch configuration.
+    #[cfg(test)]
+    pub(crate) fn alpn_offers(&self) -> (Vec<Vec<u8>>, Vec<Vec<u8>>, bool) {
+        let cfg = self.inner.config();
+        let d = self.inner.dialer(&cfg, "", 0, false, "x.test");
+        (self.inner.tls.alpn_protocols.clone(), self.inner.tls_h2.alpn_protocols.clone(), d.tls_fetch.is_some())
+    }
+
+    fn build(config: NetConfig, tls: Arc<rustls::ClientConfig>, tls_h2: Arc<rustls::ClientConfig>) -> NetService {
         let rt = tokio::runtime::Builder::new_multi_thread()
             .worker_threads(2)
             .thread_name("invisium-net")
             .enable_all()
             .build()
             .expect("failed to start the network runtime");
+        if netdebug::on() {
+            rt.spawn(netdebug::watchdog());
+        }
         NetService {
             inner: Arc::new(Inner {
                 config: RwLock::new(config),
@@ -139,15 +175,18 @@ impl NetService {
                 pool: Pool::default(),
                 resolver: Resolver::default(),
                 tor: Tor::default(),
-                tls: tls_config(),
+                tls,
+                tls_h2,
                 requests: AtomicU64::new(0),
                 blocked: AtomicU64::new(0),
-                bytes: AtomicU64::new(0),
+                bytes: Arc::new(AtomicU64::new(0)),
                 open: Arc::new(AtomicUsize::new(0)),
                 epoch: AtomicU64::new(0),
                 ws_close: tokio::sync::watch::channel(0).0,
                 #[cfg(test)]
                 host_map: Mutex::new(std::collections::HashMap::new()),
+                #[cfg(test)]
+                prior_knowledge: std::sync::atomic::AtomicU8::new(0),
             }),
             handle: rt.handle().clone(),
             rt: Some(rt),
@@ -158,14 +197,19 @@ impl NetService {
         self.inner.config()
     }
 
-    /// Takes effect for new requests; drops pooled connections when proxy/DNS settings change,
+    /// Takes effect for new requests; drops pooled connections when proxy, DNS or HTTP/2 settings change,
     /// and connections in flight at that moment are closed when their exchange completes.
     pub fn set_config(&self, config: NetConfig) {
         let mut cur = self.inner.config.write().unwrap_or_else(|e| e.into_inner());
-        if cur.proxy != config.proxy || cur.dns != config.dns {
+        if cur.proxy != config.proxy || cur.dns != config.dns || cur.http2 != config.http2 {
             self.inner.pool.reset();
         }
-        if cur.dns != config.dns {
+        if cur.http2 != config.http2 {
+            self.inner.resolver.wire.close();
+        }
+        // A DoH connection or cached answers kept across a proxy change would link lookups
+        // made before and after it (e.g. around a Tor period).
+        if cur.dns != config.dns || cur.proxy != config.proxy {
             self.inner.resolver.clear();
         }
         lock(&self.inner.cache).trim(config.cache_bytes);
@@ -200,6 +244,11 @@ impl NetService {
         let (tx, rx) = oneshot::channel::<()>();
         let inner = self.inner.clone();
         inner.requests.fetch_add(1, Ordering::Relaxed);
+        let dbg = netdebug::on();
+        if dbg {
+            netdebug::IN_FLIGHT.fetch_add(1, Ordering::Relaxed);
+        }
+        let host = if dbg { req.url.host().to_string() } else { String::new() };
         self.handle.spawn(async move {
             let cancelled = async move {
                 if rx.await.is_err() {
@@ -215,7 +264,22 @@ impl NetService {
             if matches!(res, Err(NetError::Blocked(_))) {
                 inner.blocked.fetch_add(1, Ordering::Relaxed);
             }
-            done(res);
+            if dbg {
+                netdebug::IN_FLIGHT.fetch_sub(1, Ordering::Relaxed);
+                if let Err(e) = &res {
+                    netlog!("request to {host} failed: {e:?}");
+                }
+            }
+            // The embedder's callback runs on the blocking pool, never on a network worker
+            // thread: a callback that blocks (e.g. waiting for the engine's main thread) must
+            // not freeze every connection task, timer and timeout of the runtime.
+            tokio::task::spawn_blocking(move || {
+                let t = Instant::now();
+                done(res);
+                if dbg {
+                    netdebug::slow_callback("done", &host, t.elapsed());
+                }
+            });
         });
         RequestHandle { cancel: Mutex::new(Some(tx)) }
     }
@@ -232,6 +296,8 @@ impl NetService {
         lock(&self.inner.jar).clear();
         lock(&self.inner.cache).clear();
         self.inner.pool.reset();
+        // A kept DoH connection would link lookups from before and after the clearing.
+        self.inner.resolver.wire.close();
         self.inner.ws_close.send_modify(|n| *n += 1);
     }
 
@@ -273,6 +339,31 @@ impl NetService {
         let cfg = self.inner.config();
         let Some(access) = ScriptCookieAccess::new(&cfg, url, top_level) else { return };
         lock(&self.inner.jar).store_from_script(&access.ctx(url), cookie);
+    }
+
+    /// Test seam: plain-text connections made from now on are offered HTTP/2 and the server
+    /// picks it (`true`) or picks HTTP/1.1 (`false`).
+    #[cfg(test)]
+    pub(crate) fn h2_prior_knowledge(&self, server_picks_h2: bool) {
+        self.inner.prior_knowledge.store(if server_picks_h2 { 1 } else { 2 }, Ordering::SeqCst);
+    }
+
+    /// Test seam: the DoH provider is at `addr` with TLS name `sni`.
+    #[cfg(test)]
+    pub(crate) fn set_doh_endpoint(&self, addr: std::net::SocketAddr, sni: &'static str) {
+        *self.inner.resolver.wire.endpoint.lock().unwrap() = Some((addr, sni));
+    }
+
+    /// The resolver's shared DoH connection (tests).
+    #[cfg(test)]
+    pub(crate) fn doh_conn(&self) -> Option<Arc<crate::h2client::H2Conn>> {
+        self.inner.resolver.wire.shared_conn()
+    }
+
+    /// Shared HTTP/2 connections that are open (tests).
+    #[cfg(test)]
+    pub(crate) fn h2_connections(&self) -> usize {
+        self.inner.pool.h2_count()
     }
 
     /// Test resolver seam: `host` resolves to `ip`, and that is where the socket goes.
@@ -370,23 +461,39 @@ struct Wire<'a> {
 
 pub(crate) type OnHead = Box<dyn FnOnce(&ResponseHead) -> BodyTarget + Send>;
 
-/// A response body still on its connection (`fetch_with`).
-pub(crate) struct OpenBody {
-    pub conn: Conn,
-    key: PoolKey,
-    pub stream: BodyStream,
-    keep_alive: bool,
-    /// `conn.reader.received` already added to the statistics.
-    counted: u64,
+/// A response body still on its connection (`fetch_with`). Always handed around boxed.
+#[allow(clippy::large_enum_variant)]
+pub(crate) enum OpenBody {
+    H1 {
+        conn: Conn,
+        key: PoolKey,
+        stream: BodyStream,
+        keep_alive: bool,
+        /// `conn.reader.received` already added to the statistics.
+        counted: u64,
+    },
+    /// On an HTTP/2 stream; its bytes are counted by the connection task.
+    H2(H2Body),
 }
 
 impl OpenBody {
+    /// The next piece of the body, `None` at its end.
+    pub(crate) async fn next(&mut self) -> Result<Option<&[u8]>, NetError> {
+        match self {
+            OpenBody::H1 { conn, stream, .. } => stream.next(&mut conn.reader).await,
+            OpenBody::H2(b) => b.next().await,
+        }
+    }
+
     /// Accounts the bytes read and, if the body was read to its end, returns the connection
-    /// to the pool (which refuses it if a route or identity change happened meanwhile).
+    /// to the pool (which refuses it if a route or identity change happened meanwhile). An
+    /// HTTP/2 body not read to its end resets its stream (dropping it does).
     pub(crate) fn finish(self, inner: &Inner, complete: bool) {
-        inner.add_bytes(self.conn.reader.received - self.counted);
-        if complete && self.keep_alive && self.conn.reader.drained() {
-            inner.pool.put(self.key, self.conn);
+        if let OpenBody::H1 { conn, key, keep_alive, counted, .. } = self {
+            inner.add_bytes(conn.reader.received - counted);
+            if complete && keep_alive && conn.reader.drained() {
+                inner.pool.put(key, conn);
+            }
         }
     }
 
@@ -394,7 +501,7 @@ impl OpenBody {
     async fn collect(mut self, inner: &Inner, max: usize) -> Result<Vec<u8>, NetError> {
         let mut out = Vec::new();
         let res = async {
-            while let Some(piece) = self.stream.next(&mut self.conn.reader).await? {
+            while let Some(piece) = self.next().await? {
                 if out.len() + piece.len() > max {
                     return Err(NetError::TooLarge);
                 }
@@ -599,7 +706,7 @@ async fn run(inner: &Inner, req: Request, mut on_head: Option<OnHead>) -> Result
             cors::filter_response_headers(&mut visible, hop.cross(), hop.include);
         }
         let raw_body = match (open, on_head.take()) {
-            (Some(open), Some(on_head)) => match on_head(&response_head(&url, status, &visible)) {
+            (Some(open), Some(on_head)) => match timed_on_head(on_head, &response_head(&url, status, &visible)) {
                 BodyTarget::Memory => open.collect(inner, cfg.max_body_bytes).await?,
                 BodyTarget::Discard => return Err(NetError::Cancelled),
                 BodyTarget::File { path, progress } => {
@@ -626,6 +733,23 @@ async fn run(inner: &Inner, req: Request, mut on_head: Option<OnHead>) -> Result
     }
 }
 
+/// Calls the embedder's `on_head` (logs it when it took long).
+fn timed_on_head(on_head: OnHead, head: &ResponseHead) -> BodyTarget {
+    let t = Instant::now();
+    // Like `done`: the worker hands its other tasks to another thread while the embedder's
+    // code runs, so a blocking `on_head` cannot stall the connections (multi-thread runtime).
+    let target = tokio::task::block_in_place(|| on_head(head));
+    netdebug::slow_callback("on_head", head.url.host(), t.elapsed());
+    match target {
+        BodyTarget::File { path, mut progress } => {
+            // Download progress is the embedder's code too.
+            let progress: Box<dyn FnMut(u64) + Send> = Box::new(move |n| tokio::task::block_in_place(|| progress(n)));
+            BodyTarget::File { path, progress }
+        }
+        other => other,
+    }
+}
+
 /// The head handed to `on_head`, built from the headers the caller may see.
 fn response_head(url: &Url, status: u16, visible: &Headers) -> ResponseHead {
     let (mime, charset) = visible.get("content-type").map(parse_content_type).unwrap_or_default();
@@ -644,7 +768,7 @@ fn response_head(url: &Url, status: u16, visible: &Headers) -> ResponseHead {
 /// `fetch_with` for a response that is already in memory (data: URL or cache hit).
 fn deliver_whole(resp: Response, on_head: Option<OnHead>) -> Result<Response, NetError> {
     let Some(on_head) = on_head else { return Ok(resp) };
-    match on_head(&response_head(&resp.url, resp.status, &resp.headers)) {
+    match timed_on_head(on_head, &response_head(&resp.url, resp.status, &resp.headers)) {
         BodyTarget::Memory => Ok(resp),
         BodyTarget::Discard => Err(NetError::Cancelled),
         BodyTarget::File { path, progress } => {
@@ -671,35 +795,250 @@ async fn transact(c: &mut Conn, head: &[u8], head_req: bool, max: usize, open: b
     Ok(Transacted::Full(read_response(&mut c.reader, head_req, max).await?))
 }
 
-/// Sends one request on a pooled keep-alive connection if one is idle (retrying once on a
-/// fresh connection if the pooled one turns out to be stale), else on a new connection.
+/// Times one request is sent again on HTTP/2 after a GOAWAY that did not process it or a
+/// shared connection that died before answering (REFUSED_STREAM has its own single retry).
+const H2_RETRIES: u8 = 2;
+
+/// What to do after an HTTP/2 stream failed before its response head.
+enum Next {
+    Again,
+    Http11,
+    Fail(NetError),
+}
+
+/// How often one request may be sent again on HTTP/2.
+struct Replays {
+    /// GET, HEAD or OPTIONS without a body: may be replayed whenever the server cannot have
+    /// acted on it, including a connection lost without a word.
+    safe: bool,
+    retries: u8,
+    refused: bool,
+    total: u8,
+}
+
+/// Where the body starts in request bytes (after the blank line ending the head).
+fn head_end(head: &[u8]) -> Option<usize> {
+    const BLANK: [u8; 4] = [13, 10, 13, 10];
+    head.windows(4).position(|w| w == BLANK).map(|i| i + 4)
+}
+
+impl Replays {
+    fn new(head: &[u8]) -> Replays {
+        let method = head.split(|&b| b == b' ').next().unwrap_or(b"");
+        let body = head_end(head).is_some_and(|i| head.len() > i);
+        let safe = matches!(method, b"GET" | b"HEAD" | b"OPTIONS") && !body;
+        Replays { safe, retries: 0, refused: false, total: 0 }
+    }
+
+    /// What to do after a stream failed before its response head. Only failures the server
+    /// declared unprocessed (GOAWAY above its last stream id, REFUSED_STREAM,
+    /// HTTP_1_1_REQUIRED) are replayed for every request, and a request that is not safe at
+    /// most once in total. A connection that died without saying so (`Lost`) replays only
+    /// safe requests, and never one whose connection was dialled for it.
+    fn after(&mut self, f: Fail, fresh: bool) -> Next {
+        let budget = self.safe || self.total == 0;
+        let next = match f {
+            Fail::Unprocessed if budget && self.retries < H2_RETRIES => {
+                self.retries += 1;
+                Next::Again
+            }
+            Fail::Refused if budget && !self.refused => {
+                self.refused = true;
+                Next::Again
+            }
+            Fail::Lost if self.safe && !fresh && self.retries < H2_RETRIES => {
+                self.retries += 1;
+                Next::Again
+            }
+            Fail::Http11Required if budget => Next::Http11,
+            f => Next::Fail(h2client::fail_error(f)),
+        };
+        if !matches!(next, Next::Fail(_)) {
+            self.total += 1;
+        }
+        next
+    }
+}
+
+/// A connection whose server picked `h2`, with its task not started yet (see `Launch`).
+fn new_h2(inner: &Inner, c: Conn, host: &str) -> (Arc<H2Conn>, crate::h2client::Launch) {
+    let (route, local_peer, generation) = (c.route, c.local_peer, c.generation);
+    let (io, _nothing_read_yet, guard) = c.into_stream();
+    let made = H2Conn::new(io, Limits::standard(), inner.bytes.clone(), Some(guard), route, local_peer, generation);
+    netlog!("h2 #{} connected to {host}", made.0.debug_id());
+    made
+}
+
+/// Hands one request to a stream of an HTTP/2 connection (nothing awaited).
+fn h2_send(w: &Wire<'_>, slot: crate::h2client::Slot, head: &[u8], head_req: bool) -> Result<crate::h2client::Pending, Fail> {
+    let req = h2client::from_h1(head, w.url, head_req).map_err(Fail::Error)?;
+    let idle = std::time::Duration::from_millis(w.cfg.connect_timeout_ms.max(1));
+    h2client::open(slot, req, idle)
+}
+
+/// Waits for the response of a request handed over by `h2_send`.
+async fn h2_answer(w: &Wire<'_>, conn: &H2Conn, pending: crate::h2client::Pending, open: bool) -> Result<Answer, Fail> {
+    let (status, headers, body) = pending.head().await?;
+    let got = if open {
+        Got::Open(Head { status, http11: true, headers }, Box::new(OpenBody::H2(body)))
+    } else {
+        let body = body.collect(w.cfg.max_body_bytes).await.map_err(Fail::Error)?;
+        Got::Full(RawResponse { status, headers, body, reusable: false })
+    };
+    Ok(Answer { got, route: conn.route, local_peer: conn.local_peer })
+}
+
+/// Sends one request: on a shared HTTP/2 connection for its pool key if there is one with
+/// room, else on a pooled keep-alive HTTP/1.1 connection if one is idle (retrying once on a
+/// fresh connection if the pooled one turns out to be stale), else on a new connection,
+/// which speaks HTTP/2 when the server picks it. Requests that find another request of the
+/// same key dialling a connection that may become HTTP/2 wait for that dial.
 /// `generation` is the pool generation the request started under.
 async fn exchange(w: &Wire<'_>, head: &[u8], head_req: bool, open: bool) -> Result<Answer, NetError> {
     let Wire { inner, cfg, generation, url, isolation, guard_local, .. } = *w;
     let key: PoolKey = pool_key(url, cfg, isolation);
-    if let Some(mut c) = inner.pool.take(&key, generation) {
-        if guard_local && c.local_peer {
-            // Dialled for a navigation or a local page: a public page must not ride on it.
-            inner.pool.put(key, c);
-            return Err(NetError::Blocked(BlockReason::PrivateNetwork));
-        }
-        let before = c.reader.received;
-        match transact(&mut c, head, head_req, cfg.max_body_bytes, open).await {
-            Ok(t) => return Ok(settle(inner, key, c, t, before)),
-            Err(e) if c.reader.received > before => {
-                inner.add_bytes(c.reader.received - before);
-                return Err(e);
+    #[cfg(test)]
+    let prior = inner.prior_knowledge.load(Ordering::SeqCst) != 0;
+    #[cfg(not(test))]
+    let prior = false;
+    let mut h2_ok = cfg.http2 && (url.is_secure() || prior);
+    let mut replays = Replays::new(head);
+    // Waits for another request's dial at most once: if that dial failed, requests dial on
+    // their own instead of one after the other.
+    let mut waited = false;
+    let mut full_since: Option<std::time::Instant> = None;
+    loop {
+        if h2_ok {
+            if let Some((conn, slot)) = inner.pool.h2_slot(&key, generation) {
+                if let Some(since) = full_since.take() {
+                    netlog!("request to {} got a stream after waiting {} ms at the connection cap", key.host, since.elapsed().as_millis());
+                }
+                if guard_local && conn.local_peer {
+                    // Dialled for a navigation or a local page: a public page must not ride on it.
+                    return Err(NetError::Blocked(BlockReason::PrivateNetwork));
+                }
+                let res = match h2_send(w, slot, head, head_req) {
+                    Ok(pending) => h2_answer(w, &conn, pending, open).await,
+                    Err(f) => Err(f),
+                };
+                match res {
+                    Ok(a) => return Ok(a),
+                    Err(f) => match replays.after(f, false) {
+                        Next::Again => continue,
+                        Next::Http11 => {
+                            inner.pool.mark_h1_only(&key);
+                            h2_ok = false;
+                            continue;
+                        }
+                        Next::Fail(e) => return Err(e),
+                    },
+                }
             }
-            Err(_) => {}
         }
-    }
-    let mut c = inner.dialer(cfg, isolation, generation, guard_local, url.host()).connect(url).await?;
-    match transact(&mut c, head, head_req, cfg.max_body_bytes, open).await {
-        Ok(t) => Ok(settle(inner, key, c, t, 0)),
-        Err(e) => {
-            inner.add_bytes(c.reader.received);
-            Err(e)
+        if let Some(mut c) = inner.pool.take(&key, generation) {
+            if guard_local && c.local_peer {
+                inner.pool.put(key, c);
+                return Err(NetError::Blocked(BlockReason::PrivateNetwork));
+            }
+            let before = c.reader.received;
+            match transact(&mut c, head, head_req, cfg.max_body_bytes, open).await {
+                Ok(t) => return Ok(settle(inner, key, c, t, before)),
+                Err(e) if c.reader.received > before => {
+                    inner.add_bytes(c.reader.received - before);
+                    return Err(e);
+                }
+                Err(_) => {}
+            }
         }
+        let mut turn = None;
+        if h2_ok {
+            let limit = std::time::Duration::from_millis(cfg.connect_timeout_ms.max(1));
+            let full = match inner.pool.h2_turn(&key) {
+                Turn::Wait(mut rx) if !waited => {
+                    waited = true;
+                    let t = Instant::now();
+                    let _ = tokio::time::timeout(limit, rx.changed()).await;
+                    if t.elapsed() >= std::time::Duration::from_millis(500) {
+                        netlog!("request to {} waited {} ms for another request's dial", key.host, t.elapsed().as_millis());
+                    }
+                    continue;
+                }
+                Turn::Wait(_) => match inner.pool.h2_extra_dial(&key) {
+                    Some(g) => {
+                        turn = Some(g);
+                        false
+                    }
+                    None => true,
+                },
+                Turn::Dial(g) => {
+                    turn = Some(g);
+                    false
+                }
+                Turn::H1 => false,
+                Turn::Full => true,
+            };
+            if full {
+                // At the per-key cap: no dial, wait for a stream or a connection slot to free
+                // up, at most for the connect timeout.
+                if full_since.is_none() {
+                    netlog!("request to {} waits: {} has as many HTTP/2 connections as allowed and no free stream", key.host, key.host);
+                }
+                let since = *full_since.get_or_insert_with(std::time::Instant::now);
+                if since.elapsed() >= limit {
+                    netlog!("request to {} gave up waiting for a stream after {} ms", key.host, since.elapsed().as_millis());
+                    return Err(NetError::Timeout);
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+                continue;
+            }
+        }
+        let mut dialer = inner.dialer(cfg, isolation, generation, guard_local, url.host());
+        if h2_ok {
+            dialer.tls_fetch = Some(&inner.tls_h2);
+            #[cfg(test)]
+            {
+                dialer.prior_knowledge = inner.prior_knowledge.load(Ordering::SeqCst) == 1;
+            }
+        }
+        let mut c = dialer.connect(url).await?;
+        if c.h2 {
+            // The first request is handed over before the task starts, so the preface, our
+            // SETTINGS, the connection WINDOW_UPDATE and its HEADERS leave in one write.
+            let (conn, launch) = new_h2(inner, c, &key.host);
+            let sent = conn.try_reserve().map(|slot| h2_send(w, slot, head, head_req));
+            launch.launch();
+            inner.pool.h2_put(key.clone(), conn.clone());
+            drop(turn);
+            let res = match sent {
+                Some(Ok(pending)) => h2_answer(w, &conn, pending, open).await,
+                Some(Err(f)) => Err(f),
+                None => continue,
+            };
+            match res {
+                Ok(a) => return Ok(a),
+                Err(f) => match replays.after(f, true) {
+                    Next::Again => continue,
+                    Next::Http11 => {
+                        inner.pool.mark_h1_only(&key);
+                        h2_ok = false;
+                        continue;
+                    }
+                    Next::Fail(e) => return Err(e),
+                },
+            }
+        }
+        if turn.is_some() {
+            // The server picked HTTP/1.1: requests for this key stop waiting for dials.
+            inner.pool.mark_h1_only(&key);
+        }
+        drop(turn);
+        return match transact(&mut c, head, head_req, cfg.max_body_bytes, open).await {
+            Ok(t) => Ok(settle(inner, key, c, t, 0)),
+            Err(e) => {
+                inner.add_bytes(c.reader.received);
+                Err(e)
+            }
+        };
     }
 }
 
@@ -718,7 +1057,7 @@ fn settle(inner: &Inner, key: PoolKey, c: Conn, t: Transacted, before: u64) -> A
         }
         Transacted::Open(head, f) => {
             let keep_alive = keep_alive(&head, f);
-            let open = OpenBody { stream: BodyStream::new(f), keep_alive, counted: before, conn: c, key };
+            let open = OpenBody::H1 { stream: BodyStream::new(f), keep_alive, counted: before, conn: c, key };
             Got::Open(head, Box::new(open))
         }
     };

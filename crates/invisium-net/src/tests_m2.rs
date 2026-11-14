@@ -402,15 +402,19 @@ fn service_cache_hit_partition_and_no_store() {
 fn live_doh_default_provider_example_com() {
     use crate::dns::{decode_response, TYPE_A};
     let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
-    let tls = crate::connect::tls_config();
+    // HTTP/2 offered, as with `http2` on (the default).
+    let tls = crate::connect::tls_config_h2();
     let timeout = Duration::from_secs(10);
+    let wire = crate::dohwire::DohWire::default();
     let q = |p| {
-        rt.block_on(crate::doh::doh_query(&tls, p, "example.com", TYPE_A, timeout))
+        rt.block_on(wire.query(&tls, p, "example.com", TYPE_A, timeout))
             .and_then(|msg| decode_response(&msg, TYPE_A))
             .map(|ans| (ans.addrs, ans.min_ttl))
     };
-    // Quad9 only speaks HTTP/2: printed for diagnosis, never allowed to fail the test.
-    eprintln!("example.com via Quad9 DoH (diagnostic only): {:?}", q(DohProvider::Quad9));
+    // Quad9 only speaks HTTP/2: answered now that DoH may use it (3c-3).
+    let quad9 = q(DohProvider::Quad9);
+    eprintln!("example.com via Quad9 DoH: {quad9:?}");
+    assert!(quad9.is_ok_and(|(ips, _)| !ips.is_empty()));
     let DnsMode::Doh { provider, .. } = NetConfig::default().dns else {
         panic!("the Standard preset must resolve over DoH");
     };

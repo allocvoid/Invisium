@@ -66,6 +66,8 @@ pub fn outcome(pattern: &str, flags: &str, subject: &str, start: usize) -> Strin
         Ok(None) => NO.to_string(),
         Err(ExecError::StepLimit) => "step limit".to_string(),
         Err(ExecError::StackLimit) => "stack limit".to_string(),
+        // only `exec_stoppable` can report this
+        Err(ExecError::Interrupted) => "interrupted".to_string(),
     }
 }
 

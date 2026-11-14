@@ -59,7 +59,10 @@ function whereThrown(e) {
     return '';
   }
 }
+// A worker's global reports its errors its own way (to the worker's owner); a page has none.
+var errorHook = null;
 function reportError(e) {
+  if (errorHook) { errorHook(e); return; }
   n.log(3, 'Uncaught ' + describe(e) + whereThrown(e));
   try {
     if (typeof g.onerror === 'function') g.onerror(describe(e), '', 0, 0, e);

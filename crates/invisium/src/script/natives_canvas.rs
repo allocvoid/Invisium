@@ -86,9 +86,14 @@ fn elem_kind(rt: &mut Runtime, v: Value) -> gl::Elem {
 }
 
 /// The picture of an element used as a pixel source (`texImage2D`, `drawImage`): another
-/// canvas. Images and video frames are not available to scripts yet.
+/// canvas, or an image the page may read (its own `blob:` and `data:` images; see
+/// `Page::image_pixels`). Other images and video frames are not available to scripts yet.
 fn node_pixels(cx: &Cx, source: NodeId) -> Option<(u32, u32, Vec<u8>)> {
     let mut st = cx.st.borrow_mut();
+    if st.page.doc.is_valid(source) && st.page.doc.tag(source) == crate::atom::a::IMG {
+        // an image not loaded yet, or one the page may not read, draws nothing
+        return Some(st.page.element_pixels(source).map_or((0, 0, Vec::new()), |p| (p.0, p.1, p.2.clone())));
+    }
     let dev = st.page.gl_device.clone();
     let slot = st.page.canvases.get_mut(&source)?;
     match &mut slot.ctx {

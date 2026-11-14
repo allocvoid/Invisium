@@ -14,15 +14,31 @@ pub enum ValType {
     F64,
     FuncRef,
     ExternRef,
+    /// The 128-bit vector type of the SIMD proposal.
+    V128,
 }
 
 impl ValType {
     pub fn is_ref(self) -> bool {
         matches!(self, ValType::FuncRef | ValType::ExternRef)
     }
+    /// A number type (`i32 i64 f32 f64`).
     pub fn is_num(self) -> bool {
-        !self.is_ref()
+        matches!(self, ValType::I32 | ValType::I64 | ValType::F32 | ValType::F64)
     }
+    /// The vector type `v128`.
+    pub fn is_vec(self) -> bool {
+        self == ValType::V128
+    }
+    /// Interpreter stack slots (8 bytes each) a value of this type takes.
+    pub(crate) fn slots(self) -> u32 {
+        if self == ValType::V128 { 2 } else { 1 }
+    }
+}
+
+/// Interpreter stack slots of a list of values.
+pub(crate) fn slots(ts: &[ValType]) -> u32 {
+    ts.iter().map(|t| t.slots()).sum()
 }
 
 /// A function type `[params] -> [results]`. Shared slices, so the copies in imports and
@@ -86,7 +102,7 @@ pub enum BlockType {
 
 pub(crate) const EH: &str = "exception handling";
 pub(crate) const GC: &str = "garbage collection";
-pub(crate) const SIMD: &str = "SIMD (fixed-width and relaxed)";
+pub(crate) const RELAXED_SIMD: &str = "relaxed SIMD";
 pub(crate) const TYPED_REFS: &str = "typed function references";
 pub(crate) const THREADS: &str = "threads and atomics";
 pub(crate) const MEMORY64: &str = "64-bit memory";
@@ -102,7 +118,7 @@ pub(crate) fn valtype_from_byte(b: u8, at: usize) -> Result<ValType> {
         0x7C => Ok(ValType::F64),
         0x70 => Ok(ValType::FuncRef),
         0x6F => Ok(ValType::ExternRef),
-        0x7B => Err(Error::unsupported(at, SIMD)),
+        0x7B => Ok(ValType::V128),
         0x69 | 0x74 => Err(Error::unsupported(at, EH)),
         0x63 | 0x64 => Err(Error::unsupported(at, TYPED_REFS)),
         0x6A..=0x6E | 0x71..=0x73 => Err(Error::unsupported(at, GC)),

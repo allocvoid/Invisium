@@ -79,6 +79,7 @@ pub fn decode(bytes: &[u8], limits: &Limits) -> std::result::Result<Module, Erro
             return Err(Error::malformed(end, "data count and data section have inconsistent lengths"));
         }
     }
+    d.m.code = crate::code::CodeCache::new(d.m.bodies.len()).ok_or_else(|| Error::limit(end, "out of memory"))?;
     Ok(d.m)
 }
 

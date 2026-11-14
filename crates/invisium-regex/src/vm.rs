@@ -1,7 +1,7 @@
 //! The backtracking instruction loop. All state that must survive a failed branch lives on the
 //! explicit `Frame` stack, so neither the pattern nor the subject can deepen the call stack.
 
-use crate::exec::{charge, Frame, Matcher};
+use crate::exec::{charge, Budget, Frame, Matcher};
 use crate::program::{Inst, NO_REG};
 use crate::unicode::{is_high_surrogate, is_line_terminator, is_low_surrogate};
 use crate::{ExecError, NONE};
@@ -9,7 +9,7 @@ use crate::{ExecError, NONE};
 impl Matcher<'_> {
     /// Try to match with the match starting exactly at `start`. On success the capture slots
     /// are in `self.caps`; on failure they are all unset again.
-    pub(crate) fn run(&mut self, start: usize, steps: &mut u64) -> Result<bool, ExecError> {
+    pub(crate) fn run(&mut self, start: usize, steps: &mut Budget<'_>) -> Result<bool, ExecError> {
         let prog = self.prog;
         let text = self.text;
         let len = text.len();
@@ -286,7 +286,7 @@ impl Matcher<'_> {
     /// The body of a lookaround matched. Positive: drop its choice points (it is atomic) but
     /// keep the capture undo records, and return the position it was entered at. Negative:
     /// undo everything it did and return `None` (the lookaround fails).
-    fn look_end(&mut self, steps: &mut u64) -> Result<Option<usize>, ExecError> {
+    fn look_end(&mut self, steps: &mut Budget<'_>) -> Result<Option<usize>, ExecError> {
         let Some(mark) = self.stack.iter().rposition(|f| matches!(f, Frame::Look { .. })) else {
             return Ok(None);
         };

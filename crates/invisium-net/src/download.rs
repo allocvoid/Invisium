@@ -220,7 +220,7 @@ pub(crate) async fn to_file(
     };
     let mut last = Instant::now();
     let res = async {
-        while let Some(piece) = open.stream.next(&mut open.conn.reader).await? {
+        while let Some(piece) = open.next().await? {
             #[cfg(test)]
             MAX_PIECE.fetch_max(piece.len(), Ordering::Relaxed);
             for part in piece.chunks(FEED) {

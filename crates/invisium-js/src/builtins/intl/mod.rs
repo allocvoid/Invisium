@@ -297,7 +297,7 @@ fn intl_class(rt: &mut Runtime, intl: ObjId, idx: usize, name: &str, arity: u32,
     let op = rt.intr.object_proto;
     let proto = rt.new_object(op);
     rt.intr.intl_protos[idx] = Some(proto);
-    let c = rt.new_native(name, arity, Runtime::wrap(f), true);
+    let c = rt.new_builtin(name, arity, f, true);
     rt.define_value(c, PropKey::Str(A_PROTOTYPE), Value::Object(proto), 0);
     rt.define_value(proto, PropKey::Str(A_CONSTRUCTOR), Value::Object(c), HIDDEN);
     let k = rt.key_str(name);

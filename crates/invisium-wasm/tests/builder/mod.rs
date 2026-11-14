@@ -8,6 +8,7 @@ pub const F32: u8 = 0x7D;
 pub const F64: u8 = 0x7C;
 pub const FUNCREF: u8 = 0x70;
 pub const EXTERNREF: u8 = 0x6F;
+pub const V128: u8 = 0x7B;
 pub const END: u8 = 0x0B;
 
 pub fn uleb(mut v: u64) -> Vec<u8> {
@@ -236,4 +237,5 @@ pub fn func_module_env(params: &[u8], results: &[u8], code: &[u8]) -> Vec<u8> {
 }
 
 pub mod corpus;
+pub mod simd_corpus;
 pub mod run;

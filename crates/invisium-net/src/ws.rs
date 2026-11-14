@@ -70,8 +70,11 @@ pub(crate) fn open(
     rt: &tokio::runtime::Handle,
     inner: Arc<Inner>,
     req: WsRequest,
-    on_event: Box<dyn FnMut(WsEvent) + Send>,
+    mut on_event: Box<dyn FnMut(WsEvent) + Send>,
 ) -> WsHandle {
+    // The embedder's callback may block: the worker hands its other tasks on meanwhile, so
+    // connections and timers keep running (see `NetService::start`).
+    let on_event: Box<dyn FnMut(WsEvent) + Send> = Box::new(move |e| tokio::task::block_in_place(|| on_event(e)));
     let (tx, rx) = mpsc::unbounded_channel();
     let buffered = Arc::new(AtomicU64::new(0));
     let handle = WsHandle { tx, buffered: buffered.clone() };

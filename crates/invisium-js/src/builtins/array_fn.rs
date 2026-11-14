@@ -94,6 +94,7 @@ fn reduce_impl(rt: &mut Runtime, this: Value, a: &[Value], right: bool) -> JsRes
     } else {
         let mut found = None;
         while k < n {
+            tick(rt, k)?;
             let i = idx(k);
             k += 1;
             if has_index(rt, o, i)? {
@@ -286,17 +287,23 @@ pub(super) fn sort(rt: &mut Runtime, this: Value, a: &[Value]) -> JsResult<Value
     }
     let sorted = if cmp == Value::Undefined {
         let mut keyed: Vec<(Rc<[u16]>, Value)> = Vec::with_capacity(items.len());
-        for v in items {
+        for (i, v) in items.into_iter().enumerate() {
+            if i & 1023 == 1023 {
+                rt.check_interrupt()?;
+            }
             let s = rt.to_units(v)?;
             keyed.push((s, v));
         }
-        keyed.sort_by(|x, y| x.0.cmp(&y.0));
+        sort_checked(rt, &mut keyed, |x, y| x.0.cmp(&y.0))?;
         keyed.into_iter().map(|(_, v)| v).collect()
     } else {
         merge_sort(rt, items, cmp)?
     };
     let count = sorted.len() as u64;
     for (i, v) in sorted.into_iter().enumerate() {
+        if i & 1023 == 1023 {
+            rt.check_interrupt()?;
+        }
         set_index(rt, o, i as u64, v)?;
     }
     for i in count..count + undefs {
@@ -306,6 +313,49 @@ pub(super) fn sort(rt: &mut Runtime, this: Value, a: &[Value]) -> JsResult<Value
         super::array::delete_index(rt, o, i)?;
     }
     Ok(o)
+}
+
+/// A stable sort of native values that looks for an interrupt between pieces of work:
+/// 64K-element runs sorted by the standard library, then merge passes (a check every 64K
+/// elements merged). The comparison itself is never altered.
+pub(crate) fn sort_checked<T: Clone>(rt: &Runtime, v: &mut Vec<T>, mut cmp: impl FnMut(&T, &T) -> std::cmp::Ordering) -> JsResult<()> {
+    const RUN: usize = 1 << 16;
+    for chunk in v.chunks_mut(RUN) {
+        rt.check_interrupt()?;
+        chunk.sort_by(&mut cmp);
+    }
+    let n = v.len();
+    let mut width = RUN;
+    let mut buf: Vec<T> = Vec::new();
+    while width < n {
+        buf.clear();
+        buf.reserve(n);
+        let mut i = 0;
+        while i < n {
+            rt.check_interrupt()?;
+            let mid = (i + width).min(n);
+            let hi = (i + 2 * width).min(n);
+            let (mut l, mut r) = (i, mid);
+            while l < mid && r < hi {
+                if cmp(&v[r], &v[l]) == std::cmp::Ordering::Less {
+                    buf.push(v[r].clone());
+                    r += 1;
+                } else {
+                    buf.push(v[l].clone());
+                    l += 1;
+                }
+                if (r + l) & 0xFFFF == 0 {
+                    rt.check_interrupt()?;
+                }
+            }
+            buf.extend_from_slice(&v[l..mid]);
+            buf.extend_from_slice(&v[r..hi]);
+            i = hi;
+        }
+        std::mem::swap(v, &mut buf);
+        width *= 2;
+    }
+    Ok(())
 }
 
 fn merge_sort(rt: &mut Runtime, mut src: Vec<Value>, cmp: Value) -> JsResult<Vec<Value>> {

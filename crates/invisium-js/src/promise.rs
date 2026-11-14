@@ -44,7 +44,7 @@ impl Runtime {
     }
 
     pub(crate) fn cell_set(&mut self, o: ObjId, v: Value) {
-        if let Some(p) = self.obj_mut(o).props.get_mut(PropKey::Str(A_VALUE)) {
+        if let Some(p) = self.obj_mut(o).props.slot_mut(PropKey::Str(A_VALUE)) {
             p.value = v;
         }
     }
@@ -189,7 +189,10 @@ impl Runtime {
                     Ok(()) => {}
                     Err(Exc::Throw(e)) => self.report_unhandled(e)?,
                     Err(abort) => {
-                        self.jobs.clear();
+                        // an interrupt keeps the queue: the embedder may resume it later
+                        if !matches!(abort, Exc::Abort(ErrorKind::Interrupted)) {
+                            self.jobs.clear();
+                        }
                         return Err(abort);
                     }
                 }

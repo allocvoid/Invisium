@@ -20,6 +20,10 @@ pub(crate) struct Cx {
     /// patterns and paths of 2D contexts).
     pub gl_class: ClassId,
     pub c2d_class: ClassId,
+    /// The document's WebAssembly store and what script knows of it.
+    pub wasm: std::cell::RefCell<super::natives_wasm::WasmState>,
+    /// A worker's activity cell when the embedder tracks it (`activity::set_tracking`).
+    pub activity: Option<std::sync::Arc<super::activity::Activity>>,
 }
 
 pub(crate) type NRes = Result<Value, Thrown>;
@@ -29,14 +33,29 @@ pub(crate) fn def(rt: &mut Runtime, obj: Value, cx: &Rc<Cx>, name: &str, arity: 
     let cx = cx.clone();
     // with profiling on, each native is timed under its name (the label is made once and kept)
     let label: Option<&'static str> = crate::draw::prof::enabled().then(|| &*Box::leak(format!("native: {name}").into_boxed_str()));
-    let func = rt.function(
-        name,
-        arity,
-        Rc::new(move |rt: &mut Runtime, _this: Value, args: &[Value]| {
-            let _t = label.map(crate::draw::prof::span);
-            f(rt, &cx, args)
-        }),
-    );
+    // with a tracked worker, each native also says it is running (for a status thread)
+    let func = match cx.activity.clone() {
+        Some(act) => {
+            let (id, wasm) = (super::activity::name_id(name), super::activity::runs_wasm(name));
+            rt.function(
+                name,
+                arity,
+                Rc::new(move |rt: &mut Runtime, _this: Value, args: &[Value]| {
+                    let _t = label.map(crate::draw::prof::span);
+                    let _a = act.enter(id, wasm);
+                    f(rt, &cx, args)
+                }),
+            )
+        }
+        None => rt.function(
+            name,
+            arity,
+            Rc::new(move |rt: &mut Runtime, _this: Value, args: &[Value]| {
+                let _t = label.map(crate::draw::prof::span);
+                f(rt, &cx, args)
+            }),
+        ),
+    };
     // installed from outside any native call: keep the function alive until it is stored
     let root = rt.root(func);
     let _ = rt.set(obj, name, func);
@@ -199,6 +218,7 @@ fn has_sheet_owner(st: &HostState, n: NodeId) -> bool {
 fn note_inserted(st: &mut HostState, parent: NodeId, n: NodeId) {
     st.tree_changed();
     st.fx.inserted.push(n);
+    super::natives_blob::pin_loads(st, n, true);
     st.queue_ce_subtree(n, true);
     if st.page.doc.tag(parent) == a::STYLE || has_sheet_owner(st, n) {
         st.fx.sheets_changed = true;
@@ -467,7 +487,17 @@ fn n_get_attr(rt: &mut Runtime, cx: &Cx, args: &[Value]) -> NRes {
 }
 
 fn attr_effects(st: &mut HostState, n: NodeId, name: Atom) {
+    if matches!(name, a::SRC | a::HREF) {
+        super::natives_blob::pin_loads(st, n, false);
+    }
+    if matches!(name, a::SRC | a::SRCSET) && matches!(st.page.doc.tag(n), a::IMG | a::INPUT) {
+        st.page.image_attr_changed(n);
+    }
     if !st.page.doc.is_connected(n) {
+        // an image loads when it is given an address, in the document or not (`new Image()`)
+        if matches!(name, a::SRC | a::SRCSET) && matches!(st.page.doc.tag(n), a::IMG | a::INPUT) {
+            st.fx.attr_changed.push((n, name));
+        }
         return;
     }
     st.fx.dirty_style = true;
@@ -475,7 +505,7 @@ fn attr_effects(st: &mut HostState, n: NodeId, name: Atom) {
     if matches!(tag, a::LINK | a::STYLE) {
         st.fx.sheets_changed = true;
     }
-    if matches!(name, a::SRC | a::SRCSET | a::HREF | a::VALUE | a::CHECKED) || tag == a::BASE {
+    if matches!(name, a::SRC | a::SRCSET | a::HREF | a::VALUE | a::CHECKED) || tag == a::BASE || (tag == a::IFRAME && name.as_str() == "srcdoc") {
         st.fx.attr_changed.push((n, name));
     }
 }

@@ -146,3 +146,20 @@ fn context_memory_cap() {
     h.run(vec![buffer(1, vec![0; 2400])]);
     assert_eq!(h.stats().buffer_bytes, 2416);
 }
+
+#[test]
+fn device_memory_cap_counts_every_context() {
+    let Some(h) = h(4, 4) else { return };
+    h.r.gl_inner().borrow_mut().gpu.device_cap = 5000;
+    h.run(vec![buffer(1, vec![0; 3000])]);
+    let other = h.dev.borrow_mut().create().expect("a second context");
+    // the second context alone is far below its own cap, but the device is not
+    h.dev.borrow_mut().run(other, &mut vec![buffer(1, vec![0; 3000])]);
+    assert_eq!(h.stats().buffer_bytes, 3016, "refused: over the device's cap");
+    h.dev.borrow_mut().run(other, &mut vec![buffer(2, vec![0; 1000])]);
+    assert_eq!(h.stats().buffer_bytes, 4032);
+    // memory a context gives back is free for the others
+    h.dev.borrow_mut().destroy(h.ctx);
+    h.dev.borrow_mut().run(other, &mut vec![buffer(3, vec![0; 3000])]);
+    assert_eq!(h.stats().buffer_bytes, 4032);
+}

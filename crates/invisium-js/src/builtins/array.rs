@@ -25,7 +25,7 @@ pub(crate) fn this_len(rt: &mut Runtime, this: Value) -> JsResult<(Value, u64)> 
 
 pub(crate) fn set_index(rt: &mut Runtime, o: Value, i: u64, v: Value) -> JsResult<()> {
     if let Value::Object(oid) = o {
-        if i < u32::MAX as u64 && matches!(rt.obj(oid).kind, ObjKind::Array(_)) {
+        if i < u32::MAX as u64 && matches!(rt.obj(oid).kind, ObjKind::Array(_)) && rt.obj(oid).integrity & IDX_SIDE == 0 {
             if rt.array_set_index(oid, i as u32, v)? {
                 return Ok(());
             }
@@ -294,6 +294,7 @@ fn splice(rt: &mut Runtime, this: Value, a: &[Value]) -> JsResult<Value> {
         None => Value::Object(rt.new_array(Vec::new())),
     };
     for i in 0..del {
+        tick(rt, i)?;
         if has_index(rt, o, start + i)? {
             let v = rt.get_idx(o, start + i)?;
             set_index(rt, removed, i, v)?;
@@ -314,6 +315,7 @@ fn splice(rt: &mut Runtime, this: Value, a: &[Value]) -> JsResult<Value> {
         }
         let mut k = n;
         while k > n - del + ic {
+            tick(rt, k)?;
             delete_index(rt, o, k - 1)?;
             k -= 1;
         }
