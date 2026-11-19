@@ -34,8 +34,11 @@ impl<'a> Parser<'a> {
     }
 
     fn let_is_decl(&self) -> bool {
+        // `let` starts a declaration when a binding can follow (`let of = 1`, `for (let of of x)`,
+        // `let <newline> of = 1`: a line break does not end it). Otherwise, in sloppy code, it is the
+        // identifier `let` (`let = 1`, `let.x`, `let in o`).
         match self.peek_tok() {
-            Tok::Ident(s) => !matches!(s.as_str(), "in" | "instanceof" | "of"),
+            Tok::Ident(s) => !matches!(s.as_str(), "in" | "instanceof") && !crate::parser::is_reserved(&s, false),
             Tok::Punct("[") | Tok::Punct("{") => true,
             _ => false,
         }
@@ -44,7 +47,15 @@ impl<'a> Parser<'a> {
     pub fn var_decls(&mut self, kind: VarKind, no_in: bool) -> PResult<Vec<(Pattern, Option<Expr>)>> {
         let mut out = Vec::new();
         loop {
+            let at = self.tok.start;
             let target = self.binding_target()?;
+            if kind != VarKind::Var {
+                let mut names = Vec::new();
+                crate::analyze::pattern_names(&target, &mut names);
+                if names.iter().any(|n| n == "let") {
+                    return Err(self.error_at("let is disallowed as a lexically bound name", at));
+                }
+            }
             let init = if self.eat("=")? { Some(self.assign(no_in)?) } else { None };
             out.push((target, init));
             if !self.eat(",")? {
@@ -52,7 +63,6 @@ impl<'a> Parser<'a> {
             }
         }
         // missing initialisers are checked by callers that know the context (for-in/of heads)
-        let _ = kind;
         Ok(out)
     }
 
@@ -104,7 +114,7 @@ impl<'a> Parser<'a> {
                     props.push((key, self.binding_element()?));
                 } else if is_ident {
                     let PropName::Ident(name) = &key else { return Err(self.unexpected()) };
-                    if crate::parser::is_reserved(name, self.ctx.strict) {
+                    if self.reserved_here(name) {
                         return Err(self.unexpected());
                     }
                     let mut pat = Pattern::Ident(name.clone(), p);
@@ -405,9 +415,19 @@ impl<'a> Parser<'a> {
             init = Some(ForInit::Var(kind, decls));
         } else {
             let off = self.tok.start;
+            // `for (async of ...)` and `for (let ...of ...)` are forbidden (not `for ((async) of`,
+            // not `for (async of => 1;;)`, which is an expression, not a for-of head)
+            let first_async = self.is_kw("async");
+            let first_let = self.is_kw("let");
             let e = self.expression(true)?;
             if self.is_kw("of") || self.is_kw("in") {
                 let is_of = self.is_kw("of");
+                if is_of && first_async && matches!(&e, Expr::Ident(n, _) if n == "async") {
+                    return Err(self.error_at("The left-hand side of a for-of loop may not be 'async'", off));
+                }
+                if is_of && first_let {
+                    return Err(self.error_at("The left-hand side of a for-of loop may not be 'let'", off));
+                }
                 let target = self.to_pattern(e, false, off)?;
                 self.advance()?;
                 let right = if is_of { self.assign(false)? } else { self.expression(false)? };

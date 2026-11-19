@@ -153,8 +153,9 @@ enum Drag {
     /// The thumb is held `grab` pixels from its start.
     Thumb { axis: Axis, grab: f32 },
     /// The track is held at `at` (along the axis): it pages that way until the thumb gets
-    /// there.
-    Track { axis: Axis, at: f32, next: Instant },
+    /// there. `idle`: the thumb holds the pointer, nothing is due until the pointer moves (no
+    /// frames meanwhile).
+    Track { axis: Axis, at: f32, next: Instant, idle: bool },
 }
 
 /// The window's state for the document's bars and its sideways glide.
@@ -166,12 +167,35 @@ pub(crate) struct DocBars {
     drag: Option<(Drag, u64, u64)>,
     /// Where a sideways glide is heading: (tab, navigation, x in page pixels).
     pub(crate) goal_x: Option<(u64, u64, f32)>,
+    /// The mouse buttons that went down in the window and have not come up (`button_bit`).
+    held: u8,
 }
 
 impl DocBars {
-    /// The window has to keep ticking: a glide sideways, or a held track click.
+    /// The window has to keep ticking: a glide sideways, or a held track click that still has
+    /// a page to make (one whose thumb holds the pointer waits for the pointer to move).
     pub(crate) fn wants_frames(&self) -> bool {
-        self.goal_x.is_some() || matches!(self.drag, Some((Drag::Track { .. }, _, _)))
+        self.goal_x.is_some() || matches!(self.drag, Some((Drag::Track { idle: false, .. }, _, _)))
+    }
+
+    /// A press on one of the bars is going on.
+    pub(crate) fn dragging(&self) -> bool {
+        self.drag.is_some()
+    }
+
+    /// The bar drawn wide.
+    #[cfg(test)]
+    pub(crate) fn hot(&self) -> Option<Axis> {
+        self.hot
+    }
+}
+
+/// A button's bit in `DocBars::held`.
+fn button_bit(b: invis_chrome::MouseButton) -> u8 {
+    match b {
+        invis_chrome::MouseButton::Left => 1,
+        invis_chrome::MouseButton::Middle => 2,
+        invis_chrome::MouseButton::Right => 4,
     }
 }
 
@@ -241,7 +265,7 @@ impl App {
             None => Drag::Thumb { axis: bar.axis, grab: p - bar.track0 - bar.thumb0 },
             Some(dir) => {
                 self.doc_page(bar.axis, dir);
-                Drag::Track { axis: bar.axis, at: p, next: Instant::now() + REPEAT_FIRST }
+                Drag::Track { axis: bar.axis, at: p, next: Instant::now() + REPEAT_FIRST, idle: false }
             }
         };
         self.doc_bars.drag = Some((drag, id, nav));
@@ -266,12 +290,14 @@ impl App {
                         self.doc_jump(axis, v);
                     }
                 }
-                Drag::Track { axis, next, .. } => {
+                Drag::Track { axis, next, idle, .. } => {
                     let at = match axis {
                         Axis::X => x,
                         Axis::Y => y,
                     };
-                    self.doc_bars.drag = Some((Drag::Track { axis, at, next }, id, nav));
+                    // a press that was waiting for the pointer pages on from here
+                    let next = if idle { Instant::now() + REPEAT_EVERY } else { next };
+                    self.doc_bars.drag = Some((Drag::Track { axis, at, next, idle: false }, id, nav));
                 }
             }
             return true;
@@ -311,7 +337,7 @@ impl App {
 
     /// A held press on the track pages on until the thumb reaches the pointer.
     pub(super) fn doc_bar_tick(&mut self, now: Instant) {
-        let Some((Drag::Track { axis, at, next }, id, nav)) = self.doc_bars.drag else { return };
+        let Some((Drag::Track { axis, at, next, idle: false }, id, nav)) = self.doc_bars.drag else { return };
         if now < next {
             return;
         }
@@ -320,10 +346,51 @@ impl App {
             return;
         }
         let bar = self.doc_bars(true).iter().flatten().find(|b| b.axis == axis).copied();
-        if let Some(dir) = bar.and_then(|b| b.track_dir(at)) {
+        let dir = bar.and_then(|b| b.track_dir(at));
+        if let Some(dir) = dir {
             self.doc_page(axis, dir);
         }
-        self.doc_bars.drag = Some((Drag::Track { axis, at, next: now + REPEAT_EVERY }, id, nav));
+        // the thumb (where it is heading) holds the pointer: nothing more to do until the
+        // pointer moves, and no frames for it meanwhile
+        self.doc_bars.drag = Some((Drag::Track { axis, at, next: now + REPEAT_EVERY, idle: dir.is_none() }, id, nav));
+    }
+
+    /// A mouse button went down in the window (before anyone else hears of it). A press on
+    /// a bar still on record then lost its release: it ends here, so the document does not
+    /// follow the pointer while this press goes elsewhere.
+    pub(super) fn doc_bar_pressed(&mut self, b: invis_chrome::MouseButton) {
+        self.doc_bar_cancel();
+        self.doc_bars.held |= button_bit(b);
+    }
+
+    /// A mouse button came up in the window.
+    pub(super) fn doc_bar_released(&mut self, b: invis_chrome::MouseButton) {
+        self.doc_bars.held &= !button_bit(b);
+    }
+
+    /// The pointer left the window: no bar is drawn wide any more, and a press on a bar ends
+    /// unless a button is known to be down (the system keeps sending a held drag's moves and
+    /// its release from outside the window).
+    pub(super) fn doc_bar_left(&mut self) {
+        if self.doc_bars.held == 0 {
+            self.doc_bar_cancel();
+        }
+        if self.doc_bars.drag.is_none() && self.doc_bars.hot.take().is_some() {
+            self.redraw_soon();
+        }
+    }
+
+    /// The window lost the focus: no button is down for it any more, a press on a bar ends.
+    pub(super) fn doc_bar_focus_lost(&mut self) {
+        self.doc_bars.held = 0;
+        self.doc_bar_cancel();
+    }
+
+    /// Browser UI over the page took the pointer: the bar under it is not drawn wide.
+    pub(super) fn doc_bar_unhover(&mut self) {
+        if self.doc_bars.drag.is_none() && self.doc_bars.hot.take().is_some() {
+            self.redraw_soon();
+        }
     }
 
     /// Draw the document's bars over the page (device pixels: `scale`).

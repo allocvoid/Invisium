@@ -137,6 +137,71 @@ fn a_press_on_a_bar_ends_when_the_button_comes_up_outside_and_takes_no_click() {
 }
 
 #[test]
+fn a_held_track_press_wants_no_frames_once_the_thumb_holds_the_pointer() {
+    let mut t = T::new(BOX);
+    let s = id(&t, "s");
+    t.p.mouse_move(295.0, 150.0);
+    t.p.press(295.0, 150.0, B::Primary);
+    assert!(t.p.wants_frame(), "a page to make");
+    // pages until the thumb (where its glide ends) holds the pointer, then nothing is due
+    let mut now = 0.0;
+    let mut frames_run = 0;
+    while t.p.wants_frame() {
+        now += 16.0;
+        t.p.frame(now);
+        t.step(now);
+        frames_run += 1;
+        assert!(frames_run < 400, "still wanting frames while nothing moves");
+    }
+    let at = t.p.inner_pos(s);
+    assert_eq!(at, (0.0, 540.0));
+    // still held, idle: more time passes (the window would send no frame) and nothing moves
+    for _ in 0..30 {
+        now += 16.0;
+        t.p.frame(now);
+        t.step(now);
+        assert!(!t.p.wants_frame());
+    }
+    assert_eq!(t.p.inner_pos(s), at);
+    // the pointer moves further down the track: it pages on from there
+    t.p.mouse_move(295.0, 280.0);
+    assert!(t.p.wants_frame(), "woken by the move");
+    while t.p.wants_frame() {
+        now += 16.0;
+        t.p.frame(now);
+        t.step(now);
+        frames_run += 1;
+        assert!(frames_run < 800);
+    }
+    assert_eq!(t.p.inner_pos(s), (0.0, 900.0));
+    t.p.release(295.0, 280.0, B::Primary, false);
+}
+
+#[test]
+fn a_container_that_loses_its_box_under_a_press_leaves_no_bars_behind() {
+    let mut t = T::new(BOX);
+    let s = id(&t, "s");
+    t.p.mouse_move(295.0, 12.0);
+    t.p.press(295.0, 12.0, B::Primary);
+    assert_eq!(t.p.inner.bars.get(&s).copied(), Some(f64::INFINITY));
+    t.p.eval("document.getElementById('s').style.display='none';");
+    t.step(1.0);
+    // the move after it finds no box: the press ends and the bars' mark goes with it
+    t.p.mouse_move(295.0, 100.0);
+    assert!(!t.p.inner.bars.contains_key(&s));
+    assert!(t.p.inner.drag.is_none());
+    t.p.release(295.0, 100.0, B::Primary, false);
+    frames(&mut t, 1.0, 100.0);
+    assert!(!t.p.wants_frame());
+    // back again: the pointer over it shows its bars as before
+    t.p.eval("document.getElementById('s').style.display='block';");
+    t.step(200.0);
+    t.p.mouse_move(100.0, 100.0);
+    t.step(201.0);
+    assert_eq!(bits(&t, s) & (INNER_BAR_X | INNER_BAR_Y), INNER_BAR_X | INNER_BAR_Y);
+}
+
+#[test]
 fn no_bar_to_grab_where_none_is_drawn() {
     // `scrollbar-width: none`, `overflow: hidden` and a box that has nowhere to go
     for style in ["overflow:auto;scrollbar-width:none", "overflow:hidden", "overflow:auto;height:2000px"] {

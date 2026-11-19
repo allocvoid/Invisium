@@ -67,7 +67,7 @@ pub(crate) struct InnerScroll {
 
 impl InnerScroll {
     pub(crate) fn wants_frame(&self) -> bool {
-        !self.goal.is_empty() || !self.queued.is_empty() || !self.moving.is_empty() || self.bars.values().any(|t| t.is_finite()) || matches!(self.drag, Some(super::scroll_bar_input::BarDrag::Track { .. })) || self.doc_goal.is_some()
+        !self.goal.is_empty() || !self.queued.is_empty() || !self.moving.is_empty() || self.bars.values().any(|t| t.is_finite()) || matches!(self.drag, Some(super::scroll_bar_input::BarDrag::Track { next, .. }) if next.is_finite()) || self.doc_goal.is_some()
     }
 
     /// The layout is thrown away (`Page::hibernate`): boxes are forgotten, positions and

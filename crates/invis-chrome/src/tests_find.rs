@@ -211,3 +211,21 @@ fn the_bar_paints_its_text_count_and_buttons() {
     r.c.close_find();
     assert!(!r.c.find_is_open());
 }
+
+#[test]
+fn another_tabs_query_put_in_the_bar_searches_nothing_by_itself() {
+    // (the browser puts the tab in front's own query into the bar when tabs change)
+    let mut r = Rig::new();
+    r.key(Key::Char('f'), true, false);
+    r.send(Input::Text("typed for one site".into()));
+    r.c.set_find_text("other");
+    r.c.set_find_case(true);
+    assert_eq!((r.c.find_text(), r.c.find_case()), ("other", true));
+    // the next keystroke edits that query (all of it selected: typing replaces it), with
+    // its own match case
+    assert_eq!(r.send(Input::Text("x".into())).actions, vec![query("x", true)]);
+    r.c.set_find_text("");
+    r.c.set_find_case(false);
+    assert!(r.key(Key::Enter, false, false).actions == vec![Action::FindStep { back: false }]);
+    assert_eq!(r.c.find_text(), "");
+}

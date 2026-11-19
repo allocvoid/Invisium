@@ -63,9 +63,9 @@ fn eval_and_with_are_dynamic() {
 #[test]
 fn parameters_and_arguments() {
     check("function d(a = 2, b = a + 1) { VPAD return [a, b]; } return d();", "[2,3]");
-    // (the spec gives [9,1]: with parameter expressions a body `var` named like a parameter
-    // is a separate binding; the engine shares it, before and after this work)
-    check("function d(a, b = () => a) { VPAD var a = 9; return [a, b()]; } return d(1);", "[9,9]");
+    // with parameter expressions a body `var` named like a parameter is a separate binding
+    // (JSFIX: the engine used to share it and gave [9,9])
+    check("function d(a, b = () => a) { VPAD var a = 9; return [a, b()]; } return d(1);", "[9,1]");
     let params: Vec<String> = (0..20).map(|i| format!("a{}", i)).collect();
     let src = format!("function m({}) {{ VPAD arguments[15] = 99; return a15; }} return m(...Array.from({{length: 20}}, (_, i) => i));", params.join(","));
     check(&src, "99");

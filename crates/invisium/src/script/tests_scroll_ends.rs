@@ -218,6 +218,89 @@ fn smooth_document_scrolling_glides() {
 }
 
 #[test]
+fn a_tab_hibernated_in_the_middle_of_a_smooth_scroll_keeps_its_place() {
+    let mut t = T::new("<body style='margin:0'><div style='height:5000px'></div>");
+    t.p.eval("scrollTo({top:1000,behavior:'smooth'});");
+    t.p.frame(17.0);
+    t.p.frame(34.0);
+    let y = t.p.scroll().1;
+    assert!(y > 0.0 && y < 1000.0, "{y}");
+    // the tab goes to the background and gives its layout back, then frames come (or not)
+    t.p.hibernate();
+    for k in 0..10 {
+        t.p.frame(50.0 + 16.0 * k as f64);
+    }
+    assert_eq!(t.p.scroll().1, y, "no layout: the glide waits instead of going to the top");
+    // it wakes (layout again): the glide goes on to where it was heading
+    let now = settle(&mut t, 400.0);
+    assert_eq!(t.p.scroll(), (0.0, 1000.0));
+    let _ = now;
+}
+
+/// Handler attributes on a document that may not run script: the wheel and scrolling over
+/// it start no script engine.
+const HANDLERS: &str = "<body style='margin:0' onscroll='document.title=1' onwheel='event.preventDefault()'>\
+    <div id=s onscroll='this.title=1' onwheel='event.preventDefault()' style='overflow:auto;width:300px;height:100px'><div style='height:400px'></div></div>\
+    <div style='height:3000px'></div>";
+
+#[test]
+fn handler_attributes_start_no_script_engine_when_scripting_is_off() {
+    let cfg = PageConfig { scripting: false, ..PageConfig::default() };
+    let mut p = Page::new("https://example.test/", HANDLERS, super::tests::join(), (800.0, 600.0), cfg);
+    let fonts = std::rc::Rc::new(std::cell::RefCell::new(crate::text::FontSystem::new()));
+    p.set_fonts(fonts.clone());
+    p.update(&mut fonts.borrow_mut());
+    assert!(!p.has_script());
+    // the wheel over the box and over the document, scrolling by script position and keys
+    assert_eq!(p.wheel_at(10.0, 10.0, 0.0, 50.0), (0.0, 0.0), "the box scrolls (nothing cancels)");
+    assert!(p.wheel_event(10.0, 300.0, 100.0, true), "nothing cancels");
+    assert!(p.scroll_to(0.0, 200.0));
+    let _ = p.key_scroll(ScrollKey::Down);
+    let mut now = 0.0;
+    for _ in 0..40 {
+        now += 16.0;
+        p.frame(now);
+        p.update(&mut fonts.borrow_mut());
+    }
+    assert!(!p.has_script(), "no script engine started");
+    let s = p.document().element_by_id("s");
+    assert_eq!(p.document().attr(s, crate::atom::Atom::new("title")), None);
+}
+
+#[test]
+fn handler_attributes_start_no_script_engine_in_a_frame_sandboxed_without_scripts() {
+    let cfg = PageConfig { scripting: true, ..PageConfig::default() };
+    let html = "<body style='margin:0'><iframe sandbox='allow-same-origin' src='/inner.html' style='border:0;width:400px;height:300px;display:block'></iframe><div style='height:3000px'></div>";
+    let mut p = Page::new("https://example.test/", html, super::tests::join(), (800.0, 600.0), cfg);
+    let fonts = std::rc::Rc::new(std::cell::RefCell::new(crate::text::FontSystem::new()));
+    p.set_fonts(fonts.clone());
+    p.update(&mut fonts.borrow_mut());
+    let reqs = p.take_frame_requests();
+    p.frame_loaded(reqs[0].node, "https://example.test/inner.html", HANDLERS, false);
+    for t in 0..4 {
+        p.pump(t as f64);
+        p.update(&mut fonts.borrow_mut());
+    }
+    // over the box in the frame, then over the frame's document (the box is at its end)
+    let _ = p.wheel_at(10.0, 10.0, 0.0, 50.0);
+    let _ = p.wheel_at(10.0, 200.0, 0.0, 100.0);
+    assert!(p.scroll_frame_at(10.0, 200.0, 0.0, 60.0));
+    let mut now = 0.0;
+    for _ in 0..40 {
+        now += 16.0;
+        p.frame(now);
+        p.pump(now);
+        p.update(&mut fonts.borrow_mut());
+    }
+    let frame = &p.frames.values().next().expect("the frame").page;
+    assert!(frame.scroll().1 > 0.0, "the frame's document scrolled");
+    assert!(!frame.has_script(), "the sandboxed frame started no script engine");
+    let s = frame.document().element_by_id("s");
+    assert!(frame.inner_pos(s).1 > 0.0, "its box scrolled");
+    assert_eq!(frame.document().attr(s, crate::atom::Atom::new("title")), None);
+}
+
+#[test]
 fn a_container_taken_out_and_put_back_starts_again_at_the_top() {
     let html = "<body style='margin:0'><div id=w>\
         <div id=s style='overflow:auto;height:100px'><div style='height:400px'></div></div>\

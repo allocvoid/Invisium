@@ -115,6 +115,11 @@ impl Page {
     /// Once per frame: a gliding document moves on (and hears `scroll`).
     pub(crate) fn step_doc_glide(&mut self, dt: f64) {
         let Some(goal) = self.inner.doc_goal else { return };
+        // no layout (a hibernated tab): no size to glide in, the glide waits for the next
+        // layout (as the containers' glides do) instead of clamping the document to the top
+        if self.tree.boxes.is_empty() {
+            return;
+        }
         let (mx, my) = self.max_scroll();
         let goal = (goal.0.clamp(0.0, mx), goal.1.clamp(0.0, my));
         let k = (1.0 - (-dt / EASE_MS).exp()) as f32;

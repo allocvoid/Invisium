@@ -211,7 +211,8 @@ fn the_query_never_follows_the_user_to_another_tab() {
     assert_eq!(b.find.report.as_ref().map(|r| r.count), Some(2));
     let old_seq = b.find.seq;
     assert_eq!(heard(&mut b, one), (old_seq, true));
-    // another tab comes to the front: it hears nothing, the one before loses its highlights
+    // another tab comes to the front: it hears nothing, and the bar shows ITS OWN query
+    // (none: never searched) and says nothing
     let two = tab(&mut b, "<p>pick me pick me pick me</p>");
     assert_eq!(b.active, two);
     for _ in 0..3 {
@@ -219,29 +220,98 @@ fn the_query_never_follows_the_user_to_another_tab() {
         b.frame_active();
     }
     assert_eq!(heard(&mut b, two), (0, false), "no query reached the new tab");
-    assert!(!heard(&mut b, one).1, "the old tab got Close");
+    assert_eq!(heard(&mut b, one), (old_seq, true), "the tab behind keeps its own highlights, and was sent nothing");
     assert_eq!(b.find.report, None, "the bar says nothing (not \"no matches\")");
     assert_eq!(crate::find::status_text(b.find.report.as_ref()), None);
-    assert!(b.find.open && b.find.text == "pick", "the bar keeps its text");
-    // (d) a late answer from the old tab is dropped
-    b.from_page(one, FromPage::Found(Found { seq: old_seq, report: FindReport { count: 2, current: Some(0), ..FindReport::default() }, seed: None }));
+    assert!(b.find.open && b.find.text.is_empty(), "the field shows the new tab's own (empty) query");
+    // (d) a late answer from the tab behind does not show for this one
+    b.from_page(one, FromPage::Found(Found { seq: old_seq, report: FindReport { count: 2, current: Some(1), ..FindReport::default() }, seed: None }));
     assert_eq!(b.find.report, None);
-    // switching back searches nothing by itself either
+    // Enter / F3 with the new tab's own (empty) query searches nothing
+    b.find_step(false);
+    assert_eq!(heard(&mut b, two), (0, false));
+    // switching back shows that tab's own query, count and current match (the latest
+    // answer its page gave while behind), and sends nothing to anyone
     b.active = one;
-    b.find_follow();
-    assert_eq!(heard(&mut b, one), (old_seq, false));
+    assert!(b.find_follow());
+    assert!(b.find.field_changed, "the bar is to show it");
+    // (the window's `news` puts it into the bar)
+    b.find.field_changed = false;
+    assert_eq!((b.find.text.as_str(), b.find.case), ("pick", false));
+    assert_eq!(b.find.report.as_ref().map(|r| (r.count, r.current)), Some((2, Some(1))));
+    assert_eq!(heard(&mut b, one), (old_seq, true));
+    assert_eq!(heard(&mut b, two), (0, false));
+    // (c) Enter there steps ITS query
+    b.find_step(false);
+    assert!(heard(&mut b, one).0 > old_seq);
+    // typed while the second tab is in front: that tab's own query, sent to it alone
     b.active = two;
     b.find_follow();
-    // (c) Enter / F3 searches the tab in front, from its start
-    b.find_step(false);
+    b.find.field_changed = false;
+    b.find_query("me", true);
     let (seq, lit) = heard(&mut b, two);
     assert!(seq > old_seq && lit);
     assert_eq!(b.find.at.map(|a| a.0), Some(b.tabs[two].id));
     assert_eq!(b.find.report.as_ref().map(|r| (r.count, r.current)), Some((3, Some(0))));
-    // an answer from the old tab, even with the current number, does not bring its count back
+    // an answer from the tab behind, even with the current number, does not bring its count
     let seq = b.find.seq;
     b.from_page(one, FromPage::Found(Found { seq, report: FindReport { count: 2, ..FindReport::default() }, seed: None }));
     assert_eq!(b.find.report.as_ref().map(|r| r.count), Some(3));
+    // closing the bar takes the highlights off in every tab and forgets every query
+    b.find_close();
+    assert!(!heard(&mut b, one).1 && !heard(&mut b, two).1);
+    b.active = one;
+    b.find_follow();
+    assert!(b.find.text.is_empty() && b.find.report.is_none());
+}
+
+#[test]
+fn no_keystroke_typed_for_one_site_reaches_another_sites_page() {
+    use invis_chrome::{Action, Chrome, Theme};
+    let mut b = browser();
+    let mut chrome = Chrome::new(Theme::invis());
+    let one = tab(&mut b, "<p>secret secret</p>");
+    chrome.open_find();
+    crate::find::action(&mut b, Action::FindOpen);
+    chrome.set_find_text("secret");
+    crate::find::action(&mut b, Action::FindQuery { text: "secret".into(), case: true });
+    crate::find::news(&mut b, &mut chrome);
+    let seq_one = heard(&mut b, one).0;
+    assert!(seq_one > 0);
+    // another site comes to the front; before the bar has looked again, keystrokes typed
+    // for the first site arrive (the field still holds its text): none reaches the new page
+    let two = tab(&mut b, "<p>secret secretx secret</p>");
+    crate::find::action(&mut b, Action::FindQuery { text: "secretx".into(), case: true });
+    crate::find::action(&mut b, Action::FindStep { back: false });
+    crate::find::action(&mut b, Action::FindQuery { text: "secretxy".into(), case: true });
+    assert_eq!(heard(&mut b, two), (0, false), "nothing typed for the first site reached the second");
+    // the bar shows the second site's own query (empty, case off) and says nothing
+    crate::find::news(&mut b, &mut chrome);
+    assert_eq!((chrome.find_text(), chrome.find_case()), ("", false));
+    // Enter, F3 and the next keystroke act on the second site's own query only
+    crate::find::action(&mut b, Action::FindStep { back: false });
+    assert_eq!(heard(&mut b, two), (0, false));
+    crate::find::action(&mut b, Action::FindQuery { text: "x".into(), case: false });
+    assert!(heard(&mut b, two).0 > seq_one);
+    // back to the first site: its own query in the bar, its highlights, nothing sent
+    let seq_two = heard(&mut b, two).0;
+    b.active = one;
+    crate::find::news(&mut b, &mut chrome);
+    assert_eq!((chrome.find_text(), chrome.find_case()), ("secret", true));
+    assert_eq!(heard(&mut b, one), (seq_one, true));
+    assert_eq!(heard(&mut b, two).0, seq_two);
+    assert_eq!(b.find.report.as_ref().map(|r| r.count), Some(2));
+    // the first site's selected text (Ctrl+F), not yet taken by the bar when the second site
+    // comes to the front, does not become the second site's query
+    b.find.seed = Some("from one".into());
+    b.active = two;
+    crate::find::news(&mut b, &mut chrome);
+    assert_eq!(chrome.find_text(), "x");
+    assert_eq!(heard(&mut b, two).0, seq_two);
+    b.active = one;
+    crate::find::news(&mut b, &mut chrome);
+    assert_eq!(chrome.find_text(), "secret");
+    assert_eq!(heard(&mut b, one), (seq_one, true), "the first site heard nothing of it");
 }
 
 #[test]

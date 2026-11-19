@@ -28,6 +28,11 @@ use crate::edit_keys::Clip;
 #[path = "scroll_drag.rs"]
 pub(crate) mod scroll_drag;
 
+/// The window's own glue (scrollbars, pointer routing, keys) run without a window.
+#[cfg(test)]
+#[path = "window_tests.rs"]
+mod window_tests;
+
 const BACKDROP: Rgba = Rgba::hex(0x0a0f1a);
 
 /// Shortest time between two frames while something animates. Presenting waits for the display
@@ -516,17 +521,22 @@ impl App {
 
     fn mouse_move(&mut self, x: f32, y: f32) {
         self.cursor = (x, y);
-        // the document's scrollbars: a drag on one, or the pointer over one
-        if self.doc_bar_move(x, y) {
+        // a drag on one of the document's scrollbars has the pointer
+        if self.doc_bars.dragging() && self.doc_bar_move(x, y) {
             return;
         }
         // while a button that went down on the page is held, the page keeps the pointer
         let dragging = self.page_pressed();
         if !dragging && self.chrome_input(Input::MouseMove { x, y }) {
+            self.doc_bar_unhover();
             if self.browser.status.take().is_some() {
                 self.sync();
             }
             self.page_left();
+            return;
+        }
+        // the pointer over one of the document's scrollbars (browser UI over it came first)
+        if self.doc_bar_move(x, y) {
             return;
         }
         let point = match self.page_point(x, y) {
@@ -566,6 +576,8 @@ impl App {
             }
             _ => return,
         };
+        // (a press on a document scrollbar that lost its release ends here)
+        self.doc_bar_pressed(b);
         let now = Instant::now();
         let (t, lx, ly, n) = self.last_click;
         let clicks = if b == MouseButton::Left && now.duration_since(t) < Duration::from_millis(450) && (x - lx).abs() < 4.0 && (y - ly).abs() < 4.0 { (n % 3) + 1 } else { 1 };
@@ -598,6 +610,7 @@ impl App {
     }
 
     fn mouse_up(&mut self, b: MouseButton) {
+        self.doc_bar_released(b);
         if b == MouseButton::Left && self.doc_bar_up() {
             return;
         }
@@ -1128,7 +1141,7 @@ impl ApplicationHandler<UserEvent> for App {
                 if !f {
                     // another window took over: a press on the page ends here
                     self.cancel_page_press();
-                    self.doc_bar_cancel();
+                    self.doc_bar_focus_lost();
                 }
                 self.chrome_input(Input::WindowFocus(f));
                 self.redraw_soon();
@@ -1150,6 +1163,7 @@ impl ApplicationHandler<UserEvent> for App {
             }
             WindowEvent::CursorLeft { .. } => {
                 self.chrome_input(Input::MouseLeave);
+                self.doc_bar_left();
                 // a page that holds the pointer for a press keeps it beyond the window's edge
                 if !self.page_pressed() {
                     self.page_left();

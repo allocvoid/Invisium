@@ -282,7 +282,7 @@ impl<'a> Parser<'a> {
         if let Tok::Ident(s) = &self.tok.tok {
             let s = s.clone();
             // an escaped reserved word is neither a keyword nor a usable identifier
-            if is_reserved(&s, self.ctx.strict) {
+            if self.reserved_here(&s) {
                 return Err(self.unexpected());
             }
             self.advance()?;
@@ -305,9 +305,17 @@ impl<'a> Parser<'a> {
 
     pub fn is_ident_ref(&self) -> bool {
         match &self.tok.tok {
-            Tok::Ident(s) => !is_reserved(s, self.ctx.strict),
+            Tok::Ident(s) => !self.reserved_here(s),
             _ => false,
         }
+    }
+
+    /// Is `s` unusable as a binding / reference identifier here: a reserved word, `yield` in
+    /// a generator, `await` in an async function or module code (the standard's
+    /// IdentifierReference / BindingIdentifier static semantics). Outside those contexts
+    /// `yield` (sloppy), `await`, `let` (sloppy), `of`, `async`, `get`, ... are identifiers.
+    pub fn reserved_here(&self, s: &str) -> bool {
+        is_reserved(s, self.ctx.strict) || (s == "yield" && self.ctx.in_gen) || (s == "await" && (self.ctx.in_async || self.module.is_some()))
     }
 
     pub fn parse_body_with_directives(&mut self, top: bool, mut strict: bool) -> PResult<(Vec<Stmt>, bool)> {

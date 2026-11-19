@@ -127,6 +127,10 @@ pub struct FnState {
     pub eval_scopes: Vec<Arc<EvalScope>>,
     /// Sloppy mode: block-level function names that are also `var`s of this function.
     pub annexb: Vec<String>,
+    /// Index in `scopes` of the scope that holds the function's `var`s: 0, or 1 when the
+    /// body has a variable environment of its own (parameters with expressions, see
+    /// `compile_function`).
+    pub var_scope: usize,
 }
 
 pub enum Ref { Local(u32, BKind), Env(u32, u32, BKind), Global }
@@ -174,6 +178,19 @@ pub fn compile_program_mode(prog: &Program, source: Arc<str>, script: &str, dyna
     let top = c.compile_script(prog)?;
     c.freeze_lazy();
     Ok(CompiledScript { names: c.names, top })
+}
+
+/// A parameter pattern with an expression in it (a default value or a computed key): the
+/// standard's HasParameterExpressions.
+fn pattern_has_expr(p: &Pattern) -> bool {
+    match p {
+        Pattern::Ident(..) => false,
+        Pattern::Expr(_) | Pattern::Default(..) => true,
+        Pattern::Object { props, rest } => {
+            props.iter().any(|(k, v)| matches!(k, PropName::Computed(_)) || pattern_has_expr(v)) || rest.as_deref().is_some_and(pattern_has_expr)
+        }
+        Pattern::Array { elems, rest } => elems.iter().flatten().any(pattern_has_expr) || rest.as_deref().is_some_and(pattern_has_expr),
+    }
 }
 
 pub fn s16(s: &str) -> Str16 {
@@ -563,6 +580,7 @@ impl Compiler {
             dyn_refs: Vec::new(),
             eval_scopes: Vec::new(),
             annexb: Vec::new(),
+            var_scope: 0,
         });
     }
 
@@ -708,7 +726,7 @@ impl Compiler {
     fn lexically_shadowed(&self, name: &str) -> bool {
         let scopes = &self.fr().scopes;
         let inner = scopes.len().saturating_sub(1);
-        scopes.iter().take(inner).skip(1).any(|s| s.find(name).is_some_and(|b| b.kind != BKind::Var))
+        scopes.iter().take(inner).skip(self.fr().var_scope + 1).any(|s| s.find(name).is_some_and(|b| b.kind != BKind::Var))
     }
 
     /// Assigns the value on the stack to the function-level `var` binding `name`, bypassing
@@ -720,8 +738,8 @@ impl Compiler {
             return;
         }
         let f = self.fr();
-        let hops = f.scopes.iter().skip(1).filter(|s| s.env).count() as u32;
-        let loc = f.scopes.first().and_then(|s| s.find(name)).map(|b| b.loc);
+        let hops = f.scopes.iter().skip(f.var_scope + 1).filter(|s| s.env).count() as u32;
+        let loc = f.scopes.get(f.var_scope).and_then(|s| s.find(name)).map(|b| b.loc);
         match loc {
             Some(Loc::Local(i)) => self.emit(Op::PutLocal(i)),
             Some(Loc::Env(s)) => self.emit(Op::PutEnv(hops, s)),
@@ -771,16 +789,34 @@ impl Compiler {
             add_missing(&mut vars, &block_funcs);
             self.f().annexb = block_funcs;
         }
+        // FunctionDeclarationInstantiation: with parameter expressions the body gets a variable
+        // environment of its own (a second scope), so closures and defaults in the parameter
+        // list never see the body's declarations, and a `var` named like a parameter starts
+        // with the parameter value. (The variables a sloppy direct `eval` declares live in an
+        // object of the first scope and are found by name from either.)
+        let has_param_expr = f.params.iter().chain(f.rest.iter()).any(pattern_has_expr);
+        let split = has_param_expr && !(vars.is_empty() && lex.is_empty());
         let mut all: Vec<(String, BKind)> = Vec::new();
         for n in &param_names {
             all.push((n.clone(), BKind::Var));
         }
-        for n in &vars {
-            all.push((n.clone(), BKind::Var));
+        let mut body_all: Vec<(String, BKind)> = Vec::new();
+        if split {
+            body_all.extend(vars.iter().map(|n| (n.clone(), BKind::Var)));
+            body_all.extend(lex.iter().cloned());
+        } else {
+            for n in &vars {
+                all.push((n.clone(), BKind::Var));
+            }
+            all.extend(lex.iter().cloned());
         }
-        all.extend(lex.iter().cloned());
         let declared = |n: &str| all.iter().any(|(m, _)| m == n);
-        let needs_arguments = f.kind != FuncKind::Arrow && (refs.uses_arguments || refs.eval_uses_args) && !declared("arguments");
+        // the arguments object exists unless a parameter, or (without parameter expressions) a
+        // function or lexical declaration, is called `arguments`; `var arguments` keeps it
+        let needs_arguments = f.kind != FuncKind::Arrow
+            && (refs.uses_arguments || refs.eval_uses_args)
+            && !param_names.iter().any(|n| n == "arguments")
+            && (has_param_expr || !lex.iter().any(|(m, _)| m == "arguments"));
         // sloppy functions with a plain parameter list: `arguments[i]` aliases parameter i,
         // so the parameters live in the heap environment the arguments object points at
         let mapped_args = needs_arguments && !f.strict && f.simple_params && !f.params.is_empty();
@@ -789,7 +825,12 @@ impl Compiler {
                 self.f().captured.insert(n.clone());
             }
         }
-        let self_name = if f.self_binding { f.name.clone().filter(|n| !declared(n)) } else { None };
+        let self_name = if f.self_binding {
+            // (a body `var` named like the function does not hide it from the parameters)
+            f.name.clone().filter(|n| if split { !param_names.contains(n) && !(needs_arguments && n == "arguments") } else { !declared(n) })
+        } else {
+            None
+        };
         if needs_arguments {
             all.push(("arguments".into(), BKind::Var));
         }
@@ -814,10 +855,12 @@ impl Compiler {
             let slots = self.fr().scopes[0].env_slots;
             self.emit(Op::PushEnv(slots));
         }
-        for v in &vars {
-            if !param_names.contains(v) {
-                self.emit(Op::Undef);
-                self.init_var(v, VarKind::Let);
+        if !split {
+            for v in &vars {
+                if !param_names.contains(v) {
+                    self.emit(Op::Undef);
+                    self.init_var(v, VarKind::Let);
+                }
             }
         }
         if needs_arguments {
@@ -856,6 +899,9 @@ impl Compiler {
                 self.pattern_bind(r, Some(VarKind::Let))?;
             }
         }
+        if split {
+            self.body_scope(&vars, &lex, &param_names, needs_arguments, &body_all, refs.has_eval);
+        }
         if f.is_gen {
             self.emit(Op::GenStart);
         }
@@ -880,6 +926,46 @@ impl Compiler {
         let parent = self.f();
         parent.children.push(Arc::new(code));
         Ok(parent.children.len() as u32 - 1)
+    }
+
+    /// Opens the body's own variable environment after the parameters were bound (see
+    /// `compile_function`): every `var` / function / lexical name of the body is declared in a
+    /// new scope on top of the parameter scope. A `var` that is also a parameter (or
+    /// `arguments`) and not a function declaration starts with that binding's value; the
+    /// other vars start undefined.
+    fn body_scope(&mut self, vars: &[String], lex: &[(String, BKind)], params: &[String], arguments: bool, names: &[(String, BKind)], has_eval: bool) {
+        let mut copies: Vec<String> = Vec::new();
+        for v in vars {
+            let is_param = params.contains(v) || (arguments && v == "arguments");
+            let is_func = lex.iter().any(|(m, k)| m == v && *k == BKind::Var);
+            if is_param && !is_func && !copies.contains(v) {
+                self.get_var(v);
+                copies.push(v.clone());
+            }
+        }
+        self.lazy.ver += 1;
+        let env = (has_eval && !names.is_empty()) || names.iter().any(|(n, _)| self.fr().captured.contains(n));
+        let f = self.f();
+        f.scopes.push(Scope { env, ..Default::default() });
+        f.var_scope = f.scopes.len() - 1;
+        for (n, k) in names {
+            self.declare(n, *k);
+        }
+        if env {
+            let slots = self.fr().scopes.last().map_or(0, |s| s.env_slots);
+            self.emit(Op::PushEnv(slots));
+        }
+        for v in copies.iter().rev() {
+            self.init_var(v, VarKind::Let);
+        }
+        let mut done: Vec<&String> = Vec::new();
+        for v in vars {
+            if !copies.contains(v) && !done.contains(&v) {
+                done.push(v);
+                self.emit(Op::Undef);
+                self.init_var(v, VarKind::Let);
+            }
+        }
     }
 
     pub fn implicit_return(&mut self) {

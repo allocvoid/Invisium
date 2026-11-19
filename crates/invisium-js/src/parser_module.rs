@@ -116,7 +116,7 @@ impl<'a> Parser<'a> {
                     let (name, quoted) = self.module_export_name()?;
                     let local = if self.eat_kw("as")? {
                         self.ident_name()?
-                    } else if quoted || crate::parser::is_reserved(&name, true) || name == "eval" || name == "arguments" {
+                    } else if quoted || crate::parser::is_reserved(&name, true) || self.reserved_here(&name) || name == "eval" || name == "arguments" {
                         return Err(self.error("Unexpected import name"));
                     } else {
                         name.clone()
@@ -181,7 +181,7 @@ impl<'a> Parser<'a> {
                 }
             } else {
                 for (local, quoted, name, p) in specs {
-                    if quoted || crate::parser::is_reserved(&local, true) {
+                    if quoted || crate::parser::is_reserved(&local, true) || self.reserved_here(&local) {
                         return Err(self.error_at_pos("Unexpected export name", p));
                     }
                     self.export_local(&name, &local, p);

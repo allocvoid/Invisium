@@ -26,7 +26,8 @@ const BARS_AFTER_MS: f64 = 1000.0;
 pub(crate) enum BarDrag {
     /// The thumb, held `grab` (layout units) from its start.
     Thumb { node: NodeId, axis: u8, grab: f32 },
-    /// The track, held at viewport point `at`; the next page at `next`.
+    /// The track, held at viewport point `at`; the next page at `next` (infinite: the thumb
+    /// holds the pointer, nothing is due until the pointer moves, and no frames meanwhile).
     Track { node: NodeId, axis: u8, at: (f32, f32), next: f64 },
 }
 
@@ -212,8 +213,7 @@ impl Page {
         let b = self.inner_box(node);
         if b == NO_BOX {
             // the container went away under the press: it ends
-            self.inner.drag = None;
-            self.set_bar_hot((NO_NODE, 0));
+            self.bar_box_gone(node);
             return true;
         }
         match drag {
@@ -231,9 +231,25 @@ impl Page {
                     self.script_scroll(node, b, v, cy, 1);
                 }
             }
-            BarDrag::Track { axis, next, .. } => self.inner.drag = Some(BarDrag::Track { node, axis, at: (x, y), next }),
+            BarDrag::Track { axis, next, .. } => {
+                // a press that was waiting for the pointer pages on from here
+                let next = if next.is_finite() { next } else { self.clock_ms + REPEAT_EVERY_MS };
+                self.inner.drag = Some(BarDrag::Track { node, axis, at: (x, y), next });
+            }
         }
         true
+    }
+
+    /// The container of a press on its bar has no box any more: the press ends, and so does
+    /// the "shown for as long as it is held" (and hovered) mark of its bars, so nothing is
+    /// left wanting the bars forever, and the pointer coming back shows them again.
+    fn bar_box_gone(&mut self, node: NodeId) {
+        self.inner.drag = None;
+        self.inner.bars.remove(&node);
+        if self.inner.hover == node {
+            self.inner.hover = NO_NODE;
+        }
+        self.set_bar_hot((NO_NODE, 0));
     }
 
     /// The button came up (anywhere, also outside the page): true if it ended a press on a
@@ -269,7 +285,7 @@ impl Page {
         }
         let b = self.inner_box(node);
         if b == NO_BOX {
-            self.inner.drag = None;
+            self.bar_box_gone(node);
             return;
         }
         self.inner.drag = Some(BarDrag::Track { node, axis, at, next: self.clock_ms + REPEAT_EVERY_MS });
@@ -277,8 +293,11 @@ impl Page {
         let (_, (mx, my)) = self.inner_port(b);
         let (gx, gy) = self.inner_goal(node);
         let (g, p) = if axis == INNER_BAR_Y { (Geom::new(axis, ch, my, gy), ly) } else { (Geom::new(axis, cw, mx, gx), lx) };
-        if let Some(dir) = g.and_then(|g| g.dir(p)) {
-            self.bar_page(node, b, axis, dir);
+        match g.and_then(|g| g.dir(p)) {
+            Some(dir) => self.bar_page(node, b, axis, dir),
+            // the thumb (where its glide ends) holds the pointer: nothing is due until the
+            // pointer moves (`bar_drag_to`), and the page wants no frames for it meanwhile
+            None => self.inner.drag = Some(BarDrag::Track { node, axis, at, next: f64::INFINITY }),
         }
     }
 }

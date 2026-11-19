@@ -85,9 +85,11 @@ impl<'a> Parser<'a> {
             return Err(self.error("Setter must have exactly one formal parameter"));
         }
         self.expect("{")?;
+        let was_strict = self.ctx.strict;
         let (body, strict) = self.parse_body_with_directives(false, false)?;
-        self.expect("}")?;
         let simple = rest.is_none() && params.iter().all(|p| matches!(p, Pattern::Ident(..)));
+        self.check_body_against_params(&params, rest.as_ref(), &body, strict && !was_strict, simple)?;
+        self.expect("}")?;
         Ok(Function {
             name,
             self_binding: false,
@@ -103,6 +105,33 @@ impl<'a> Parser<'a> {
             source: (start, self.prev_end),
             reparse: Default::default(),
         })
+    }
+
+    /// Early errors that tie a body to its parameter list: a `"use strict"` directive in a
+    /// function with a non-simple parameter list, and a parameter name that the body also
+    /// declares with `let` / `const` / `class`.
+    pub fn check_body_against_params(&self, params: &[Pattern], rest: Option<&Pattern>, body: &[Stmt], own_directive: bool, simple: bool) -> PResult<()> {
+        if own_directive && !simple {
+            return Err(self.error("Illegal 'use strict' directive in function with non-simple parameter list"));
+        }
+        let mut names: Option<Vec<String>> = None;
+        for s in body {
+            let mut declared = Vec::new();
+            match &s.kind {
+                StmtKind::Var(VarKind::Let | VarKind::Const, d) => d.iter().for_each(|(p, _)| crate::analyze::pattern_names(p, &mut declared)),
+                StmtKind::Class(c) => declared.extend(c.name.clone()),
+                _ => continue,
+            }
+            let names = names.get_or_insert_with(|| {
+                let mut v = Vec::new();
+                params.iter().chain(rest).for_each(|p| crate::analyze::pattern_names(p, &mut v));
+                v
+            });
+            if let Some(n) = declared.iter().find(|n| names.contains(n)) {
+                return Err(self.error(&format!("Identifier '{}' has already been declared", n)));
+            }
+        }
+        Ok(())
     }
 
     pub fn method_rest(&mut self, kind: FuncKind, start: usize, pos: Pos, _is_class: bool) -> PResult<Function> {

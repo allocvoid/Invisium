@@ -86,6 +86,32 @@ pub struct FindUi {
     pub seed: Option<String>,
     /// The answer changed: the bar shows it anew.
     pub changed: bool,
+    /// The tab whose own query `text`, `case`, `at` and `report` are (the one in front).
+    pub shown: Option<u64>,
+    /// The number of the last command `at`'s page heard (its answers carry it).
+    last: u64,
+    /// The other tabs' own last queries and their pages' answers, kept while they are behind.
+    kept: Vec<Kept>,
+    /// Another tab came to the front: the bar's field shows its own query now.
+    pub field_changed: bool,
+}
+
+/// A tab's own find state while another tab is in front (its page keeps its highlights).
+#[derive(Clone, Debug, Default)]
+struct Kept {
+    tab: u64,
+    text: String,
+    case: bool,
+    at: Option<(u64, u64)>,
+    last: u64,
+    report: Option<FindReport>,
+}
+
+/// A page's answer, kept within what the bar can say.
+fn bounded(mut r: FindReport) -> FindReport {
+    r.count = r.count.min(invisium::page::find::MAX_MATCHES as u32);
+    r.current = r.current.filter(|&c| c < r.count);
+    r
 }
 
 impl Browser {
@@ -96,6 +122,7 @@ impl Browser {
 
     /// The bar opened (Ctrl+F). `selection`: the page has text selected and the bar has none.
     pub fn find_open(&mut self, selection: bool) {
+        self.find_follow();
         self.find.open = true;
         if selection && self.find.text.is_empty() {
             if let Some((idx, _, _)) = self.find_tab() {
@@ -108,7 +135,12 @@ impl Browser {
     }
 
     /// The bar's text or "match case" changed: search the visible tab for it.
+    /// Nothing is sent when another tab came to the front and the bar has not shown its own
+    /// query yet (`news`): what the field holds was typed for the tab before.
     pub fn find_query(&mut self, text: &str, case: bool) {
+        if self.find_follow() || self.find.field_changed {
+            return;
+        }
         let text = clean(text);
         self.find.open = true;
         self.find.case = case;
@@ -128,12 +160,13 @@ impl Browser {
         self.find.seq += 1;
         self.find.at = Some((id, nav));
         let seq = self.find.seq;
+        self.find.last = seq;
         self.to_page(idx, ToPage::Find(FindCmd::Query { seq, text, case }));
     }
 
-    /// Enter / F3 (`back`: with Shift).
+    /// Enter / F3 (`back`: with Shift): the tab in front's own query, never another's.
     pub fn find_step(&mut self, back: bool) {
-        if self.find.text.is_empty() {
+        if self.find_follow() || self.find.field_changed || self.find.text.is_empty() {
             return;
         }
         let Some((idx, id, nav)) = self.find_tab() else { return };
@@ -145,12 +178,19 @@ impl Browser {
         }
         self.find.seq += 1;
         let seq = self.find.seq;
+        self.find.last = seq;
         self.to_page(idx, ToPage::Find(FindCmd::Step { seq, back }));
     }
 
-    /// Escape or the close button: highlights off, the bar gone.
+    /// Escape or the close button: highlights off in every tab, the bar gone, every tab's
+    /// query forgotten.
     pub fn find_close(&mut self) {
         self.find_close_page();
+        for k in std::mem::take(&mut self.find.kept) {
+            if let Some(idx) = k.at.and_then(|(id, _)| self.index_of(id)) {
+                self.to_page(idx, ToPage::Find(FindCmd::Close));
+            }
+        }
         self.find = FindUi { seq: self.find.seq + 1, changed: true, ..FindUi::default() };
     }
 
@@ -162,30 +202,64 @@ impl Browser {
         }
     }
 
-    /// Each turn of the window: when another tab or another document is in front than the
-    /// one the query went to, the highlights leave that one (if it is still there), the
-    /// position and count are forgotten and the bar says nothing. The query is NOT sent to
-    /// what is in front now: a page hears a query only when the user acts in the bar while
-    /// it is the visible one (`find_query`, `find_step`), so a page never learns what was
-    /// typed while another was shown. (Per-tab find state, kept across switching back, is a
-    /// later step.)
-    pub fn find_follow(&mut self) {
-        let Some(at) = self.find.at else { return };
-        let front = self.find_tab().map(|(_, id, nav)| (id, nav));
-        if front == Some(at) {
-            return;
+    /// Each turn of the window, and before anything the bar sends. The find state is per
+    /// tab: each tab keeps ITS OWN last query (text, match case), its page's highlights and
+    /// the count. When another tab comes to the front, the one before keeps its state (its
+    /// page, now hidden, keeps its highlights: nothing is sent to it) and the bar shows the
+    /// new tab's own query and count again, or nothing for a tab never searched. Nothing is
+    /// sent to the new tab either: a page hears a query only when the user acts in the bar
+    /// while it is in front, and only the query the bar shows for it, so text typed while one
+    /// site was shown never reaches another site's page. Another document in the same tab
+    /// (a link, reload, back) loses the highlights and the count, keeps the text, and is not
+    /// searched until the user acts. Returns true if another tab came to the front (what
+    /// the bar was about to send was typed for the tab before: dropped).
+    pub fn find_follow(&mut self) -> bool {
+        let Some((_, id, nav)) = self.find_tab() else { return false };
+        let shown = *self.find.shown.get_or_insert(id);
+        if shown == id {
+            if self.find.at.is_some_and(|(t, n)| t == id && n != nav) {
+                self.find_close_page();
+                // (answers still on their way are stale: they were for the document before)
+                self.find.seq += 1;
+                self.find.seed_seq = None;
+                self.find.report = None;
+                self.find.changed = true;
+            }
+            return false;
         }
-        self.find_close_page();
-        // (answers still on their way are stale: they were for the page before)
-        self.find.seq += 1;
-        self.find.seed_seq = None;
-        self.find.report = None;
-        self.find.changed = true;
+        // keep the tab before's own state (if it is still there and had one)
+        let f = &mut self.find;
+        let before = Kept { tab: shown, text: std::mem::take(&mut f.text), case: f.case, at: f.at.take(), last: f.last, report: f.report.take() };
+        f.kept.retain(|k| k.tab != shown);
+        if !before.text.is_empty() || before.at.is_some() {
+            f.kept.push(before);
+        }
+        // bring this one's back
+        let mine = f.kept.iter().position(|k| k.tab == id).map(|i| f.kept.remove(i)).unwrap_or_default();
+        f.text = mine.text;
+        f.case = mine.case;
+        // (a new document in it since: no highlights, no count)
+        let same_doc = mine.at == Some((id, nav));
+        f.at = if same_doc { mine.at } else { None };
+        f.report = if same_doc { mine.report } else { None };
+        f.last = if same_doc { mine.last } else { 0 };
+        f.shown = Some(id);
+        // a selection asked for in the tab before is not this tab's
+        f.seed_seq = None;
+        f.seed = None;
+        f.changed = true;
+        f.field_changed = true;
+        // (tabs closed since are forgotten: at most one entry per open tab)
+        let tabs = &self.tabs;
+        self.find.kept.retain(|k| tabs.iter().any(|t| t.id == k.tab));
+        true
     }
 
-    /// A page's answer (`FromPage::Found`).
+    /// A page's answer (`FromPage::Found`): for the tab in front, or for a tab behind (its
+    /// page searched again by itself), kept with that tab's state.
     pub(crate) fn find_found(&mut self, idx: usize, f: Found) {
         let Some(tab) = self.tabs.get(idx) else { return };
+        let id = tab.id;
         if self.find.seed_seq == Some(f.seq) {
             self.find.seed_seq = None;
             if idx == self.active && self.find.open && self.find.text.is_empty() {
@@ -193,16 +267,19 @@ impl Browser {
             }
             return;
         }
-        if self.find.at.map(|a| a.0) != Some(tab.id) || f.seq != self.find.seq {
+        if self.find.shown == Some(id) {
+            if self.find.at.map(|a| a.0) != Some(id) || f.seq != self.find.last {
+                return;
+            }
+            let r = bounded(f.report);
+            if self.find.report.as_ref() != Some(&r) {
+                self.find.report = Some(r);
+                self.find.changed = true;
+            }
             return;
         }
-        let mut r = f.report;
-        // (the page's word: kept within what the bar can say)
-        r.count = r.count.min(invisium::page::find::MAX_MATCHES as u32);
-        r.current = r.current.filter(|&c| c < r.count);
-        if self.find.report.as_ref() != Some(&r) {
-            self.find.report = Some(r);
-            self.find.changed = true;
+        if let Some(k) = self.find.kept.iter_mut().find(|k| k.tab == id && k.at.is_some() && k.last == f.seq) {
+            k.report = Some(bounded(f.report));
         }
     }
 }
@@ -222,14 +299,22 @@ pub(crate) fn action(b: &mut Browser, a: invis_chrome::Action) {
     }
 }
 
-/// Each turn of the window: another tab or document in front drops the highlights and the
-/// count (never sending it the query), a selection to start from goes into the bar, and the
-/// bar says what the page answered. True if the bar changed.
+/// Each turn of the window: another tab in front brings its own query into the bar (never
+/// sending anything), another document drops the highlights and the count, a selection to
+/// start from goes into the bar, and the bar says what the page answered. True if the bar
+/// changed.
 pub(crate) fn news(b: &mut Browser, chrome: &mut invis_chrome::Chrome) -> bool {
     if !chrome.find_is_open() {
+        // (a closed bar holds no text: nothing to bring up to date)
+        b.find.field_changed = false;
         return false;
     }
     b.find_follow();
+    if std::mem::take(&mut b.find.field_changed) {
+        chrome.set_find_text(&b.find.text);
+        chrome.set_find_case(b.find.case);
+        b.find.changed = true;
+    }
     if let Some(seed) = b.find.seed.take() {
         if chrome.find_text().is_empty() {
             chrome.set_find_text(&seed);

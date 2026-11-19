@@ -129,6 +129,11 @@ impl Chrome {
         self.find.field.select_all();
     }
 
+    /// Set "match case" (the tab in front's own query, when tabs change). Sends nothing.
+    pub fn set_find_case(&mut self, case: bool) {
+        self.find.case = case;
+    }
+
     /// What the bar says about the matches.
     pub fn set_find_status(&mut self, status: Option<String>) {
         self.find.status = status.map(|s| s.chars().filter(|c| !c.is_control()).take(32).collect());

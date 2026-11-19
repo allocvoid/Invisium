@@ -75,6 +75,9 @@ impl<'a> Parser<'a> {
                     }
                     let ppos = self.pos();
                     let name = self.ident_name()?;
+                    if self.tok.nl_before {
+                        return Err(self.unexpected());
+                    }
                     self.expect("=>")?;
                     self.arrow_body(vec![Pattern::Ident(name, ppos)], None, start, pos, true)
                 }
@@ -119,7 +122,13 @@ impl<'a> Parser<'a> {
     fn function_expr(&mut self, is_async: bool, start: usize, pos: Pos) -> PResult<Expr> {
         self.advance()?;
         let is_gen = self.eat("*")?;
-        let name = if self.is_ident_ref() { Some(self.ident_name()?) } else { None };
+        // the name of a function expression is read with the function's own `yield` / `await`
+        let saved = (self.ctx.in_gen, self.ctx.in_async);
+        self.ctx.in_gen = is_gen;
+        self.ctx.in_async = is_async;
+        let name = if self.is_ident_ref() { self.ident_name() } else { Ok(String::new()) };
+        (self.ctx.in_gen, self.ctx.in_async) = saved;
+        let name = Some(name?).filter(|n| !n.is_empty());
         let has_name = name.is_some();
         let mut f = self.function_rest_ex(name, FuncKind::Normal, (is_async, is_gen), start, pos)?;
         f.self_binding = has_name;
@@ -192,7 +201,9 @@ impl<'a> Parser<'a> {
         let simple = rest.is_none() && params.iter().all(|p| matches!(p, Pattern::Ident(..)));
         let (body, strict) = if self.is("{") {
             self.advance()?;
+            let was_strict = self.ctx.strict;
             let r = self.parse_body_with_directives(false, false)?;
+            self.check_body_against_params(&params, rest.as_ref(), &r.0, r.1 && !was_strict, simple)?;
             self.expect("}")?;
             r
         } else {
@@ -319,7 +330,7 @@ impl<'a> Parser<'a> {
                     props.push(ObjProp::Init(key, self.assign(false)?));
                 } else if shorthand_ok {
                     let PropName::Ident(name) = key else { return Err(self.unexpected()) };
-                    if crate::parser::is_reserved(&name, self.ctx.strict) {
+                    if self.reserved_here(&name) {
                         return Err(self.error_at("Unexpected reserved word", ident_off));
                     }
                     if self.is("=") {
