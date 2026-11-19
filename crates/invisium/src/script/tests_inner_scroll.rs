@@ -173,7 +173,9 @@ fn positions_survive_relayout_clamped_and_go_with_the_element() {
     t.p.eval("var a=document.getElementById('a');a.style.overflow='auto';a.scrollTop=100;console.log(a.scrollTop);a.remove();document.body.appendChild(a);");
     t.step(40.0);
     assert_eq!(t.logs(), vec!["100"]);
-    assert_eq!(t.p.inner_pos(a), (0.0, 100.0), "moved, not removed: it keeps it");
+    // (SCROLL-2) moved: taken out and put back, it has a new box, back at the top (CSSOM View
+    // keeps the position with the box; page_scroll_ends.rs)
+    assert_eq!(t.p.inner_pos(a), (0.0, 0.0), "moved: starts again at the top");
     t.p.eval("document.getElementById('a').remove();");
     t.step(50.0);
     assert_eq!(t.p.inner_pos(a), (0.0, 0.0));

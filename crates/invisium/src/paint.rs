@@ -35,7 +35,7 @@ mod select;
 #[cfg(test)]
 pub(crate) use select::find_work_done;
 #[path = "paint_scroll.rs"]
-mod scroll_bars;
+pub(crate) mod scroll_bars;
 
 use hit::{HitEntry, MAX_HIT_ENTRIES, NO_ENV};
 pub use hit::HitList;

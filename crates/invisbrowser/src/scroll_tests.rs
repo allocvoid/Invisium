@@ -176,3 +176,197 @@ fn the_wheel_and_keys_scroll_inner_boxes_first_and_hand_back_the_rest() {
     });
     assert!(t.shutdown(Duration::from_secs(1)));
 }
+
+// ───────────── the document's scrollbars, worked by the window (scroll_drag.rs) ─────────────
+
+use crate::window::scroll_drag::{bar_at, bars, Axis, DOC_BAR_NONE, HIT_W};
+use invisium::draw::Rect;
+
+fn doc_state(content: (f32, f32), scroll: (f32, f32)) -> PageState {
+    PageState { nav: 1, content, viewport: (800.0, 600.0), scroll, doc_x: true, ..PageState::default() }
+}
+
+#[test]
+fn the_document_thumb_follows_the_pointer_where_it_was_grabbed() {
+    // the page drawn at 100,50 in the window, 800 x 600, a 6000 px document
+    let page = Rect::new(100.0, 50.0, 800.0, 600.0);
+    let st = doc_state((800.0, 6000.0), (0.0, 0.0));
+    let [x, y] = bars(&st, page, st.scroll);
+    assert!(x.is_none(), "not wider than the viewport");
+    let y = y.expect("a vertical bar");
+    assert_eq!((y.track0, y.track, y.thumb, y.thumb0, y.max), (50.0, 600.0, 60.0, 0.0, 5400.0));
+    // the strip along the right edge takes the pointer, inside the page
+    assert_eq!(bar_at(&bars(&st, page, st.scroll), 895.0, 300.0).map(|b| b.axis), Some(Axis::Y));
+    assert!(bar_at(&bars(&st, page, st.scroll), 900.0 - HIT_W - 1.0, 300.0).is_none());
+    // grabbed 10 px into the thumb, dragged down 270 px: the thumb's start is 270 px down
+    // the 540 px it can travel, half of the document's 5400
+    let grab = 10.0;
+    assert_eq!(y.track_dir(50.0 + grab), None, "on the thumb");
+    assert_eq!(y.scroll_for(50.0 + grab + 270.0, grab), 2700.0);
+    // and the bar drawn at that position puts the grabbed point under the pointer again
+    let moved = bars(&st, page, (0.0, 2700.0))[1].unwrap();
+    assert_eq!(moved.track0 + moved.thumb0 + grab, 50.0 + grab + 270.0);
+    // past either end: clamped
+    assert_eq!(y.scroll_for(-500.0, grab), 0.0);
+    assert_eq!(y.scroll_for(5000.0, grab), 5400.0);
+}
+
+#[test]
+fn a_track_click_pages_towards_it_until_the_thumb_gets_there() {
+    let page = Rect::new(0.0, 0.0, 800.0, 600.0);
+    let st = doc_state((800.0, 6000.0), (0.0, 1200.0));
+    let y = bars(&st, page, st.scroll)[1].unwrap();
+    // the thumb is at 1200 / 5400 of 540 = 120 .. 180
+    assert_eq!((y.thumb0, y.thumb), (120.0, 60.0));
+    assert_eq!(y.track_dir(500.0), Some(1.0));
+    assert_eq!(y.track_dir(20.0), Some(-1.0));
+    // held at 500: each page (540 page px) moves the thumb 54 px; it stops paging once the
+    // thumb holds the pointer
+    let mut at = 1200.0;
+    let mut pages = 0;
+    while let Some(dir) = bars(&st, page, (0.0, at))[1].unwrap().track_dir(500.0) {
+        at = (at + dir * 540.0).clamp(0.0, 5400.0);
+        pages += 1;
+        assert!(pages < 20);
+    }
+    assert_eq!(pages, 6, "{at}");
+    let b = bars(&st, page, (0.0, at))[1].unwrap();
+    assert!(b.thumb0 <= 500.0 && 500.0 <= b.thumb0 + b.thumb);
+}
+
+#[test]
+fn sideways_bars_and_keys_only_where_the_document_can_go_sideways() {
+    let page = Rect::new(0.0, 0.0, 800.0, 600.0);
+    let mut st = doc_state((2400.0, 6000.0), (800.0, 0.0));
+    let [x, y] = bars(&st, page, st.scroll);
+    let (x, y) = (x.unwrap(), y.unwrap());
+    // both bars: each leaves the corner to the other
+    assert_eq!((x.track, y.track), (800.0 - HIT_W, 600.0 - HIT_W));
+    assert_eq!(x.max, 1600.0);
+    assert_eq!(bar_at(&bars(&st, page, st.scroll), 400.0, 595.0).map(|b| b.axis), Some(Axis::X));
+    assert_eq!(key_plan(&st, ScrollKey::Right, 600.0), KeyPlan::GlideX(48.0));
+    assert_eq!(key_plan(&st, ScrollKey::Left, 600.0), KeyPlan::GlideX(-48.0));
+    // `overflow-x: hidden` on the viewport: no bar, no key
+    st.doc_x = false;
+    assert!(bars(&st, page, st.scroll)[0].is_none());
+    assert_eq!(key_plan(&st, ScrollKey::Right, 600.0), KeyPlan::Nothing);
+    // `scrollbar-width: none` on the root: nothing drawn, nothing to grab
+    st.doc_bar = DOC_BAR_NONE;
+    assert_eq!(bars(&st, page, st.scroll), [None, None]);
+}
+
+#[test]
+fn a_hostile_page_cannot_move_the_bars_out_of_its_rectangle() {
+    let page = Rect::new(100.0, 50.0, 800.0, 600.0);
+    for (content, scroll, viewport) in [
+        ((f32::NAN, f32::INFINITY), (f32::NAN, -1e30), (800.0, 600.0)),
+        ((1e30, 1e30), (1e30, 1e30), (f32::NAN, 0.0)),
+        ((-5.0, 9e9), (0.0, f32::NEG_INFINITY), (-100.0, -100.0)),
+    ] {
+        let st = PageState { nav: 1, content, viewport, scroll, doc_x: true, ..PageState::default() };
+        for b in bars(&st, page, scroll).iter().flatten() {
+            for (x, y) in [(b.hit.x, b.hit.y), (b.hit.right(), b.hit.bottom())] {
+                assert!(x >= page.x && x <= page.right() && y >= page.y && y <= page.bottom(), "{b:?}");
+            }
+            assert!(b.thumb0.is_finite() && b.thumb0 >= 0.0 && b.thumb0 + b.thumb <= b.track + 0.01, "{b:?}");
+            assert!(b.scroll_for(1e9, 0.0).is_finite());
+        }
+    }
+}
+
+#[test]
+fn the_document_bars_are_worked_from_the_state_of_a_busy_page() {
+    let (mut t, state) = shown(BUSY);
+    t.send(ToPage::Tick { now_ms: 1000.0, frame: false, active: true, force: true });
+    let start = Instant::now();
+    while !t.not_responding(Duration::from_millis(30)) {
+        assert!(start.elapsed() < Duration::from_secs(3), "the page never got busy");
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    // while it spins: the window finds the bar, and where a drag puts the document, from the
+    // state it already has
+    let page = Rect::new(0.0, 0.0, 800.0, 600.0);
+    let y = bars(&state, page, state.scroll)[1].expect("a 5000 px document has a bar");
+    let to = y.scroll_for(y.track0 + y.thumb0 + 5.0 + 100.0, 5.0);
+    assert!(to > 0.0 && to <= 4400.0, "{to}");
+    // the move goes out without waiting (the page reads it when it is free)
+    t.send(ToPage::ScrollTo { x: 0.0, y: to });
+    assert!(start.elapsed() < Duration::from_secs(2), "decided while the page spins");
+    assert!(t.not_responding(Duration::from_millis(30)), "the page was still busy");
+    t.stop();
+    assert!(t.shutdown(Duration::from_secs(2)));
+}
+
+// ───────────── sideways, and an inner bar dragged through the page thread ─────────────
+
+fn left_x(m: &FromPage) -> Option<f32> {
+    match m {
+        FromPage::WheelLeftX { dx } => Some(*dx),
+        _ => None,
+    }
+}
+
+/// Two boxes that scroll sideways, one inside the other (400 and 600 to go), in a document
+/// 1600 px wide.
+const SIDEWAYS: &str = "<body style='margin:0'>\
+    <div id=o style='overflow:auto;width:300px;height:300px'>\
+      <div id=i style='overflow:auto;width:200px;height:100px'><div style='width:600px;height:50px'></div></div>\
+      <div style='width:900px;height:50px'></div>\
+    </div><div style='width:1600px;height:2000px'></div>\
+    <script>addEventListener('wheel',function(e){console.log('wheel '+e.deltaX+' '+e.deltaY);},{passive:true});</script>";
+
+#[test]
+fn the_sideways_wheel_and_keys_go_through_the_boxes_and_the_rest_comes_back() {
+    let (mut t, state) = shown(SIDEWAYS);
+    assert!(state.doc_x && state.content.0 >= 1600.0, "{state:?}");
+    // 400 to the inner box, 600 to the outer one, 500 back for the window
+    t.send(ToPage::WheelXY { x: 10.0, y: 10.0, dx: 1500.0, dy: 0.0, seen: false });
+    t.send(ToPage::Tick { now_ms: 2.0, frame: true, active: true, force: true });
+    // (and the page's listeners heard deltaX)
+    let (mut back, mut heard) = (None, false);
+    wait_for(&mut t, |m| {
+        match m {
+            FromPage::WheelLeftX { dx } => back = Some(*dx),
+            FromPage::Console(l) => heard |= l.iter().any(|l| l.contains("wheel 1500 0")),
+            _ => {}
+        }
+        (back.is_some() && heard).then_some(())
+    });
+    assert_eq!(back, Some(500.0));
+    // keys: the outer box was scrolled last and is at its end: Right is the document's, Left
+    // the box's
+    t.send(ToPage::KeyScroll(ScrollKey::Right));
+    assert_eq!(wait_for(&mut t, left_x), 48.0);
+    t.send(ToPage::KeyScroll(ScrollKey::Left));
+    wait_for(&mut t, |m| match m {
+        FromPage::WheelLeftX { .. } => panic!("the box took the key"),
+        FromPage::Redraw => Some(()),
+        _ => None,
+    });
+    assert!(t.shutdown(Duration::from_secs(1)));
+}
+
+#[test]
+fn an_inner_bar_dragged_through_the_page_thread() {
+    use crate::msg::Pointer;
+    use invisium::page::PointerButton as B;
+    // a 300 x 300 box with 1200 px inside: its thumb is 2..76 and travels 222 for 900
+    let (mut t, _) = shown(
+        "<body style='margin:0'><div id=s style='overflow:auto;width:300px;height:300px'><div style='height:1200px'></div></div>\
+         <div style='height:2000px'></div>\
+         <script>document.getElementById('s').addEventListener('scroll',function(e){console.log('at '+e.target.scrollTop);});</script>",
+    );
+    t.send(ToPage::Pointer(Pointer::Move { x: 295.0, y: 12.0 }));
+    t.send(ToPage::Pointer(Pointer::Down { x: 295.0, y: 12.0, button: B::Primary }));
+    t.send(ToPage::Pointer(Pointer::Move { x: 295.0, y: 123.0 }));
+    // the button comes up outside the page: the drag ends there
+    t.send(ToPage::Pointer(Pointer::UpOutside { button: B::Primary }));
+    t.send(ToPage::Pointer(Pointer::Move { x: 295.0, y: 200.0 }));
+    t.send(ToPage::Tick { now_ms: 50.0, frame: true, active: true, force: true });
+    let lines = wait_for(&mut t, |m| match m {
+        FromPage::Console(l) => Some(l.clone()),
+        _ => None,
+    });
+    assert_eq!(lines, vec!["at 450".to_string()]);
+    assert!(t.shutdown(Duration::from_secs(1)));
+}

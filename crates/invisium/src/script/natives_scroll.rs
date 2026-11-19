@@ -73,10 +73,11 @@ fn n_scroll_into(rt: &mut Runtime, cx: &Cx, args: &[Value]) -> NRes {
     }
     let b = st.box_of(n);
     if let Some(to) = st.page.scroll_into_view(b, block, inline, behavior) {
-        // the viewport as `scrollTo` moves it (natives_env.rs)
-        if st.page.scroll != to {
-            st.page.scroll = to;
-            st.fx.scroll_to = Some(to);
+        // the viewport as `scrollTo` moves it (natives_env.rs), gliding when asked
+        let before = st.page.scroll;
+        let now = st.page.script_scroll_doc(to.0, to.1, behavior);
+        if now != before {
+            st.fx.scroll_to = Some(now);
         }
     }
     Ok(Value::Undefined)

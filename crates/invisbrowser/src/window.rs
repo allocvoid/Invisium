@@ -24,6 +24,10 @@ pub enum UserEvent {
 
 use crate::edit_keys::Clip;
 
+/// The document's own scrollbars and the sideways glide (`impl App` there).
+#[path = "scroll_drag.rs"]
+pub(crate) mod scroll_drag;
+
 const BACKDROP: Rgba = Rgba::hex(0x0a0f1a);
 
 /// Shortest time between two frames while something animates. Presenting waits for the display
@@ -146,6 +150,8 @@ struct App {
     news_flag: Arc<std::sync::atomic::AtomicBool>,
     /// `take_shot` is bringing the picture up to date (nothing is presented meanwhile).
     shooting: bool,
+    /// The document's scrollbars (drag, track click) and its sideways glide.
+    doc_bars: scroll_drag::DocBars,
 }
 
 impl App {
@@ -298,6 +304,9 @@ impl App {
         }
         if let Some(dy) = self.browser.wheel_left.take() {
             self.scroll_smoothly(dy);
+        }
+        if let Some(dx) = self.browser.wheel_left_x.take() {
+            self.scroll_sideways(dx);
         }
         if let Some(text) = self.browser.copied.take() {
             invis_chrome::Clipboard::set(&mut self.clip, &text);
@@ -507,6 +516,10 @@ impl App {
 
     fn mouse_move(&mut self, x: f32, y: f32) {
         self.cursor = (x, y);
+        // the document's scrollbars: a drag on one, or the pointer over one
+        if self.doc_bar_move(x, y) {
+            return;
+        }
         // while a button that went down on the page is held, the page keeps the pointer
         let dragging = self.page_pressed();
         if !dragging && self.chrome_input(Input::MouseMove { x, y }) {
@@ -566,6 +579,9 @@ impl App {
             self.to_active(ToPage::Key(PageKey::Blur));
             return;
         }
+        if b == MouseButton::Left && self.doc_bar_down(x, y) {
+            return;
+        }
         // the page hears the button go down now; what a click does happens when it comes up
         let Some((px, py)) = self.page_point(x, y) else { return };
         let pb = page_button(b);
@@ -582,6 +598,9 @@ impl App {
     }
 
     fn mouse_up(&mut self, b: MouseButton) {
+        if b == MouseButton::Left && self.doc_bar_up() {
+            return;
+        }
         let (x, y) = self.cursor;
         self.chrome_input(Input::MouseUp { x, y, button: b });
         let pb = page_button(b);
@@ -767,6 +786,8 @@ impl App {
                     Key::PageUp => Some(S::PageUp),
                     Key::Home => Some(S::Home),
                     Key::End => Some(S::End),
+                    Key::Left => Some(S::Left),
+                    Key::Right => Some(S::Right),
                     _ => None,
                 };
                 if let Some(key) = key {
@@ -810,6 +831,9 @@ impl App {
                 self.redraw_soon();
             }
             KeyPlan::Nothing => {}
+            KeyPlan::GlideX(dx) => {
+                self.scroll_sideways(dx);
+            }
         }
     }
 
@@ -827,6 +851,7 @@ impl App {
             self.redraw_soon();
         }
         self.browser.tick();
+        self.doc_bar_tick(now);
         self.caret_elapsed += dt;
         // a caret nobody can see does not blink (the page is not drawn for it)
         if self.caret_elapsed >= 530 && !self.out_of_sight() {
@@ -862,7 +887,7 @@ impl App {
         if self.out_of_sight() {
             return false;
         }
-        self.scroll_goal.is_some() || self.browser.active_wants_frame()
+        self.scroll_goal.is_some() || self.browser.active_wants_frame() || self.doc_bars.wants_frames()
     }
 
     fn animating(&mut self) -> bool {
@@ -914,6 +939,7 @@ impl App {
         // a new picture if anything changed (inline SVGs and canvases go to the GPU and come
         // back as images, which takes one more round)
         changed |= self.scroll_goal.is_some();
+        changed |= self.step_scroll_x(dt_ms);
         self.step_scroll(dt_ms);
         // a page thread's picture that came in since the last frame is drawn now (`fresh_frame`)
         // while the page makes the next one: it answers later, never while the window waits
@@ -956,11 +982,10 @@ impl App {
         let size = window.inner_size();
         let scale = window.scale_factor() as f32;
         let zoom = self.zoom();
-        let vh = self.browser.viewport.1;
         let active = self.browser.active;
-        let (canvas, scroll, content_h) = match self.browser.tabs.get(active) {
-            Some(t) => (t.frame.as_ref().map_or(Rgba::WHITE, |f| f.canvas), t.state.scroll, t.state.content.1),
-            None => (Rgba::WHITE, (0.0, 0.0), 0.0),
+        let (canvas, scroll) = match self.browser.tabs.get(active) {
+            Some(t) => (t.frame.as_ref().map_or(Rgba::WHITE, |f| f.canvas), t.state.scroll),
+            None => (Rgba::WHITE, (0.0, 0.0)),
         };
 
         self.chrome_list.clear();
@@ -971,14 +996,8 @@ impl App {
         self.under.clear();
         self.under.rect(pr, canvas);
         self.over.clear();
-        if content_h > vh + 1.0 {
-            // overlay scrollbar
-            let track = pr.h;
-            let thumb = (track * vh / content_h).max(24.0 * scale);
-            let pos = (track - thumb) * (scroll.1 / (content_h - vh)).clamp(0.0, 1.0);
-            let w = 6.0 * scale;
-            self.over.rounded_rect(Rect::new(pr.right() - w - 2.0 * scale, pr.y + pos, w, thumb), Rgba::new(128, 136, 150, 150), [w / 2.0; 4]);
-        }
+        // the document's overlay scrollbars (`scroll_drag.rs`)
+        self.paint_doc_bars(scale);
         let _ = NO_RADII;
 
         let full = Rect::new(0.0, 0.0, size.width as f32, size.height as f32);
@@ -1109,6 +1128,7 @@ impl ApplicationHandler<UserEvent> for App {
                 if !f {
                     // another window took over: a press on the page ends here
                     self.cancel_page_press();
+                    self.doc_bar_cancel();
                 }
                 self.chrome_input(Input::WindowFocus(f));
                 self.redraw_soon();
@@ -1154,11 +1174,13 @@ impl ApplicationHandler<UserEvent> for App {
             },
             WindowEvent::MouseWheel { delta, .. } => {
                 let scale = self.window.as_ref().map_or(1.0, |w| w.scale_factor() as f32);
-                let dy = match delta {
-                    MouseScrollDelta::LineDelta(_, y) => -y * 60.0,
-                    MouseScrollDelta::PixelDelta(p) => -(p.y as f32) / scale,
+                let (dx, dy) = match delta {
+                    MouseScrollDelta::LineDelta(x, y) => (-x * 60.0, -y * 60.0),
+                    MouseScrollDelta::PixelDelta(p) => (-(p.x as f32) / scale, -(p.y as f32) / scale),
                 };
-                self.wheel(dy);
+                // Shift turns a wheel that only goes up and down sideways
+                let (dx, dy) = if self.mods.shift && dx == 0.0 { (dy, 0.0) } else { (dx, dy) };
+                self.wheel_xy(dx, dy);
             }
             WindowEvent::KeyboardInput { event, .. } => {
                 if event.state == ElementState::Pressed {
@@ -1425,6 +1447,7 @@ pub fn run(start_url: Option<String>) -> i32 {
         exit_code: 0,
         news_flag,
         shooting: false,
+        doc_bars: scroll_drag::DocBars::default(),
     };
     match event_loop.run_app(&mut app) {
         Ok(()) => app.exit_code,

@@ -336,8 +336,9 @@ pub fn run(args: &[String]) -> i32 {
         }
     }
     // `--pointer "x,y x,y d x,y u w300"`: move the pointer along these points of the viewport,
-    // with `d`/`u` for the primary button going down and up, `wN` for a pause of N ms and `sN`
-    // for the wheel turning N pixels at the pointer.
+    // with `d`/`u` for the primary button going down and up, `wN` for a pause of N ms, `sN`
+    // for the wheel turning N pixels at the pointer and `hN` for it turning sideways (a drag on
+    // a scroll box's bar: `x,y d x,y u`).
     // Frames run for 50 ms after every step, as they would while a user moves the mouse.
     if let Some(path) = args.iter().position(|a| a == "--pointer").and_then(|i| args.get(i + 1)) {
         let mut at = (0.0f32, 0.0f32);
@@ -359,6 +360,13 @@ pub fn run(args: &[String]) -> i32 {
                 let (_, left) = page.wheel_at(at.0, at.1, 0.0, dy);
                 if left != 0.0 {
                     page.scroll_by(0.0, left);
+                }
+                pause = 400;
+            } else if let Some(dx) = step.strip_prefix('h').and_then(|n| n.parse::<f32>().ok()) {
+                // `hN`: the wheel sideways (Shift+wheel, a touchpad) N pixels (negative: left)
+                let (left, _) = page.wheel_at(at.0, at.1, dx, 0.0);
+                if left != 0.0 {
+                    page.scroll_by(left, 0.0);
                 }
                 pause = 400;
             } else if let Some((x, y)) = step.split_once(',') {

@@ -89,6 +89,10 @@ mod tests_inner_scroll2;
 #[cfg(test)]
 mod tests_inner_scroll3;
 #[cfg(test)]
+mod tests_scroll_bars;
+#[cfg(test)]
+mod tests_scroll_ends;
+#[cfg(test)]
 mod tests_ports2;
 #[cfg(test)]
 mod tests_cssom;

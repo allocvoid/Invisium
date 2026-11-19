@@ -23,8 +23,9 @@ function makeStorage() {
 }
 
 function scrollArgs(x, y) {
-  if (x !== null && typeof x === 'object') return [x.left, x.top];
-  return [x, y];
+  // (the third: `behavior`, 0 auto, 1 instant, 2 smooth)
+  if (x !== null && typeof x === 'object') return [x.left, x.top, x.behavior === 'smooth' ? 2 : x.behavior === 'instant' ? 1 : 0];
+  return [x, y, 0];
 }
 function mediaQueryList(query) {
   query = String(query);
@@ -137,8 +138,8 @@ function cssEscape(value) {
       return new ComputedStyle(el, code);
     },
     matchMedia: mediaQueryList,
-    scrollTo: function (x, y) { var a = scrollArgs(x, y), v = n.viewport(); n.scrollTo(a[0] === undefined ? v[2] : +a[0], a[1] === undefined ? v[3] : +a[1]); },
-    scrollBy: function (x, y) { var a = scrollArgs(x, y), v = n.viewport(); n.scrollTo(v[2] + (+a[0] || 0), v[3] + (+a[1] || 0)); },
+    scrollTo: function (x, y) { var a = scrollArgs(x, y), v = n.viewport(); n.scrollTo(a[0] === undefined ? v[2] : +a[0], a[1] === undefined ? v[3] : +a[1], a[2]); },
+    scrollBy: function (x, y) { var a = scrollArgs(x, y), v = n.viewport(); n.scrollTo(v[2] + (+a[0] || 0), v[3] + (+a[1] || 0), a[2]); },
     alert: function (m) { n.log(1, 'alert: ' + String(m)); },
     confirm: function () { return false; },
     prompt: function () { return null; },
@@ -250,8 +251,8 @@ return {
     if (type === 'click' || type === 'auxclick') init.detail = 1;
     // an element's scrolling is its own news; the document's reaches the window
     if ((type === 'scroll' || type === 'scrollend') && target !== null) { init.bubbles = target === document; init.cancelable = false; }
-    // the wheel: `data` carries deltaY; `key` 'passive' when the window already scrolled
-    if (type === 'wheel') { init.deltaY = +init.data || 0; init.cancelable = init.key !== 'passive'; delete init.data; delete init.key; }
+    // the wheel: `data` carries "deltaY deltaX"; `key` 'passive' when the window already scrolled
+    if (type === 'wheel') { var wd = String(init.data).split(' '); init.deltaY = +wd[0] || 0; init.deltaX = +wd[1] || 0;init.cancelable = init.key !== 'passive'; delete init.data; delete init.key; }
     return trusted(target === null ? g : target, type, init);
   },
   // the pointer moved, a button changed, or it left the page (see pointerInput)

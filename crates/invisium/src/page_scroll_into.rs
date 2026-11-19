@@ -161,7 +161,26 @@ impl Page {
     /// scrolls the document by itself, even while the page is busy). Cheap when nothing
     /// inside can scroll.
     pub fn keys_go_inside(&self) -> bool {
-        self.inner.any_scrollable && self.key_scroller() != NO_BOX
+        if !self.inner.any_scrollable {
+            return false;
+        }
+        // only while a container there can actually move: one that cannot (or has nowhere to
+        // go) would hand every key back, and the window scrolls the document by itself
+        let mut c = self.key_scroller();
+        let mut guard = 0usize;
+        while c != NO_BOX && guard <= self.tree.boxes.len() {
+            guard += 1;
+            if self.scroller_node(c) != NO_NODE {
+                let st = self.styles.style(self.tree.boxes[c as usize].style);
+                let user = |o: Overflow| matches!(o, Overflow::Auto | Overflow::Scroll);
+                let (_, (mx, my)) = self.inner_port(c);
+                if (user(st.overflow_x) && mx > 0.0) || (user(st.overflow_y) && my > 0.0) {
+                    return true;
+                }
+            }
+            c = self.scroll_parent(c);
+        }
+        false
     }
 
     /// The container keys scroll first: the one around the focused element, else the one
@@ -180,7 +199,8 @@ impl Page {
                 return self.container_of(fb).1;
             }
         }
-        if self.inner.last != NO_NODE {
+        // (the container clicked in, while it is still in the document)
+        if self.inner.last != NO_NODE && self.doc.is_connected(self.inner.last) {
             return self.inner_box(self.inner.last);
         }
         NO_BOX

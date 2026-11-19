@@ -456,6 +456,8 @@ impl Page {
                 }
                 self.focus_frame = n;
                 self.press_frame = n;
+                // keys no longer go to a container of this page clicked in earlier
+                self.inner.last = NO_NODE;
                 if let Some(f) = self.frames.get_mut(&n) {
                     f.page.press(fx, fy, button);
                 }
@@ -505,16 +507,26 @@ impl Page {
     /// Scroll the frame under a point of the viewport, if there is one and it can still move
     /// that way. Returns true if a frame scrolled (the page itself then stays put).
     pub fn scroll_frame_at(&mut self, x: f32, y: f32, dx: f32, dy: f32) -> bool {
-        let Some((n, fx, fy)) = self.frame_at(x, y) else { return false };
-        let Some(f) = self.frames.get_mut(&n) else { return false };
-        // inside the frame: its own frames and scroll containers first, then its document
+        self.wheel_frame_at(x, y, dx, dy).is_some_and(|(left, _)| left != (dx, dy))
+    }
+
+    /// The wheel over a frame at a point of the viewport: inside it its own frames and scroll
+    /// containers, then its document take what they can. Returns what is left and the frame
+    /// element's box (whose scroll containers in this page get it next), or `None` if there
+    /// is no frame there.
+    pub(crate) fn wheel_frame_at(&mut self, x: f32, y: f32, dx: f32, dy: f32) -> Option<((f32, f32), crate::layout::BoxId)> {
+        let (n, fx, fy) = self.frame_at(x, y)?;
+        let f = self.frames.get_mut(&n)?;
         let (lx, ly) = f.page.wheel_at(fx, fy, dx, dy);
-        let took = (lx, ly) != (dx, dy);
-        let moved = f.page.scroll_by(lx, ly) || took;
-        if moved {
+        let before = f.page.scroll();
+        f.page.scroll_by(lx, ly);
+        let after = f.page.scroll();
+        let crumb = |v: f32| if v.abs() < 0.01 || !v.is_finite() { 0.0 } else { v };
+        let left = (crumb(lx - (after.0 - before.0)), crumb(ly - (after.1 - before.1)));
+        if left != (dx, dy) {
             self.dirty_paint = true;
         }
-        moved
+        Some((left, self.tree.box_for_node(n)))
     }
 
     pub fn has_text_focus(&self) -> bool {

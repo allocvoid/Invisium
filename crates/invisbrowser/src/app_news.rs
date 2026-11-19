@@ -268,6 +268,11 @@ impl Browser {
                 self.font_synced(tab, round);
             }
             FromPage::Found(f) => self.find_found(idx, f),
+            FromPage::WheelLeftX { dx } => {
+                if active {
+                    self.wheel_left_x = Some(self.wheel_left_x.unwrap_or(0.0) + dx);
+                }
+            }
         }
     }
 

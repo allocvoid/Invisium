@@ -132,6 +132,10 @@ pub enum ToPage {
     Panic,
     /// Find in page (`find.rs`): answered with `FromPage::Found`.
     Find(crate::find::FindCmd),
+    /// The wheel over page point (x, y) on both axes (page pixels; dx: sideways, from a
+    /// touchpad or Shift). `seen`: the window already scrolled the document (as `WheelSeen`);
+    /// otherwise as `Wheel`, with what is left coming back as `WheelLeft` / `WheelLeftX`.
+    WheelXY { x: f32, y: f32, dx: f32, dy: f32, seen: bool },
 }
 
 /// A finished picture of the page the tab shows.
@@ -170,6 +174,11 @@ pub struct PageState {
     /// Requests in flight or a document waiting for its stylesheets.
     pub loading: bool,
     pub incoming: bool,
+    /// The user may scroll the document sideways (the viewport's `overflow-x` is not hidden).
+    pub doc_x: bool,
+    /// The document's scrollbars as the root element's `scrollbar-width` asks: 0 auto,
+    /// 1 thin, 2 none (`scroll_drag.rs`).
+    pub doc_bar: u8,
 }
 
 /// Something a page asks the browser to do.
@@ -244,6 +253,9 @@ pub enum FromPage {
     Copy(String),
     /// Find in page: the count and the current match (`find.rs`).
     Found(crate::find::Found),
+    /// What the page's scroll containers left of a sideways wheel turn or key: the window
+    /// glides the document sideways.
+    WheelLeftX { dx: f32 },
 }
 
 const _: fn() = || {

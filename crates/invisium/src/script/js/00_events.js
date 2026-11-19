@@ -296,6 +296,8 @@ function invoke(target, ev, phase) {
   // window.onerror has its own signature and is called by the error reporter instead
   if (phase !== 1 && !(target === g && ev.type === 'error')) {
     var h = target['on' + ev.type];
+    // `<body onscroll>` is the window's handler (HTML: window-reflecting body handlers)
+    if (h == null && target === g && ev.type === 'scroll' && g.document && g.document.body) h = g.document.body.onscroll;
     if (typeof h === 'function') {
       try { if (h.call(target, ev) === false) ev.preventDefault(); } catch (e) { reportError(e); }
     }

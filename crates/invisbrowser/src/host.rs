@@ -280,8 +280,8 @@ impl PageHost {
             ToPage::KeyScroll(key) => {
                 let Some(lp) = self.page.as_mut() else { return };
                 match lp.page.key_scroll(key) {
-                    Ok((_, 0.0)) => self.out.push(FromPage::Redraw),
-                    Ok((_, dy)) => self.out.push(FromPage::WheelLeft { dy }),
+                    Ok((0.0, 0.0)) => self.out.push(FromPage::Redraw),
+                    Ok((dx, dy)) => self.leftover(dx, dy),
                     // Home / End that no container took: the document's top or end
                     Err(top) => {
                         if lp.page.scroll_to(0.0, if top { 0.0 } else { f32::MAX }) {
@@ -387,6 +387,7 @@ impl PageHost {
             #[cfg(test)]
             ToPage::Panic => panic!("a test asked the page to panic"),
             ToPage::Find(cmd) => crate::find::host_find(self, cmd),
+            ToPage::WheelXY { x, y, dx, dy, seen } => self.wheel_xy(x, y, dx, dy, seen, now),
         }
     }
 
@@ -514,6 +515,7 @@ impl PageHost {
             s.wheel_free = !lp.page.wheel_needs_page();
             s.wants_frame = lp.page.wants_frame();
             s.next_timer_ms = lp.page.next_timer_ms();
+            (s.doc_x, s.doc_bar) = (lp.page.user_scroll().0, lp.page.viewport_bar_style());
         }
         s
     }

@@ -254,12 +254,14 @@ fn n_view_now(rt: &mut Runtime, cx: &Cx, _args: &[Value]) -> NRes {
 fn n_scroll_to(rt: &mut Runtime, cx: &Cx, args: &[Value]) -> NRes {
     let x = rt.to_number(arg(args, 0));
     let y = rt.to_number(arg(args, 1));
+    // behavior: 0 auto (the root's `scroll-behavior`), 1 instant, 2 smooth (page_scroll_ends.rs)
+    let b = rt.to_number(arg(args, 2));
+    let behavior = if b.is_finite() { b.clamp(0.0, 2.0) as u8 } else { 0 };
     let mut st = cx.st.borrow_mut();
     let clean = |v: f64, cur: f32| if v.is_finite() { v.max(0.0) as f32 } else { cur };
     let target = (clean(x, st.page.scroll.0), clean(y, st.page.scroll.1));
-    let max = ((st.page.tree.width - st.page.viewport.0).max(0.0), (st.page.tree.height - st.page.viewport.1).max(0.0));
-    st.page.scroll = (target.0.min(max.0), target.1.min(max.1));
-    st.fx.scroll_to = Some(st.page.scroll);
+    let now = st.page.script_scroll_doc(target.0, target.1, behavior);
+    st.fx.scroll_to = Some(now);
     Ok(Value::Undefined)
 }
 

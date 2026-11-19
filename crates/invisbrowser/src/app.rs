@@ -211,6 +211,8 @@ pub struct Browser {
     pub find: crate::find::FindUi,
     /// This run's token for the internal pages' actions (`internal_guard.rs`).
     pub(crate) action_token: String,
+    /// News from the visible page: what its scroll containers left of a sideways wheel turn.
+    pub wheel_left_x: Option<f32>,
 }
 
 /// A background tab that has not been looked at for this long hibernates deeply: its page
@@ -291,6 +293,7 @@ impl Browser {
             library: crate::library::Library::in_memory(),
             find: crate::find::FindUi::default(),
             action_token: crate::internal_guard::new_token(),
+            wheel_left_x: None,
         }
     }
 

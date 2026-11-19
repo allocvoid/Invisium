@@ -62,6 +62,10 @@ pub(crate) mod select;
 pub(crate) mod scroll_inner;
 #[path = "page_scroll_into.rs"]
 pub(crate) mod scroll_into;
+#[path = "page_scroll_bars.rs"]
+pub(crate) mod scroll_bar_input;
+#[path = "page_scroll_ends.rs"]
+mod scroll_ends;
 pub use scroll_into::ScrollKey;
 #[path = "page_find.rs"]
 pub mod find;
@@ -1246,6 +1250,8 @@ impl Page {
             let env = MediaEnv { width: self.viewport.0, height: self.viewport.1, dark: self.cfg.dark };
             // what changed in the document since the last pass: only that is restyled
             let changes = self.doc.take_changes();
+            // (removed scroll containers, `onwheel` attributes: page_scroll_ends.rs)
+            self.scroll_changes(&changes);
             let input = StyleInput {
                 doc: &self.doc,
                 env,
@@ -1487,10 +1493,15 @@ impl Page {
 
     /// Scroll as the user does: an axis whose viewport `overflow` is hidden does not move.
     pub fn scroll_to(&mut self, x: f32, y: f32) -> bool {
+        // the user's scrolling ends a glide script started
+        self.inner.doc_goal = None;
         let (ux, uy) = self.tree.user_scroll;
         let x = if ux { x } else { self.scroll.0 };
         let y = if uy { y } else { self.scroll.1 };
         let changed = self.set_scroll(x, y);
+        if changed {
+            self.boot_for_attrs();
+        }
         if changed && self.script.is_some() {
             self.fire(DOCUMENT_NODE, "scroll", EventInit::default());
         }
@@ -1644,9 +1655,14 @@ impl Page {
 
     /// Pointer moved to viewport coordinates `(x, y)`.
     fn mouse_move_own(&mut self, x: f32, y: f32) -> Hover {
+        // a press on a container's scrollbar has the pointer (page_scroll_bars.rs)
+        if self.bar_drag_to(x, y) {
+            return Hover { changed: true, ..Hover::default() };
+        }
         let b = self.hit(x, y);
         self.inner_hover(b);
         let mut out = Hover::default();
+        out.changed = self.bar_hover(x, y);
         let mut chain: Vec<NodeId> = Vec::new();
         if b != NO_BOX {
             let bx = &self.tree.boxes[b as usize];
@@ -1683,12 +1699,17 @@ impl Page {
         }
         out.changed |= self.edit_drag(x, y);
         out.changed |= self.select_drag(x, y);
+        if self.inner.hot.1 != 0 {
+            out.pointer = Some(PointerKind::Default);
+            out.link = None;
+        }
         out
     }
 
     /// The pointer is no longer over the page.
     pub fn mouse_leave(&mut self) -> bool {
         self.inner_hover(NO_BOX);
+        self.bar_hover(0.0, 0.0);
         let mut changed = false;
         if self.hover_frame != NO_NODE {
             let n = std::mem::replace(&mut self.hover_frame, NO_NODE);
@@ -1740,6 +1761,9 @@ impl Page {
 
     /// A button of the pointer went down at a point of the viewport.
     pub(crate) fn press_own(&mut self, x: f32, y: f32, button: PointerButton) {
+        if button == PointerButton::Primary && self.bar_press(x, y) {
+            return;
+        }
         let node = self.node_at(x, y);
         // keys scroll the container clicked in (page_scroll.rs)
         self.inner.last = self.container_of(self.hit(x, y)).0;
@@ -1775,7 +1799,7 @@ impl Page {
     /// middle of a press (another tab, another window). Returns true if the page has to be
     /// drawn again.
     pub fn release_all(&mut self) -> bool {
-        let mut changed = false;
+        let mut changed = self.bar_release();
         let n = std::mem::replace(&mut self.press_frame, NO_NODE);
         if n != NO_NODE {
             changed |= self.frames.get_mut(&n).map_or(false, |f| f.page.release_all());
@@ -1792,6 +1816,9 @@ impl Page {
     /// and came up over the same part of the document is a click there; `new_tab` asks for a
     /// link to open in a new tab (ctrl held). The middle button opens links in a new tab.
     pub(crate) fn release_own(&mut self, x: f32, y: f32, button: PointerButton, new_tab: bool) -> PageAction {
+        if button == PointerButton::Primary && self.bar_release() {
+            return PageAction::Redraw;
+        }
         let node = self.node_at(x, y);
         // a move that is still waiting happened while the button was down
         self.flush_pointer();
@@ -1847,6 +1874,9 @@ impl Page {
     /// The button came up where this document is not (over a frame, outside the page): the
     /// press ends without a click.
     pub(crate) fn release_outside_own(&mut self, button: PointerButton) -> bool {
+        if button == PointerButton::Primary && self.bar_release() {
+            return true;
+        }
         self.flush_pointer();
         self.pointer.buttons &= !button.mask();
         self.edit_release();
@@ -1900,6 +1930,10 @@ impl Page {
 
     fn set_focus(&mut self, node: NodeId) {
         if self.focus != node {
+            // keys follow the focus from now on, not a container clicked in earlier
+            if node != NO_NODE {
+                self.inner.last = NO_NODE;
+            }
             let prev = self.focus;
             self.focus = node;
             self.caret_on = true;

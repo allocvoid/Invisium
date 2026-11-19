@@ -40,8 +40,8 @@ pub(crate) struct InnerScroll {
     queued_set: HashSet<NodeId>,
     moving: HashSet<NodeId>,
     /// Scrollbars shown: element -> until when (page clock), or `f64::INFINITY` while hovered.
-    bars: HashMap<NodeId, f64>,
-    hover: NodeId,
+    pub(crate) bars: HashMap<NodeId, f64>,
+    pub(crate) hover: NodeId,
     /// The container last scrolled or clicked in (keys go there without a focused element).
     pub(crate) last: NodeId,
     /// The page clock at the previous `step_inner`.
@@ -52,12 +52,22 @@ pub(crate) struct InnerScroll {
     /// A `wheel` listener exists somewhere (`wheel_any`), one that is not passive and so may
     /// cancel the scroll (`wheel_cancel`). Set when added, never cleared (natives_scroll.rs).
     wheel_any: bool,
-    wheel_cancel: bool,
+    pub(crate) wheel_cancel: bool,
+    /// A press on a container's bar that is still held (`page_scroll_bars.rs`).
+    pub(crate) drag: Option<super::scroll_bar_input::BarDrag>,
+    /// The bar drawn wide: (element, `INNER_BAR_WIDE_X` / `_Y`).
+    pub(crate) hot: (NodeId, u8),
+    /// Where a gliding document is heading (`page_scroll_ends.rs`).
+    pub(crate) doc_goal: Option<(f32, f32)>,
+    /// The document has an `onscroll` or `onwheel` attribute: the script engine starts for
+    /// the events those handlers hear even on a page with no script of its own
+    /// (`page_scroll_ends.rs`).
+    pub(crate) attr_handlers: bool,
 }
 
 impl InnerScroll {
     pub(crate) fn wants_frame(&self) -> bool {
-        !self.goal.is_empty() || !self.queued.is_empty() || !self.moving.is_empty() || self.bars.values().any(|t| t.is_finite())
+        !self.goal.is_empty() || !self.queued.is_empty() || !self.moving.is_empty() || self.bars.values().any(|t| t.is_finite()) || matches!(self.drag, Some(super::scroll_bar_input::BarDrag::Track { .. })) || self.doc_goal.is_some()
     }
 
     /// The layout is thrown away (`Page::hibernate`): boxes are forgotten, positions and
@@ -69,10 +79,40 @@ impl InnerScroll {
         self.wheel_cancel |= !passive;
     }
 
+    pub(crate) fn has_goals(&self) -> bool {
+        !self.goal.is_empty()
+    }
+
+    pub(crate) fn goal_nodes(&self) -> Vec<NodeId> {
+        self.goal.keys().copied().collect()
+    }
+
+    /// Element `n` left the document: everything about its scrolling goes.
+    pub(crate) fn forget(&mut self, n: NodeId) {
+        self.pos.remove(&n);
+        self.goal.remove(&n);
+        self.bars.remove(&n);
+        self.at.remove(&n);
+        if self.last == n {
+            self.last = NO_NODE;
+        }
+        if self.hover == n {
+            self.hover = NO_NODE;
+        }
+        if self.hot.0 == n {
+            self.hot = (NO_NODE, 0);
+        }
+        if self.drag.is_some_and(|d| d.node() == n) {
+            self.drag = None;
+        }
+    }
+
     pub(crate) fn drop_boxes(&mut self) {
         self.at.clear();
         self.hover = NO_NODE;
         self.bars.clear();
+        self.drag = None;
+        self.hot = (NO_NODE, 0);
     }
 }
 
@@ -198,9 +238,12 @@ impl Page {
     }
 
     /// Copy one element's position and bars into the layout tree for the painter.
-    fn mirror_inner(&mut self, node: NodeId, b: BoxId) {
+    pub(crate) fn mirror_inner(&mut self, node: NodeId, b: BoxId) {
         let (x, y) = self.inner_pos(node);
-        let bars = if self.inner.bars.contains_key(&node) { self.bar_bits(b) } else { 0 };
+        let mut bars = if self.inner.bars.contains_key(&node) { self.bar_bits(b) } else { 0 };
+        if bars != 0 && self.inner.hot.0 == node {
+            bars |= self.inner.hot.1;
+        }
         if x == 0.0 && y == 0.0 && bars == 0 {
             self.tree.inner_scroll.remove(&b);
         } else {
@@ -210,7 +253,7 @@ impl Page {
 
     /// The scrollbars a container shows: an axis the user can scroll and that has somewhere to
     /// go, unless `scrollbar-width: none`.
-    fn bar_bits(&self, b: BoxId) -> u8 {
+    pub(crate) fn bar_bits(&self, b: BoxId) -> u8 {
         let Some(bx) = self.tree.boxes.get(b as usize) else { return 0 };
         let st = self.styles.style(bx.style);
         if st.scroll_bits & SCROLL_BAR_NONE != 0 {
@@ -341,11 +384,16 @@ impl Page {
     /// The wheel over viewport point (x, y): a frame under it first, then the containers
     /// under it from the innermost outwards. Returns what is left for the viewport.
     pub fn wheel_at(&mut self, x: f32, y: f32, dx: f32, dy: f32) -> (f32, f32) {
-        if self.scroll_frame_at(x, y, dx, dy) {
-            return (0.0, 0.0);
+        if let Some((left, frame)) = self.wheel_frame_at(x, y, dx, dy) {
+            // what the frame and its document could not take passes to the containers around
+            // the frame element, then to this page's viewport
+            if left == (0.0, 0.0) || frame == NO_BOX {
+                return left;
+            }
+            return self.scroll_chain(frame, left.0, left.1, true);
         }
         // listeners hear it first, and one that is not passive may cancel the scroll
-        if !self.wheel_event(x, y, dy, true) {
+        if !self.wheel_event_xy(x, y, dx, dy, true) {
             return (0.0, 0.0);
         }
         let b = self.hit(x, y);
@@ -358,11 +406,19 @@ impl Page {
     /// Fire `wheel` at the element under (x, y) if the page listens for it (`cancelable`:
     /// false when the window has scrolled already). Returns false if it was cancelled.
     pub fn wheel_event(&mut self, x: f32, y: f32, dy: f32, cancelable: bool) -> bool {
-        if !self.inner.wheel_any || self.script.is_none() || !dy.is_finite() {
+        self.wheel_event_xy(x, y, 0.0, dy, cancelable)
+    }
+
+    /// `wheel_event` on both axes (dx: sideways).
+    pub fn wheel_event_xy(&mut self, x: f32, y: f32, dx: f32, dy: f32, cancelable: bool) -> bool {
+        if self.inner.wheel_any {
+            self.boot_for_attrs();
+        }
+        if !self.inner.wheel_any || self.script.is_none() || !dy.is_finite() || !dx.is_finite() {
             return true;
         }
         let target = self.pointer_target(self.node_at(x, y));
-        let data = format!("{dy}");
+        let data = format!("{dy} {dx}");
         let init = EventInit { x, y, data: Some(&data), key: if cancelable { None } else { Some("passive") }, ..EventInit::default() };
         self.fire(target, "wheel", init) || !cancelable
     }
@@ -372,6 +428,25 @@ impl Page {
     /// window scrolls the document itself and tells the page afterwards (`wheel_event`).
     pub fn wheel_needs_page(&self) -> bool {
         !self.frames.is_empty() || self.inner.any_scrollable || self.inner.wheel_cancel
+    }
+
+    /// The axes the user may scroll the document on (the viewport's `overflow`).
+    pub fn user_scroll(&self) -> (bool, bool) {
+        self.tree.user_scroll
+    }
+
+    /// How the document's own scrollbars look, from the root element's `scrollbar-width`:
+    /// 0 auto, 1 thin, 2 none.
+    pub fn viewport_bar_style(&self) -> u8 {
+        let Some(bx) = self.tree.boxes.get(self.tree.root as usize) else { return 0 };
+        let bits = self.styles.style(bx.style).scroll_bits;
+        if bits & SCROLL_BAR_NONE != 0 {
+            2
+        } else if bits & crate::style::computed::SCROLL_BAR_THIN != 0 {
+            1
+        } else {
+            0
+        }
     }
 
     /// The innermost scroll container a box is drawn in (`NO_NODE` if none).
@@ -428,6 +503,10 @@ impl Page {
     pub(crate) fn step_inner(&mut self, now: f64) {
         let dt = if self.inner.stepped > 0.0 { (now - self.inner.stepped).clamp(1.0, 100.0) } else { 16.0 };
         self.inner.stepped = now;
+        // a held press on a container's track pages on (page_scroll_bars.rs), a gliding
+        // document moves on (page_scroll_ends.rs)
+        self.bar_repeat();
+        self.step_doc_glide(dt);
         // (no layout, as after `hibernate`: glides wait for the next one; `sync_inner` keeps
         // those whose element is still a container)
         if !self.inner.goal.is_empty() && !self.tree.boxes.is_empty() {
@@ -458,6 +537,9 @@ impl Page {
                     self.inner.goal.remove(&n);
                 }
             }
+        }
+        if !self.inner.queued.is_empty() {
+            self.boot_for_attrs();
         }
         let fired = std::mem::take(&mut self.inner.queued);
         let fired_set = std::mem::take(&mut self.inner.queued_set);
