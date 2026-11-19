@@ -603,6 +603,9 @@ class HTMLTitleElement extends HTMLElement {
 class HTMLIFrameElement extends HTMLElement {
   get contentWindow() { return null; }
   get contentDocument() { return null; }
+  // [PutForwards=value] DOMTokenList, as `relList`
+  get sandbox() { return new DOMTokenList(this, 'sandbox'); }
+  set sandbox(v) { n.setAttr(this, 'sandbox', String(v)); }
 }
 reflectUrl(HTMLIFrameElement.prototype, 'src', 'src');
 strs(HTMLIFrameElement.prototype, 'name width height allow loading srcdoc referrerPolicy');

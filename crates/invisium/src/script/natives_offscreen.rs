@@ -16,7 +16,7 @@
 use super::super::natives::{arg, def, Cx, NRes, Native};
 use super::{dom_error, png, px_bytes, typed, Px, A, MAX_BLANK_BYTES, MAX_ENCODE_BYTES, REF_U8};
 use crate::dom::NodeId;
-use crate::page::canvas::{CanvasCtx, CanvasSlot, MAX_CANVASES};
+use crate::page::canvas::{CanvasCtx, CanvasSlot};
 use crate::page::images::Pic;
 use invisium_canvas as c2d;
 use invisium_js::{Runtime, Value};
@@ -63,6 +63,24 @@ impl Offscreen {
     pub(crate) fn contexts(&self) -> usize {
         self.slots.values().filter(|o| o.slot.is_some()).count()
     }
+    /// The offscreen canvases that have a context (`canvas_reclaim.rs`).
+    pub(crate) fn with_context(&self) -> impl Iterator<Item = NodeId> + '_ {
+        self.slots.iter().filter(|(_, o)| o.slot.is_some()).map(|(id, _)| *id)
+    }
+    /// Drop the context of canvas `id` (its bitmap is reclaimed).
+    pub(crate) fn drop_context(&mut self, id: NodeId) {
+        if let Some(o) = self.slots.get_mut(&id) {
+            o.slot = None;
+        }
+    }
+    /// Give canvas `id` a new, blank 2D context of its size. False if there is no such canvas.
+    pub(crate) fn make_context(&mut self, id: NodeId) -> bool {
+        let Some(o) = self.slots.get_mut(&id) else { return false };
+        let c = c2d::Canvas2d::new(o.size.0, o.size.1);
+        let size = c.size();
+        o.slot = Some(CanvasSlot::new(CanvasCtx::D2(Box::new(c)), size, false));
+        true
+    }
 }
 
 /// A size argument, already checked by the script side (a whole number from 0 to 2^53).
@@ -91,7 +109,8 @@ pub(super) fn id_of(rt: &mut Runtime, v: Value) -> Option<NodeId> {
 /// The pixels of offscreen canvas `id` as a picture source: its bitmap, or a transparent one
 /// before it has a context. A canvas of zero size cannot be drawn (`InvalidStateError`).
 pub(super) fn source(cx: &Cx, id: NodeId) -> A {
-    let st = cx.st.borrow();
+    let mut st = cx.st.borrow_mut();
+    super::super::canvas_reclaim::touch(&mut st, id);
     let Some(off) = st.canvas_extra.off.slots.get(&id) else {
         return A::Broken("The image argument is an OffscreenCanvas that is detached.");
     };
@@ -166,26 +185,25 @@ fn n_off_context(rt: &mut Runtime, cx: &Cx, args: &[Value]) -> NRes {
         return Ok(Value::Null);
     }
     let mut st = cx.st.borrow_mut();
-    let elements = st.page.canvases.len();
-    let off = &mut st.canvas_extra.off;
-    let contexts = off.contexts();
-    let Some(o) = off.slots.get_mut(&id) else { return Ok(Value::Null) };
-    if o.slot.is_some() {
+    let Some(o) = st.canvas_extra.off.slots.get(&id) else { return Ok(Value::Null) };
+    let has = o.slot.is_some();
+    super::super::canvas_reclaim::touch(&mut st, id);
+    if has {
         return Ok(Value::Number(1.0));
     }
-    if elements + contexts >= MAX_CANVASES {
+    // at the cap, the least recently used canvas outside the document gives up its context
+    if !super::super::canvas_reclaim::room(&mut st) {
         return Ok(Value::Null);
     }
-    let c = c2d::Canvas2d::new(o.size.0, o.size.1);
-    let size = c.size();
-    o.slot = Some(CanvasSlot::new(CanvasCtx::D2(Box::new(c)), size, false));
+    st.canvas_extra.off.make_context(id);
     Ok(Value::Number(1.0))
 }
 
 /// The bitmap of offscreen canvas `id` and whether it is clean: (w, h, pixels, clean, has a
 /// context). `None` if there is no such canvas or a blank bitmap would be too large.
 fn pixels(cx: &Cx, id: NodeId) -> Option<(u32, u32, Vec<u8>, bool, bool)> {
-    let st = cx.st.borrow();
+    let mut st = cx.st.borrow_mut();
+    super::super::canvas_reclaim::touch(&mut st, id);
     let off = st.canvas_extra.off.slots.get(&id)?;
     match &off.slot {
         Some(CanvasSlot { ctx: CanvasCtx::D2(c), clean, .. }) => {
@@ -248,6 +266,7 @@ fn n_off_transfer(rt: &mut Runtime, cx: &Cx, args: &[Value]) -> NRes {
     };
     let got = {
         let mut st = cx.st.borrow_mut();
+        super::super::canvas_reclaim::touch(&mut st, id);
         match st.canvas_extra.off.slot_mut(id) {
             Some(CanvasSlot { ctx: CanvasCtx::D2(c), clean, .. }) => {
                 let (w, h) = c.size();
@@ -279,7 +298,10 @@ fn n_off_transfer(rt: &mut Runtime, cx: &Cx, args: &[Value]) -> NRes {
 /// `offRelease(id)`: the canvas object was collected.
 fn n_off_release(rt: &mut Runtime, cx: &Cx, args: &[Value]) -> NRes {
     if let Some(id) = off_id(rt, arg(args, 0)) {
-        let slot = cx.st.borrow_mut().canvas_extra.off.slots.remove(&id);
+        let mut st = cx.st.borrow_mut();
+        let slot = st.canvas_extra.off.slots.remove(&id);
+        st.canvas_extra.uses.forget(id);
+        drop(st);
         drop(slot);
     }
     Ok(Value::Undefined)

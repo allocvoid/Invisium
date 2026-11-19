@@ -446,6 +446,10 @@ pub fn run(args: &[String]) -> i32 {
         eprintln!("title: {}", page.title);
         eprintln!("url: {url}");
         eprintln!("loaded in {} ms: {} stylesheets, {} images, {} scripts, {} script requests, {} blocked, {} failed", started.elapsed().as_millis(), c.sheets, c.images, c.scripts, c.fetches, c.blocked, c.failed);
+        if let Some(why) = c.why.summary() {
+            // (counts only; the addresses are listed with --console)
+            eprintln!("failed or blocked: {why}");
+        }
         eprintln!("document: {} nodes, {} boxes, {} unique styles, height {:.0}px", m.nodes, m.boxes, m.unique_styles, doc_h);
         eprintln!(
             "memory: dom {} KB, styles {} KB, layout {} KB, display list {} KB ({} items)",
@@ -553,6 +557,9 @@ pub fn run(args: &[String]) -> i32 {
         }
     }
     if show_console {
+        for u in counts.why.urls() {
+            eprintln!("[failed] {u}");
+        }
         for m in &console {
             eprintln!("[js {:?}] {}", m.level, m.text);
         }
@@ -573,9 +580,20 @@ struct Counts {
     blocked: u32,
     failed: u32,
     web_fonts: u32,
+    /// why requests failed (`--dump`; addresses with `--console`)
+    why: crate::failures::Failures,
 }
 
 impl Counts {
+    fn failed_status(&mut self, kind: &'static str, resp: &invisium_net::Response) {
+        self.why.add(kind, format!("HTTP {}", resp.status), Some(resp.url.as_str()));
+    }
+
+    fn failure_of(&mut self, kind: &'static str, e: &invisium_net::NetError, url: Option<&str>) {
+        self.why.add(kind, crate::failures::class_of(e), url);
+        self.failure(e);
+    }
+
     fn failure(&mut self, e: &invisium_net::NetError) {
         if loader::is_blocked(e) {
             self.blocked += 1;
@@ -595,12 +613,13 @@ impl Counts {
                         self.sheets += 1;
                         page.stylesheet_loaded(req, &invisium::page::decode_text(&resp.body, resp.charset.as_deref()));
                     }
-                    Ok(_) => {
+                    Ok(resp) => {
                         self.failed += 1;
+                        self.failed_status("stylesheet", &resp);
                         page.resource_failed(req);
                     }
                     Err(e) => {
-                        self.failure(&e);
+                        self.failure_of("stylesheet", &e, None);
                         page.resource_failed(req);
                     }
                 }
@@ -620,21 +639,31 @@ impl Counts {
                         }
                         page.script_loaded(req, &source);
                     }
-                    Ok(_) => {
+                    Ok(resp) => {
                         self.failed += 1;
+                        self.failed_status("script", &resp);
                         page.resource_failed(req);
                     }
                     Err(e) => {
-                        self.failure(&e);
+                        self.failure_of("script", &e, None);
                         page.resource_failed(req);
                     }
                 }
             }
-            NetEvent::Fetch { page: pid, id, result, .. } => {
+            NetEvent::Fetch { page: pid, id, mut result, .. } => {
                 let Some(page) = page.page_by_id(pid) else { return };
+                // --patch-script also reaches script text a page fetches and runs itself
+                if let (Some((find, with)), Ok(resp)) = (patch, result.as_mut()) {
+                    if let Ok(text) = std::str::from_utf8(&resp.body) {
+                        if text.contains(find.as_str()) {
+                            eprintln!("patched a fetched text ({} bytes)", resp.body.len());
+                            resp.body = text.replace(find.as_str(), with).into_bytes();
+                        }
+                    }
+                }
                 self.outstanding = self.outstanding.saturating_sub(1);
                 if let Err(e) = &result {
-                    self.failure(e);
+                    self.failure_of("script request", e, None);
                 } else {
                     self.fetches += 1;
                 }
@@ -657,7 +686,7 @@ impl Counts {
                         loader::image_arrived(page, &url, img, id);
                     }
                     Err(e) => {
-                        self.failure(&e);
+                        self.failure_of("image", &e, Some(&url));
                         page.image_failed(&url);
                     }
                 }
@@ -671,12 +700,13 @@ impl Counts {
                             self.web_fonts += 1;
                         }
                     }
-                    Ok(_) => {
+                    Ok(resp) => {
                         self.failed += 1;
+                        self.failed_status("font", &resp);
                         page.resource_failed(req);
                     }
                     Err(e) => {
-                        self.failure(&e);
+                        self.failure_of("font", &e, None);
                         page.resource_failed(req);
                     }
                 }
@@ -690,7 +720,7 @@ impl Counts {
                         owner.frame_loaded(node, resp.url.as_str(), &html, resp.served_local);
                     }
                     Err(e) => {
-                        self.failure(&e);
+                        self.failure_of("frame", &e, None);
                         owner.frame_failed(node);
                     }
                 }

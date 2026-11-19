@@ -98,6 +98,17 @@ mod tests_ports2;
 mod tests_cssom;
 #[cfg(test)]
 mod tests_cssom2;
+mod canvas_reclaim;
+mod natives_compress;
+mod natives_xpath;
+mod sha;
+mod xpath;
+mod xpath_fns;
+mod xpath_parse;
+#[cfg(test)]
+mod tests_xpath;
+#[cfg(test)]
+mod tests_sites4;
 
 pub use host::{ConsoleLevel, ConsoleMessage};
 pub use stop::StopHandle;
@@ -141,6 +152,8 @@ const BOOTSTRAP: &str = concat!(
     include_str!("js/49_canvas.js"),
     include_str!("js/49_offscreen.js"),
     include_str!("js/49_frames.js"),
+    include_str!("js/49_xpath.js"),
+    include_str!("js/49_compress.js"),
     include_str!("js/49_sockets.js"),
     include_str!("js/49_wasm.js"),
     include_str!("js/49_clone.js"),
@@ -345,6 +358,8 @@ impl ScriptEngine {
             natives_scroll::install(&mut rt, n, &cx);
             natives_shadow::install(&mut rt, n, &cx);
             natives_ns::install(&mut rt, n, &cx);
+            natives_xpath::install(&mut rt, n, &cx);
+            natives_compress::install(&mut rt, n, &cx);
         }
         natives_sockets::install(&mut rt, n, &cx);
         natives_blob::install(&mut rt, n, &cx);

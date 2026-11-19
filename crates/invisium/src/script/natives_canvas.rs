@@ -10,7 +10,7 @@ use crate::css::properties::{self, PropId, Value as CssValue};
 use crate::css::tokenizer::{tokenize_value, Cur};
 use crate::css::values::{parse_color, CssColor, Len};
 use crate::dom::NodeId;
-use crate::page::canvas::{CanvasCtx, CanvasSlot, MAX_CANVASES, MAX_GL_CONTEXTS};
+use crate::page::canvas::{CanvasCtx, CanvasSlot, MAX_GL_CONTEXTS};
 use invisium_canvas as c2d;
 use invisium_draw::gl::{Target, TexFormat};
 use invisium_gl as gl;
@@ -24,7 +24,7 @@ pub(crate) mod offscreen;
 #[path = "natives_path2d.rs"]
 pub(crate) mod path2d;
 #[path = "png_decode.rs"]
-mod png_decode;
+pub(crate) mod png_decode;
 #[cfg(test)]
 #[path = "tests_canvas2.rs"]
 mod tests_canvas2;
@@ -44,6 +44,8 @@ mod tests_canvas2w;
 pub(crate) struct CanvasExtra {
     pub paths: path2d::Paths,
     pub off: offscreen::Offscreen,
+    /// when each canvas was last used, and its context's generation (`canvas_reclaim.rs`)
+    pub uses: super::canvas_reclaim::Uses,
 }
 
 /// The slot of canvas `id`: an element's, or an offscreen canvas's.
@@ -116,12 +118,16 @@ const GL_KINDS: [gl::Kind; 12] = [
 ];
 const C2D_KINDS: [c2d::Kind; 3] = [c2d::Kind::Gradient, c2d::Kind::Pattern, c2d::Kind::Path];
 
-/// Host-object id of a context's object: the canvas element, the kind and the handle.
-fn pack(node: NodeId, kind: usize, handle: u32) -> u64 {
-    ((node as u64) << 40) | ((kind as u64) << 32) | handle as u64
+/// Host-object id of a context's object: the canvas element, the generation of the canvas's
+/// context (4 bits, `canvas_reclaim::gen_bits`), the kind (4 bits) and the handle.
+fn pack(node: NodeId, kind: usize, handle: u32, gen: u8) -> u64 {
+    ((node as u64) << 40) | ((gen as u64 & 0xf) << 36) | ((kind as u64 & 0xf) << 32) | handle as u64
 }
 fn unpack(id: u64) -> (NodeId, usize, u32) {
-    ((id >> 40) as NodeId, ((id >> 32) & 0xff) as usize, id as u32)
+    ((id >> 40) as NodeId, ((id >> 32) & 0xf) as usize, id as u32)
+}
+fn gen_of(id: u64) -> u8 {
+    ((id >> 36) & 0xf) as u8
 }
 
 /// One script argument, taken out of the engine.
@@ -285,6 +291,8 @@ const MAX_BLANK_BYTES: u64 = 64 << 20;
 /// had (no GPU device, or a huge canvas without a context).
 pub(super) fn canvas_pixels(cx: &Cx, node: NodeId) -> Option<(u32, u32, Vec<u8>, bool)> {
     let mut st = cx.st.borrow_mut();
+    // (read as a picture: a use, which keeps its context from being reclaimed first)
+    super::canvas_reclaim::touch(&mut st, node);
     let dev = st.page.gl_device.clone();
     let Some(slot) = st.page.canvases.get_mut(&node) else {
         let (w, h) = st.page.canvas_attr_size(node);
@@ -336,8 +344,10 @@ fn take(rt: &mut Runtime, cx: &Cx, canvas: NodeId, v: Value) -> A {
             if let Some((class, id)) = rt.host_id(v) {
                 if class == cx.gl_class || class == cx.c2d_class {
                     let (owner, kind, handle) = unpack(id);
-                    // an object of another context is no object of this one
-                    let handle = if owner == canvas { handle } else { u32::MAX };
+                    // an object of another context, or of an earlier context of this canvas
+                    // (one reclaimed since), is no object of this one
+                    let current = super::canvas_reclaim::gen_bits(&cx.st.borrow(), canvas);
+                    let handle = if owner == canvas && gen_of(id) == current { handle } else { u32::MAX };
                     return if class == cx.gl_class {
                         GL_KINDS.get(kind).map_or(A::Undef, |k| A::GlObj(*k, handle))
                     } else {
@@ -617,9 +627,10 @@ fn obj_with(rt: &mut Runtime, fields: &[(&str, Value)]) -> Value {
 
 fn gl_object(rt: &mut Runtime, cx: &Cx, canvas: NodeId, kind: gl::Kind, handle: u32) -> Value {
     let Some(k) = GL_KINDS.iter().position(|x| *x == kind) else { return Value::Null };
+    let gen = super::canvas_reclaim::gen_bits(&cx.st.borrow(), canvas);
     match reference(cx, REF_GL_PROTOS + k) {
-        p @ Value::Object(_) => rt.host_object_with_proto(cx.gl_class, pack(canvas, k, handle), p),
-        _ => rt.host_object(cx.gl_class, pack(canvas, k, handle)),
+        p @ Value::Object(_) => rt.host_object_with_proto(cx.gl_class, pack(canvas, k, handle, gen), p),
+        _ => rt.host_object(cx.gl_class, pack(canvas, k, handle, gen)),
     }
 }
 
@@ -715,9 +726,10 @@ fn c2d_ret(rt: &mut Runtime, cx: &Cx, canvas: NodeId, r: c2d::Ret) -> NRes {
         c2d::Ret::Nums(v) => num_array(rt, v.into_iter()),
         c2d::Ret::Object(kind, handle) => {
             let Some(k) = C2D_KINDS.iter().position(|x| *x == kind) else { return Ok(Value::Null) };
+            let gen = super::canvas_reclaim::gen_bits(&cx.st.borrow(), canvas);
             match reference(cx, REF_C2D_PROTOS + k) {
-                p @ Value::Object(_) => rt.host_object_with_proto(cx.c2d_class, pack(canvas, k, handle), p),
-                _ => rt.host_object(cx.c2d_class, pack(canvas, k, handle)),
+                p @ Value::Object(_) => rt.host_object_with_proto(cx.c2d_class, pack(canvas, k, handle, gen), p),
+                _ => rt.host_object(cx.c2d_class, pack(canvas, k, handle, gen)),
             }
         }
         c2d::Ret::Pixels { width, height, rgba } => {
@@ -803,19 +815,21 @@ fn n_canvas_context(rt: &mut Runtime, cx: &Cx, args: &[Value]) -> NRes {
         preserve_drawing_buffer: flag(rt, 7, d.preserve_drawing_buffer),
     };
     let mut st = cx.st.borrow_mut();
-    let offscreen_contexts = st.canvas_extra.off.contexts();
-    let page = &mut st.page;
     // (ids in the offscreen range name offscreen canvases; no element there gets a context)
-    if page.doc.tag(canvas) != crate::atom::a::CANVAS || offscreen::is_offscreen(canvas) {
+    if st.page.doc.tag(canvas) != crate::atom::a::CANVAS || offscreen::is_offscreen(canvas) {
         return Ok(Value::Null);
     }
-    let have = context_kind(page.canvases.get(&canvas));
+    let have = context_kind(st.page.canvases.get(&canvas));
     if have != 0 {
+        super::canvas_reclaim::touch(&mut st, canvas);
         return Ok(if have == want { Value::Number(have as f64) } else { Value::Null });
     }
-    if page.canvases.len() + offscreen_contexts >= MAX_CANVASES {
+    // at the cap, the least recently used canvas outside the document gives up its context
+    if !super::canvas_reclaim::room(&mut st) {
         return Ok(Value::Null);
     }
+    super::canvas_reclaim::touch(&mut st, canvas);
+    let page = &mut st.page;
     let size = page.canvas_attr_size(canvas);
     if want == 1 {
         let ctx = CanvasCtx::D2(Box::new(c2d::Canvas2d::new(size.0, size.1)));
@@ -860,7 +874,15 @@ fn n_canvas_context(rt: &mut Runtime, cx: &Cx, args: &[Value]) -> NRes {
 /// Run `op` with `first` (an object argument, for methods of gradients and paths) followed by
 /// the items of the array-like `list`.
 fn run_call(rt: &mut Runtime, cx: &Cx, canvas: NodeId, op: u16, first: Option<A>, list: Value) -> NRes {
-    let kind = context_kind(slot_ref(&cx.st.borrow(), canvas));
+    let kind = {
+        let mut st = cx.st.borrow_mut();
+        // a context whose bitmap was reclaimed gets a new, blank one (`canvas_reclaim.rs`)
+        if slot_ref(&st, canvas).is_none() {
+            super::canvas_reclaim::revive(&mut st, canvas);
+        }
+        super::canvas_reclaim::touch(&mut st, canvas);
+        context_kind(slot_ref(&st, canvas))
+    };
     if kind == 0 {
         return Ok(Value::Undefined);
     }
@@ -1048,6 +1070,8 @@ fn n_canvas_obj_call(rt: &mut Runtime, cx: &Cx, args: &[Value]) -> NRes {
     }
     let (canvas, kind, handle) = unpack(id);
     let Some(kind) = C2D_KINDS.get(kind) else { return Ok(Value::Undefined) };
+    let current = super::canvas_reclaim::gen_bits(&cx.st.borrow(), canvas);
+    let handle = if gen_of(id) == current { handle } else { u32::MAX };
     let op = rt.to_number(arg(args, 1)) as u16;
     run_call(rt, cx, canvas, op, Some(A::C2dObj(*kind, handle)), arg(args, 2))
 }

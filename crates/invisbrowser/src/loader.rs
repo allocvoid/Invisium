@@ -500,10 +500,10 @@ pub fn decode_image_bytes(body: &[u8], mime: &str) -> Result<DecodedImage, NetEr
         let (w, h) = svg::intrinsic_size(&src).unwrap_or((300.0, 150.0));
         let k = (1024.0 / w.max(h)).min(2.0).max(0.01);
         let (pw, ph) = ((w * k).round().max(1.0) as u32, (h * k).round().max(1.0) as u32);
-        let rgba = svg::rasterize(&src, pw, ph, Rgba::BLACK).ok_or_else(|| NetError::Protocol("unsupported SVG".into()))?;
+        let rgba = svg::rasterize(&src, pw, ph, Rgba::BLACK).ok_or_else(|| crate::failures::decode_error(body, "unsupported SVG"))?;
         return Ok(DecodedImage { width: pw, height: ph, rgba, orig_w: w.round().max(1.0) as u32, orig_h: h.round().max(1.0) as u32, final_url: None, cors: false });
     }
-    let d = images::decode(body, 2048, 2048, 40_000_000).map_err(NetError::Protocol)?;
+    let d = images::decode(body, 2048, 2048, 40_000_000).map_err(|e| crate::failures::decode_error(body, &e))?;
     Ok(DecodedImage { width: d.width, height: d.height, rgba: d.rgba, orig_w: d.orig_width, orig_h: d.orig_height, final_url: None, cors: false })
 }
 
@@ -649,7 +649,8 @@ fn fetch_for(net: &NetService, sink: &Sink, tab: u64, nav: u64, page: &mut Page,
                 // decoding happens here, on the network thread, never on the UI thread
                 net.fetch(req, move |result| {
                     let result = result.and_then(|resp| {
-                        let mut img = decode_image(&resp)?;
+                        // (an error status with no picture fails with that status)
+                        let mut img = decode_image(&resp).map_err(|e| crate::failures::with_status(e, resp.status))?;
                         let last = resp.url.as_str();
                         img.final_url = (last != u).then(|| last.to_string());
                         img.cors = cors;

@@ -211,11 +211,17 @@ fn zlib(d: &[u8], limit: usize) -> Option<Vec<u8>> {
 struct Bits<'a> {
     d: &'a [u8],
     pos: usize,
+    /// a read went past the end of `d` (the stream may only be cut short)
+    eof: bool,
 }
 
 impl Bits<'_> {
     fn bit(&mut self) -> Option<u32> {
-        let b = (self.d.get(self.pos / 8)? >> (self.pos % 8)) & 1;
+        let Some(&byte) = self.d.get(self.pos / 8) else {
+            self.eof = true;
+            return None;
+        };
+        let b = (byte >> (self.pos % 8)) & 1;
         self.pos += 1;
         Some(b as u32)
     }
@@ -288,8 +294,40 @@ const DIST_EXTRA: [u8; 30] = [0, 0, 0, 0, 1, 1, 2, 2, 3, 3, 4, 4, 5, 5, 6, 6, 7,
 
 /// Raw DEFLATE data inflated to at most `limit` bytes.
 pub(crate) fn inflate(d: &[u8], limit: usize) -> Option<Vec<u8>> {
-    let mut b = Bits { d, pos: 0 };
+    inflate_end(d, limit).map(|(out, _)| out)
+}
+
+/// Raw DEFLATE data inflated to at most `limit` bytes, and how many bytes of `d` the stream
+/// took (what follows is not part of it). The fixed codes are built once per call, so the
+/// work is proportional to the input whatever its blocks are (an empty fixed block is 10 bits).
+pub(crate) fn inflate_end(d: &[u8], limit: usize) -> Option<(Vec<u8>, usize)> {
+    let mut b = Bits { d, pos: 0, eof: false };
     let mut out: Vec<u8> = Vec::with_capacity(limit.min(1 << 20));
+    let end = inflate_into(&mut b, limit, &mut out)?;
+    Some((out, end))
+}
+
+/// What a stream cut short so far gives: its bytes decoded up to where the input ends, or
+/// `None` if what is there is not valid.
+pub(crate) fn inflate_prefix(d: &[u8], limit: usize) -> Option<Vec<u8>> {
+    let mut b = Bits { d, pos: 0, eof: false };
+    let mut out = Vec::new();
+    match inflate_into(&mut b, limit, &mut out) {
+        Some(_) => Some(out),
+        None if b.eof => Some(out),
+        None => None,
+    }
+}
+
+fn inflate_into(b: &mut Bits, limit: usize, out: &mut Vec<u8>) -> Option<usize> {
+    let d = b.d;
+    let fixed = {
+        let mut l = [8u8; 288];
+        l[144..256].fill(9);
+        l[256..280].fill(7);
+        (Huff::new(&l)?, Huff::new(&[5u8; 30])?)
+    };
+    let mut dynamic_codes;
     loop {
         let last = b.bits(1)?;
         match b.bits(2)? {
@@ -301,20 +339,24 @@ pub(crate) fn inflate(d: &[u8], limit: usize) -> Option<Vec<u8>> {
                     return None;
                 }
                 let at = b.pos / 8;
-                out.extend_from_slice(d.get(at..at + len)?);
+                let Some(bytes) = d.get(at..at + len) else {
+                    // (what is there is still decoded: a stream cut short gives it)
+                    out.extend_from_slice(d.get(at..).unwrap_or(&[]));
+                    b.eof = true;
+                    return None;
+                };
+                out.extend_from_slice(bytes);
                 b.pos += len * 8;
             }
             kind @ (1 | 2) => {
                 let (lit, dist) = if kind == 1 {
-                    let mut l = [8u8; 288];
-                    l[144..256].fill(9);
-                    l[256..280].fill(7);
-                    (Huff::new(&l)?, Huff::new(&[5u8; 30])?)
+                    (&fixed.0, &fixed.1)
                 } else {
-                    dynamic(&mut b)?
+                    dynamic_codes = dynamic(b)?;
+                    (&dynamic_codes.0, &dynamic_codes.1)
                 };
                 loop {
-                    let s = lit.decode(&mut b)? as usize;
+                    let s = lit.decode(b)? as usize;
                     if s < 256 {
                         if out.len() >= limit {
                             return None;
@@ -325,7 +367,7 @@ pub(crate) fn inflate(d: &[u8], limit: usize) -> Option<Vec<u8>> {
                     } else {
                         let i = s - 257;
                         let len = *LEN_BASE.get(i)? as usize + b.bits(LEN_EXTRA[i] as u32)? as usize;
-                        let ds = dist.decode(&mut b)? as usize;
+                        let ds = dist.decode(b)? as usize;
                         let dd = *DIST_BASE.get(ds)? as usize + b.bits(DIST_EXTRA[ds] as u32)? as usize;
                         if dd > out.len() || out.len() + len > limit {
                             return None;
@@ -341,7 +383,7 @@ pub(crate) fn inflate(d: &[u8], limit: usize) -> Option<Vec<u8>> {
             _ => return None,
         }
         if last == 1 {
-            return Some(out);
+            return Some(b.pos.div_ceil(8));
         }
     }
 }

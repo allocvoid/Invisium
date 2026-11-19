@@ -218,14 +218,15 @@ fn offscreen_canvases_and_their_contexts_are_counted() {
         var keep = [], made = 0, contexts = 0;
         try { for (var i = 0; i < 5000; i++) { keep.push(new OffscreenCanvas(1, 1)); made++; } } catch (e) { console.log('canvases ' + made + ' ' + e.name); }
         for (var j = 0; j < keep.length; j++) { if (keep[j].getContext('2d')) contexts++; }
-        // offscreen contexts and elements' contexts share one count
-        console.log('contexts ' + contexts + ' ' + document.createElement('canvas').getContext('2d'));
+        // offscreen contexts and elements' contexts share one count (and one reclaim)
+        console.log('contexts ' + contexts + ' ' + (document.createElement('canvas').getContext('2d') !== null));
         keep.length = 0;
         </script>"#,
     );
     ok(&t);
     has(&t, &format!("canvases {} NotSupportedError", super::offscreen::MAX_OFFSCREEN));
-    has(&t, &format!("contexts {} null", crate::page::canvas::MAX_CANVASES));
+    // (at the cap, the least recently used offscreen context gives way: none answers null)
+    has(&t, &format!("contexts {} true", super::offscreen::MAX_OFFSCREEN));
 }
 
 #[test]

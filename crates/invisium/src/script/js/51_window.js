@@ -205,6 +205,8 @@ function cssEscape(value) {
     XMLHttpRequest: XMLHttpRequest, Headers: Headers, Request: Request, Response: Response, FormData: FormData,
     DOMParser: DOMParser, XMLSerializer: XMLSerializer, MessageChannel: MessageChannel, MessagePort: MessagePort,
     WebSocket: WebSocket, CloseEvent: CloseEvent,
+    XPathResult: XPathResult, XPathExpression: XPathExpression, XPathEvaluator: XPathEvaluator,
+    CompressionStream: CompressionStream, DecompressionStream: DecompressionStream,
     CDATASection: CDATASection, ProcessingInstruction: ProcessingInstruction, Window: Window,
     Attr: Attr, NamedNodeMap: NamedNodeMap, Navigator: Navigator, Location: Location, History: History,
     Screen: Screen, DOMImplementation: DOMImplementation, Selection: Selection, MediaQueryList: MediaQueryList,

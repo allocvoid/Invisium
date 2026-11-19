@@ -15,6 +15,7 @@ mod context_menu;
 mod edit_keys;
 #[cfg(test)]
 mod edit_tests;
+mod failures;
 mod filedialog;
 mod find;
 #[cfg(test)]
