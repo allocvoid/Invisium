@@ -166,9 +166,11 @@ impl Page {
     pub(crate) fn image_source(&mut self, n: NodeId, named: bool, abs: Option<String>) {
         if !named {
             self.img.loads.remove(&n);
+            self.lazy_forget(n);
             return;
         }
         let Some(url) = abs else {
+            self.lazy_forget(n);
             if self.img.loads.get(&n).is_some_and(|l| l.url.is_empty()) {
                 return; // already broken for the same reason
             }
@@ -179,8 +181,10 @@ impl Page {
         let retry = self.img.restart && self.img.loads.get(&n).is_some_and(|l| l.state == BROKEN);
         if !retry && self.img.loads.get(&n).is_some_and(|l| l.url == url) {
             // the same address again (inserted again, or set to what it was while it loads or
-            // after it loaded): nothing new
-            self.request_image(url, n);
+            // after it loaded): nothing new (a load still waiting to come near goes on waiting)
+            if !self.lazy_waits(n) {
+                self.request_image(url, n);
+            }
             return;
         }
         self.new_load(n, url.clone());
@@ -202,6 +206,15 @@ impl Page {
             }
             None => {}
         }
+        // `loading=lazy`: asked for once the element comes near the viewport (page_lazy.rs)
+        if self.lazy_defer(n, &url) {
+            return;
+        }
+        self.image_fetch(n, url);
+    }
+
+    /// Ask for element `n`'s image at `url` (its load has started, or a lazy one came near).
+    pub(crate) fn image_fetch(&mut self, n: NodeId, url: String) {
         if !self.cfg.load_images {
             self.image_settled(n, None);
             return;

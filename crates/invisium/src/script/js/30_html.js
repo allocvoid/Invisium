@@ -346,6 +346,9 @@ class HTMLImageElement extends HTMLElement {
   set height(v) { n.setAttr(this, 'height', String(v)); }
   get x() { return Math.round(n.rect(this)[0]); }
   get y() { return Math.round(n.rect(this)[1]); }
+  // an enumerated attribute: "lazy", else (missing or invalid) "eager"
+  get loading() { var v = n.getAttr(this, 'loading'); return v !== null && v.toLowerCase() === 'lazy' ? 'lazy' : 'eager'; }
+  set loading(v) { n.setAttr(this, 'loading', String(v)); }
 }
 // Pending decode() promises by image. An attribute change that starts another load of the
 // element (every attribute change passes through these two natives) rejects them.
@@ -362,7 +365,7 @@ var IMG_DECODES = new WeakMap();
   };
 });
 reflectUrl(HTMLImageElement.prototype, 'src', 'src');
-strs(HTMLImageElement.prototype, 'alt srcset sizes crossOrigin useMap loading decoding referrerPolicy name');
+strs(HTMLImageElement.prototype, 'alt srcset sizes crossOrigin useMap decoding referrerPolicy name');
 bools(HTMLImageElement.prototype, 'isMap');
 
 class HTMLInputElement extends HTMLElement {
@@ -608,7 +611,8 @@ class HTMLIFrameElement extends HTMLElement {
   set sandbox(v) { n.setAttr(this, 'sandbox', String(v)); }
 }
 reflectUrl(HTMLIFrameElement.prototype, 'src', 'src');
-strs(HTMLIFrameElement.prototype, 'name width height allow loading srcdoc referrerPolicy');
+strs(HTMLIFrameElement.prototype, 'name width height allow srcdoc referrerPolicy');
+Object.defineProperty(HTMLIFrameElement.prototype, 'loading', Object.getOwnPropertyDescriptor(HTMLImageElement.prototype, 'loading'));
 
 class HTMLCanvasElement extends HTMLElement {
   getContext() { return null; }

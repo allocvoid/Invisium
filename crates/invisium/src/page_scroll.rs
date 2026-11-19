@@ -232,6 +232,7 @@ impl Page {
         self.dirty_paint = true;
         self.hits_valid.set(false);
         self.geom_changed = true;
+        self.lazy.moved = true;
         if !self.tree.sticky.is_empty() && !self.dirty_layout && !self.dirty_style {
             self.tree.place_sticky(&self.styles, self.scroll, self.viewport);
         }

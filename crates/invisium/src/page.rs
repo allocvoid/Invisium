@@ -74,6 +74,8 @@ pub mod context;
 pub use context::ContextInfo;
 #[path = "page_reuse.rs"]
 pub(crate) mod reuse;
+#[path = "page_lazy.rs"]
+pub(crate) mod lazy;
 
 /// Resolves a reference against a base URL: `(base, reference) -> absolute`.
 pub type UrlJoin = Rc<dyn Fn(&str, &str) -> Option<String>>;
@@ -470,6 +472,8 @@ pub struct Page {
     pub(crate) find: find::FindState,
     /// Whether the layout tree can be kept after a style pass (see `page_reuse.rs`).
     pub(crate) reuse: reuse::ReuseState,
+    /// Loads waiting until their element comes near the viewport (see `page_lazy.rs`).
+    pub(crate) lazy: lazy::LazyState,
 }
 
 /// Decode a document's bytes to text. `charset` is the HTTP `Content-Type` charset, if any;
@@ -744,6 +748,7 @@ impl Page {
             inner: scroll_inner::InnerScroll::default(),
             find: find::FindState::default(),
             reuse: reuse::ReuseState::default(),
+            lazy: lazy::LazyState::default(),
         };
         // one set of budgets for this document and the documents framed in it
         let share = p.blob.share.clone();
@@ -1168,6 +1173,8 @@ impl Page {
     /// Bring style, layout and the display list up to date. Returns true if the picture changed.
     pub fn update(&mut self, fonts: &mut FontSystem) -> bool {
         if !self.needs_update() {
+            // scrolling alone may bring `loading=lazy` elements near (page_lazy.rs)
+            self.lazy_check();
             return false;
         }
         fonts.set_scope(self.font_scope);
@@ -1176,6 +1183,7 @@ impl Page {
             self.edit.drop_line_caches();
         }
         self.update_style_layout(fonts);
+        self.lazy_check();
         if !self.frames.is_empty() {
             // a frame is laid out at the size this page's layout gives its element
             if self.update_frames(fonts) {
@@ -1337,6 +1345,7 @@ impl Page {
             self.tree.place_sticky(&self.styles, self.scroll, self.viewport);
             self.geom_changed = true;
             self.find.relaid = true;
+            self.lazy.relaid();
             self.pass_ms[1] = t0.elapsed().as_secs_f32() * 1000.0;
             self.reuse_laid_out();
         }

@@ -1030,7 +1030,10 @@ impl FontSystem {
     }
 
     pub fn metrics(&self, font: FontId, size: f32) -> FontMetrics {
-        let f = self.face(self.stacks[font as usize].primary);
+        // a font this system never resolved (a canvas's default before any `font` was set, or
+        // an id from elsewhere) has no metrics: nothing is measured or drawn with it
+        let Some(stack) = self.stacks.get(font as usize) else { return FontMetrics { ascent: 0.0, descent: 0.0, line_gap: 0.0, x_height: 0.0 } };
+        let f = self.face(stack.primary);
         let k = size / f.upem;
         FontMetrics { ascent: f.ascent * k, descent: f.descent * k, line_gap: f.line_gap * k, x_height: f.x_height * k }
     }
@@ -1055,7 +1058,9 @@ impl FontSystem {
     }
 
     pub fn glyph(&mut self, font: FontId, ch: char) -> GlyphInfo {
-        if let Some(g) = self.stacks[font as usize].cache.get(&ch) {
+        // (an unknown font: no width, and glyph 0, which is never drawn)
+        let Some(stack) = self.stacks.get(font as usize) else { return GlyphInfo { face: 0, id: 0, adv: 0.0 } };
+        if let Some(g) = stack.cache.get(&ch) {
             return *g;
         }
         let (primary, bold) = {

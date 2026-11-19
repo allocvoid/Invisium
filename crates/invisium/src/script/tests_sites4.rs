@@ -41,7 +41,6 @@ fn throwaway_canvases_never_make_get_context_null() {
 
 #[test]
 fn a_scratch_canvas_in_use_survives_and_a_reclaimed_one_comes_back() {
-    // (measureText is not used: in tests without fonts it panics in text.rs, reported)
     // a page keeps a detached scratch canvas from start-up and uses it now and then, while it
     // makes throwaway canvases; and a canvas it stopped using is reclaimed, then used again
     let mut t = T::new(&format!(

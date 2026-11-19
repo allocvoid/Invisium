@@ -150,6 +150,7 @@ impl Page {
             reuse::refresh_overflow(&mut self.tree, &self.styles, &self.doc, self.viewport.0);
             self.clamp_scroll();
             self.geom_changed = true;
+            self.lazy.animated = true;
         }
         if relinked || moved {
             // scroll containers' scrollbars and sticky boxes follow scroll sizes and styles

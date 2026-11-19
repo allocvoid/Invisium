@@ -361,7 +361,7 @@ impl Page {
     /// True if the page needs frames without any input: an animation is running, or a script
     /// asked to be called before the next frame.
     pub fn wants_frame(&self) -> bool {
-        self.animations_need_frames() || self.script_frame_due() || self.frames_want_frame() || (self.pointer.moved && self.script.is_some()) || self.inner.wants_frame()
+        self.animations_need_frames() || self.script_frame_due() || self.frames_want_frame() || (self.pointer.moved && self.script.is_some()) || self.inner.wants_frame() || self.lazy.busy()
     }
 
     /// True if a running animation needs frames: one on an element that is shown, or one that

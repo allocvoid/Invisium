@@ -335,6 +335,11 @@ pub fn run(args: &[String]) -> i32 {
             page.update(&mut fonts.borrow_mut());
         }
     }
+    if full || scroll_y > 0.0 {
+        // `loading=lazy` images that came into view are asked for now: wait for them
+        let limit = deadline.saturating_duration_since(Instant::now()).max(Duration::from_secs(3));
+        live.settle_images(limit, &mut page, &env, &mut |w, h, px| renderer.create_image(w, h, px), &mut console);
+    }
     // `--pointer "x,y x,y d x,y u w300"`: move the pointer along these points of the viewport,
     // with `d`/`u` for the primary button going down and up, `wN` for a pause of N ms, `sN`
     // for the wheel turning N pixels at the pointer and `hN` for it turning sideways (a drag on
@@ -446,6 +451,7 @@ pub fn run(args: &[String]) -> i32 {
         eprintln!("title: {}", page.title);
         eprintln!("url: {url}");
         eprintln!("loaded in {} ms: {} stylesheets, {} images, {} scripts, {} script requests, {} blocked, {} failed", started.elapsed().as_millis(), c.sheets, c.images, c.scripts, c.fetches, c.blocked, c.failed);
+        eprintln!("{}", image_line(&mut page));
         if let Some(why) = c.why.summary() {
             // (counts only; the addresses are listed with --console)
             eprintln!("failed or blocked: {why}");
@@ -733,6 +739,18 @@ impl Counts {
     }
 }
 
+/// The `--dump` line on images: how many loaded, how many still wait to come near the
+/// viewport (`loading=lazy`), in the page and the documents framed in it.
+fn image_line(page: &mut Page) -> String {
+    let (mut loaded, mut waiting) = (0usize, 0usize);
+    page.for_each_page(&mut |p| {
+        let (l, w) = p.image_counts();
+        loaded += l;
+        waiting += w;
+    });
+    format!("images: {loaded} loaded, {waiting} deferred (loading=lazy, not near the viewport yet)")
+}
+
 type FontsCell = std::rc::Rc<std::cell::RefCell<FontSystem>>;
 /// Puts an image's pixels on the GPU: (width, height, RGBA) -> its id.
 type Upload<'a> = dyn FnMut(u32, u32, &[u8]) -> invisium::draw::ImageId + 'a;
@@ -803,6 +821,23 @@ impl Live {
         console.extend(page.take_console());
     }
 
+    /// Fetch what the page asks for now (`loading=lazy` images that came into view) and wait
+    /// until nothing is in flight any more, at most `limit`.
+    fn settle_images(&mut self, limit: Duration, page: &mut Page, env: &Env, upload: &mut Upload, console: &mut Vec<invisium::script::ConsoleMessage>) {
+        let until = Instant::now() + limit;
+        loop {
+            page.update(&mut env.fonts.borrow_mut());
+            let new = loader::fetch_subresources(env.net, env.sink, 1, self.nav, page, self.served_local);
+            self.counts.outstanding += new.len();
+            self.handles.extend(new);
+            if self.counts.outstanding == 0 || Instant::now() >= until {
+                break;
+            }
+            self.run_for(Duration::from_millis(50), page, env, upload, console);
+        }
+        page.update(&mut env.fonts.borrow_mut());
+    }
+
     /// Stop the workers; their threads get a moment to end before the process does.
     fn finish(self) -> Counts {
         drop(self.handles);
@@ -871,6 +906,37 @@ document.getElementById('b').addEventListener('click', function () { document.ti
             live.run_for(Duration::from_millis(20), &mut page, &env, &mut upload, &mut console);
         }
         assert_eq!(page.title, "reply to move", "console: {console:?}");
+        live.finish();
+    }
+
+    #[test]
+    fn lazy_images_are_counted_and_what_scrolling_brings_into_view_is_waited_for() {
+        const PNG: &str = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==";
+        let imgs: String = (0..40).map(|_| format!("<img loading=lazy src='{PNG}' style='display:block;width:100px;height:100px'>")).collect();
+        let html = format!("<!doctype html><body style='margin:0'>{imgs}</body>");
+        let net = Arc::new(NetService::new(Settings::default().net_config()));
+        let (tx, rx) = mpsc::channel::<NetEvent>();
+        let tx = std::sync::Mutex::new(tx);
+        let sink: Sink = Arc::new(move |e| {
+            let _ = tx.lock().unwrap_or_else(|e| e.into_inner()).send(e);
+        });
+        let fonts: FontsCell = std::rc::Rc::new(std::cell::RefCell::new(FontSystem::new()));
+        let cfg = PageConfig { dark: false, load_images: true, scripting: true };
+        let mut page = Page::new("https://example.test/", &html, loader::url_join(), (400.0, 300.0), cfg);
+        page.set_fonts(fonts.clone());
+        let workers = WorkerPool::new(net.clone(), crate::workers::sink_wake(&sink, 1, 1), WorkerStops::default());
+        let mut live = Live { workers, handles: Vec::new(), counts: Counts::default(), served_local: false, nav: 1 };
+        let patch = None;
+        let env = Env { net: &net, sink: &sink, rx: &rx, fonts: &fonts, patch: &patch, scripting: true, started: Instant::now() };
+        let mut upload = |_: u32, _: u32, _: &[u8]| 0;
+        let mut console = Vec::new();
+        live.settle_images(Duration::from_secs(10), &mut page, &env, &mut upload, &mut console);
+        // a 300 px viewport and its margin (450 px): tops up to 750
+        assert_eq!(image_line(&mut page), "images: 8 loaded, 32 deferred (loading=lazy, not near the viewport yet)");
+        // `--scroll 2000`: 1550..2750 comes near, and is waited for before the picture
+        page.scroll_to(0.0, 2000.0);
+        live.settle_images(Duration::from_secs(10), &mut page, &env, &mut upload, &mut console);
+        assert_eq!(image_line(&mut page), "images: 21 loaded, 19 deferred (loading=lazy, not near the viewport yet)");
         live.finish();
     }
 }

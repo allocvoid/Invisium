@@ -172,6 +172,10 @@ impl Page {
             return;
         }
         self.blob.frames.remove(n);
+        // `loading=lazy`: asked for once the element comes near the viewport (page_lazy.rs)
+        if self.lazy_defer_frame(n, &abs) {
+            return;
+        }
         self.frame_requests.push(FrameRequest { node: n, url: abs, body: None });
     }
 

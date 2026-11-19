@@ -566,6 +566,10 @@ fn attr_effects(st: &mut HostState, n: NodeId, name: Atom) {
     if matches!(name, a::SRC | a::SRCSET) && matches!(st.page.doc.tag(n), a::IMG | a::INPUT) {
         st.page.image_attr_changed(n);
     }
+    if name == a::LOADING {
+        // `loading=lazy` taken away: a load that waits starts now (page_lazy.rs)
+        st.page.lazy_attr_changed(n);
+    }
     if !st.page.doc.is_connected(n) {
         // an image loads when it is given an address, in the document or not (`new Image()`)
         if matches!(name, a::SRC | a::SRCSET) && matches!(st.page.doc.tag(n), a::IMG | a::INPUT) {
