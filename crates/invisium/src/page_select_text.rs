@@ -184,7 +184,7 @@ impl Page {
     /// of a shadow host that no slot takes) is never copied. Lays the page out first if it
     /// changed.
     fn shown_nodes(&mut self) -> Vec<bool> {
-        if self.dirty_style || self.dirty_layout || !self.laid_out {
+        if self.layout_stale() || !self.laid_out {
             if let Some(f) = self.fonts.clone() {
                 if let Ok(mut f) = f.try_borrow_mut() {
                     self.update_style_layout(&mut f);

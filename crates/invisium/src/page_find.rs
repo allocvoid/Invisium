@@ -402,7 +402,7 @@ impl Page {
         if self.find.query.is_empty() {
             return FindReport::default();
         }
-        if self.dirty_style || self.dirty_layout || self.find.relaid {
+        if self.layout_stale() || self.find.relaid {
             self.find_layout();
             self.find_run();
         }
@@ -466,7 +466,7 @@ impl Page {
 
     /// Lay the page out if it changed (what is searched is what layout shows).
     fn find_layout(&mut self) {
-        if self.dirty_style || self.dirty_layout || !self.laid_out {
+        if self.layout_stale() || !self.laid_out {
             if let Some(f) = self.fonts.clone() {
                 if let Ok(mut f) = f.try_borrow_mut() {
                     self.update_style_layout(&mut f);

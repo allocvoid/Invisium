@@ -8,6 +8,7 @@ use crate::{Action, ChromeState, Clipboard, CursorKind, Input, Key, Mods, MouseB
 pub(crate) mod panel;
 pub(crate) mod suggest;
 pub(crate) mod findbar;
+pub(crate) mod menu_popup;
 
 const ICON_MORE: &str = "\u{E712}";
 const TOR_W_ON: f32 = 52.0;
@@ -98,6 +99,8 @@ pub struct Chrome {
     pub(crate) suggest: suggest::Suggest,
     /// The find bar (`chrome/findbar.rs`).
     pub(crate) find: findbar::FindBar,
+    /// The context menu (`chrome/menu_popup.rs`).
+    pub(crate) menu: menu_popup::Menu,
 }
 
 /// Width of each character, cumulative: `v[i]` is the x of the boundary before char `i`.
@@ -187,6 +190,7 @@ impl Chrome {
             spin_ms: 0,
             suggest: Default::default(),
             find: findbar::FindBar::default(),
+            menu: Default::default(),
         }
     }
 
@@ -395,6 +399,10 @@ impl Chrome {
     pub fn handle(&mut self, input: &Input, state: &ChromeState, shaper: &mut dyn TextShaper, clipboard: &mut dyn Clipboard) -> Outcome {
         let mut o = Outcome::default();
         self.tor = state.tor.clone();
+        // an open context menu takes everything (`chrome/menu_popup.rs`)
+        if self.menu_input(input, &mut o) {
+            return o;
+        }
         if self.panel_input(input, state, &mut o) || self.suggest_input(input, &mut o) {
             return o;
         }
@@ -763,6 +771,7 @@ impl Chrome {
         self.paint_find(&t, f, shaper, list, glyphs);
         self.paint_overlays(state, &t, f, &g, shaper, list, glyphs);
         self.paint_suggestions(&t, f, &g, shaper, list, glyphs);
+        self.paint_menu(&t, f, shaper, list, glyphs);
     }
 
     fn paint_tabs(&self, state: &ChromeState, t: &Theme, f: Fonts, shaper: &mut dyn TextShaper, list: &mut DrawList, glyphs: &mut Vec<Glyph>) {

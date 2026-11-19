@@ -69,6 +69,11 @@ mod scroll_ends;
 pub use scroll_into::ScrollKey;
 #[path = "page_find.rs"]
 pub mod find;
+#[path = "page_context.rs"]
+pub mod context;
+pub use context::ContextInfo;
+#[path = "page_reuse.rs"]
+pub(crate) mod reuse;
 
 /// Resolves a reference against a base URL: `(base, reference) -> absolute`.
 pub type UrlJoin = Rc<dyn Fn(&str, &str) -> Option<String>>;
@@ -240,6 +245,8 @@ pub(crate) struct PointerState {
     pub pressed: [Option<NodeId>; 3],
     /// The modifier keys that are down (`script::MOD_*`).
     pub mods: u8,
+    /// The page cancelled the `contextmenu` event of the last right click (`page_context.rs`).
+    pub ctx_cancelled: bool,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -461,6 +468,8 @@ pub struct Page {
     pub(crate) inner: scroll_inner::InnerScroll,
     /// Find in page: the query, its matches and their highlights (see `page_find.rs`).
     pub(crate) find: find::FindState,
+    /// Whether the layout tree can be kept after a style pass (see `page_reuse.rs`).
+    pub(crate) reuse: reuse::ReuseState,
 }
 
 /// Decode a document's bytes to text. `charset` is the HTTP `Content-Type` charset, if any;
@@ -734,6 +743,7 @@ impl Page {
             sel: select::SelState::default(),
             inner: scroll_inner::InnerScroll::default(),
             find: find::FindState::default(),
+            reuse: reuse::ReuseState::default(),
         };
         // one set of budgets for this document and the documents framed in it
         let share = p.blob.share.clone();
@@ -802,7 +812,7 @@ impl Page {
         }
         self.dirty_style |= std::mem::take(&mut fx.dirty_style);
         self.dirty_layout |= std::mem::take(&mut fx.dirty_layout);
-        if !(self.dirty_style || self.dirty_layout) {
+        if !self.layout_stale() {
             return false;
         }
         let Ok(mut fonts) = fonts.try_borrow_mut() else { return false };
@@ -1223,6 +1233,7 @@ impl Page {
     /// Mark styles stale so that the next `update` redoes everything (diagnostics).
     pub fn invalidate(&mut self) {
         self.dirty_style = true;
+        self.dirty_layout = true;
         self.stylist.drop_incremental();
     }
 
@@ -1250,6 +1261,8 @@ impl Page {
             let env = MediaEnv { width: self.viewport.0, height: self.viewport.1, dark: self.cfg.dark };
             // what changed in the document since the last pass: only that is restyled
             let changes = self.doc.take_changes();
+            // (what of it layout reads: page_reuse.rs)
+            self.reuse_dom(&changes);
             // (removed scroll containers, `onwheel` attributes: page_scroll_ends.rs)
             self.scroll_changes(&changes);
             let input = StyleInput {
@@ -1272,6 +1285,7 @@ impl Page {
                 self.refresh_overrides(self.clock_ms);
                 if self.dirty_style {
                     let changes = self.doc.take_changes();
+                    self.reuse_dom(&changes);
                     let input = StyleInput {
                         doc: &self.doc,
                         env,
@@ -1287,11 +1301,15 @@ impl Page {
                     self.dirty_style = false;
                 }
             }
+            // lay out again only if something layout reads changed (page_reuse.rs)
+            self.reuse_styled(&old);
             drop(old);
             self.request_fonts();
-            self.dirty_layout = true;
             self.discover_backgrounds();
             self.pass_ms[0] = t0.elapsed().as_secs_f32() * 1000.0;
+        }
+        if !self.dirty_layout {
+            self.reuse_keep(fonts);
         }
         if self.dirty_layout {
             let _t = crate::draw::prof::span("layout");
@@ -1320,6 +1338,7 @@ impl Page {
             self.geom_changed = true;
             self.find.relaid = true;
             self.pass_ms[1] = t0.elapsed().as_secs_f32() * 1000.0;
+            self.reuse_laid_out();
         }
     }
 
@@ -1865,7 +1884,7 @@ impl Page {
             PointerButton::Secondary => {
                 let init = EventInit { x, y, button: 2, ..EventInit::default() };
                 let target = self.pointer_target(node);
-                self.fire(target, "contextmenu", init);
+                self.pointer.ctx_cancelled = !self.fire(target, "contextmenu", init);
                 redraw(self)
             }
         }

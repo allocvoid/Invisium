@@ -35,6 +35,10 @@ pub fn bounded(m: ToPage) -> Option<ToPage> {
             t.truncate(end);
             Some(ToPage::Paste(t))
         }
+        ToPage::ContextEdit { field, edit: crate::context_menu::FieldEdit::Paste(mut t) } if t.len() > MAX_PASTE => {
+            crate::edit_keys::cut_to(&mut t, MAX_PASTE);
+            Some(ToPage::ContextEdit { field, edit: crate::context_menu::FieldEdit::Paste(t) })
+        }
         ToPage::Files { files, .. } if files.len() > MAX_FILES || files.iter().map(|f| f.bytes.len() as u64).sum::<u64>() > MAX_FILES_BYTES => None,
         m => Some(m),
     }
@@ -136,6 +140,13 @@ pub enum ToPage {
     /// touchpad or Shift). `seen`: the window already scrolled the document (as `WheelSeen`);
     /// otherwise as `Wheel`, with what is left coming back as `WheelLeft` / `WheelLeftX`.
     WheelXY { x: f32, y: f32, dx: f32, dy: f32, seen: bool },
+    /// What is under page point (x, y) for the context menu (`context_menu.rs`), answered with
+    /// `FromPage::Context`. `fire`: fire the page's `contextmenu` event first (the menu key; a
+    /// right click fired it with its release).
+    Context { seq: u64, x: f32, y: f32, fire: bool },
+    /// A context-menu edit of text field `field` (`ContextInfo::field`): the page refuses it
+    /// unless that field has the keyboard now. A paste's text is cut to `MAX_PASTE`.
+    ContextEdit { field: u64, edit: crate::context_menu::FieldEdit },
 }
 
 /// A finished picture of the page the tab shows.
@@ -256,6 +267,9 @@ pub enum FromPage {
     /// What the page's scroll containers left of a sideways wheel turn or key: the window
     /// glides the document sideways.
     WheelLeftX { dx: f32 },
+    /// The answer to `ToPage::Context` `seq`, from the shown document `nav` (the page's word:
+    /// the window bounds it and trusts none of it).
+    Context { seq: u64, nav: u64, info: Box<invisium::page::ContextInfo> },
 }
 
 const _: fn() = || {

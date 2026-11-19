@@ -357,7 +357,7 @@ impl Page {
     }
 
     /// The frame under a point of the viewport, with the point in the frame's own viewport.
-    fn frame_at(&self, x: f32, y: f32) -> Option<(NodeId, f32, f32)> {
+    pub(crate) fn frame_at(&self, x: f32, y: f32) -> Option<(NodeId, f32, f32)> {
         if self.frames.is_empty() {
             return None;
         }

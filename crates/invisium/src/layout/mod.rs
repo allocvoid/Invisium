@@ -10,6 +10,8 @@ mod flex;
 mod grid;
 mod inline;
 mod overflow;
+pub mod reuse;
+pub(crate) mod reuse_check;
 mod table;
 #[cfg(test)]
 mod tests;
@@ -90,7 +92,8 @@ pub struct LBox {
     /// IFC root: fragment range. Otherwise unused.
     pub r0: u32,
     pub r1: u32,
-    /// Text: index into `LayoutTree::gen_text` when `F_GEN_TEXT`; cells: colspan | rowspan << 16.
+    /// Text: index into `LayoutTree::gen_text` when `F_GEN_TEXT`, else the element whose style
+    /// the text has; cells: colspan | rowspan << 16.
     pub aux: u32,
     iw_min: f32,
     iw_max: f32,

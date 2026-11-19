@@ -231,7 +231,10 @@ fn build_children(l: &mut Layout, pbox: BoxId, node: NodeId) {
     let child = |l: &mut Layout, c: NodeId| match &doc.node(c).data {
         NodeData::Text(t) => {
             if !t.is_empty() && text_style != NO_STYLE {
-                let b = push(l, new_box(BoxKind::Text, c, text_style, 0));
+                // (`aux`: the element whose style the text has, for `reuse.rs` `relink`)
+                let mut t = new_box(BoxKind::Text, c, text_style, 0);
+                t.aux = node;
+                let b = push(l, t);
                 append(l, pbox, b);
             }
         }
@@ -270,6 +273,9 @@ fn build_element(l: &mut Layout, pbox: BoxId, node: NodeId) {
     let st = l.styles.rc(sid);
     match st.display {
         Display::None => return,
+        // `display: contents` on a replaced element (and on `<br>` / `<wbr>`) behaves as `none`
+        // (CSS Display 3, "unusual elements"): its children never get boxes
+        Display::Contents if is_replaced(l.doc.tag(node)) || matches!(l.doc.tag(node), a::BR | a::WBR) => return,
         Display::Contents => {
             l.depth += 1;
             build_children(l, pbox, node);

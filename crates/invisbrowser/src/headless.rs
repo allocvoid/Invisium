@@ -509,6 +509,27 @@ pub fn run(args: &[String]) -> i32 {
         if w[3] > 0 {
             eprintln!("unfollowable selector: {}", invisium::style::unfollowable_selector());
         }
+        let (run, kept, run_ms) = invisium::layout::reuse::layout_stats();
+        eprintln!(
+            "layouts: {run} run ({:.2} ms each), {kept} skipped (nothing layout reads changed){}",
+            run_ms / run.max(1) as f64,
+            if invisium::layout::reuse::check_enabled() { ", each skip compared with a full layout (INVIS_LAYOUT_CHECK)" } else { "" }
+        );
+        let r = invisium::layout::reuse::layout_reasons();
+        eprintln!(
+            "layouts because: {} first layout, {} viewport size, {} explicit request (image, font, canvas, script text, layout property animated), {} tree or text, {} attribute, {} style property, {} generated content / slots / shown or hidden{}",
+            r[0],
+            r[1],
+            r[2],
+            r[3],
+            r[4],
+            r[5],
+            r[6],
+            match invisium::layout::reuse::last_layout_cause() {
+                "" => String::new(),
+                c => format!(" (last property or attribute: {c})"),
+            }
+        );
         // what one fully invalidated frame costs
         let mut best = [f32::MAX; 3];
         for _ in 0..5 {

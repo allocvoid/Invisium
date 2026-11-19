@@ -388,6 +388,8 @@ impl PageHost {
             ToPage::Panic => panic!("a test asked the page to panic"),
             ToPage::Find(cmd) => crate::find::host_find(self, cmd),
             ToPage::WheelXY { x, y, dx, dy, seen } => self.wheel_xy(x, y, dx, dy, seen, now),
+            ToPage::Context { seq, x, y, fire } => crate::context_menu::host_context(self, seq, x, y, fire, now),
+            ToPage::ContextEdit { field, edit } => crate::context_menu::host_context_edit(self, field, edit, now),
         }
     }
 

@@ -117,6 +117,9 @@ pub(crate) fn parse_keys(spec: &str) -> Vec<KeyStep> {
             "ins" | "insert" => Some(NamedKey::Insert),
             "enter" => Some(NamedKey::Enter),
             "esc" | "escape" => Some(NamedKey::Escape),
+            // the context menu (`context_menu.rs`): the menu key, and F10 (with `shift+`)
+            "menu" => Some(NamedKey::ContextMenu),
+            "f10" => Some(NamedKey::F10),
             _ => None,
         };
         let key = match named {

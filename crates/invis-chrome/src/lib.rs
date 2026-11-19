@@ -13,6 +13,7 @@ pub mod pages;
 
 pub use chrome::Chrome;
 pub use chrome::suggest::MAX_SUGGESTIONS;
+pub use chrome::menu_popup::{clean_label, MAX_LABEL, MAX_MENU_ENTRIES};
 pub use theme::Theme;
 
 #[derive(Clone, Debug, PartialEq)]
@@ -110,6 +111,15 @@ pub enum Action {
     FindStep { back: bool },
     /// Escape or the close button: the bar is gone, highlights off.
     FindClose,
+    /// The user picked this item of the context menu (`Chrome::open_menu`); it has closed.
+    MenuPick(u32),
+}
+
+/// One row of the context menu (`Chrome::open_menu`).
+#[derive(Clone, Debug, PartialEq)]
+pub enum MenuEntry {
+    Item { id: u32, label: String, enabled: bool },
+    Separator,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -187,3 +197,6 @@ mod tests_m2;
 mod tests_library;
 #[cfg(test)]
 mod tests_find;
+#[cfg(test)]
+#[path = "chrome/menu_popup_tests.rs"]
+mod tests_menu;

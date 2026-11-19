@@ -285,14 +285,15 @@ impl Page {
         for node in touched {
             let over: &[(PropId, Value)] = self.anim_over.get(&node).map_or(&none, |v| v.as_slice());
             let fresh = !self.styles.base.contains_key(&node);
-            let had_transform = self.styles.get(node).map_or(false, |s| s.has_transform());
+            let before = match self.styles.id_of(node) {
+                NO_STYLE => None,
+                id => Some(self.styles.rc(id)),
+            };
             if !self.styles.reanimate(&self.doc, node, over) {
                 continue;
             }
-            // boxes still point at the style the element shared, and a box that gains or loses
-            // its transform changes how its subtree is stacked
-            let has_transform = self.styles.get(node).map_or(false, |s| s.has_transform());
-            layout |= fresh || had_transform != has_transform;
+            // (boxes still point at the style the element shared: page_reuse.rs)
+            layout |= self.reuse_anim(node, before, fresh);
         }
         if layout {
             self.dirty_layout = true;
@@ -385,6 +386,8 @@ impl Page {
         // then scripts' frame callbacks run, then the observers. (A script that reacts to an
         // animation ending expects its frame callback to follow in the same frame.)
         self.tick_animations(now);
+        // a kept layout follows the values just laid over styles (page_reuse.rs)
+        self.reuse_now();
         // where the pointer went since the last frame, before the frame callbacks use it
         // (what its listeners change shows up as an update that is needed, like any change)
         self.flush_pointer();
@@ -397,6 +400,7 @@ impl Page {
             ran = true;
             // animations those callbacks started or stopped show in this very frame
             self.refresh_overrides(now);
+            self.reuse_now();
         }
         // what scripts drew on canvases during this frame goes on screen with it
         self.present_canvases();

@@ -27,6 +27,9 @@ use crate::edit_keys::Clip;
 /// The document's own scrollbars and the sideways glide (`impl App` there).
 #[path = "scroll_drag.rs"]
 pub(crate) mod scroll_drag;
+/// The context menu in the window (`impl App` there).
+#[path = "context_menu_window.rs"]
+mod context_menu_window;
 
 /// The window's own glue (scrollbars, pointer routing, keys) run without a window.
 #[cfg(test)]
@@ -277,6 +280,7 @@ impl App {
                 self.chrome.set_suggestions(&text, found);
             }
             a @ (Action::FindOpen | Action::FindQuery { .. } | Action::FindStep { .. } | Action::FindClose) => crate::find::action(&mut self.browser, a),
+            Action::MenuPick(id) => self.menu_pick(id),
         }
     }
 
@@ -334,6 +338,9 @@ impl App {
             self.browser.changed = true;
         }
         if crate::find::news(&mut self.browser, &mut self.chrome) {
+            self.browser.redraw = true;
+        }
+        if self.menu_news() {
             self.browser.redraw = true;
         }
         if std::mem::take(&mut self.browser.changed) {
@@ -441,6 +448,14 @@ impl App {
                 'w' => self.wheel(step.x),
                 'e' => self.key(&WKey::Named(NamedKey::Escape), None),
                 'k' => self.play_keys(&step.keys),
+                // a right click (`R`: with Shift held)
+                'r' | 'R' => {
+                    let saved = self.mods;
+                    self.mods.shift = step.what == 'R';
+                    self.mouse_down(WButton::Right);
+                    self.mouse_up(MouseButton::Right);
+                    self.mods = saved;
+                }
                 'n' => {
                     self.action(Action::NewTab);
                     self.sync();
@@ -521,6 +536,9 @@ impl App {
 
     fn mouse_move(&mut self, x: f32, y: f32) {
         self.cursor = (x, y);
+        if self.menu_pointer(x, y) {
+            return;
+        }
         // a drag on one of the document's scrollbars has the pointer
         if self.doc_bars.dragging() && self.doc_bar_move(x, y) {
             return;
@@ -557,6 +575,10 @@ impl App {
     }
 
     fn mouse_down(&mut self, button: WButton) {
+        // an open context menu takes the press: the page hears nothing (no blur either)
+        if self.menu_press(button) {
+            return;
+        }
         let (x, y) = self.cursor;
         let b = match button {
             WButton::Left => MouseButton::Left,
@@ -625,6 +647,7 @@ impl App {
         let ctrl = self.mods.ctrl;
         self.send_mods();
         match point {
+            Some((px, py)) if pb == PointerButton::Secondary => self.right_release(px, py),
             Some((px, py)) => {
                 self.caret_on = true;
                 self.caret_elapsed = 0;
@@ -713,6 +736,10 @@ impl App {
 
     fn key(&mut self, key: &WKey, text: Option<&str>) {
         if matches!(key, WKey::Named(NamedKey::Escape)) && self.stop_unresponsive() {
+            return;
+        }
+        // an open context menu takes every key; the menu key and Shift+F10 open it
+        if self.menu_key(key) {
             return;
         }
         let mapped = match key {
@@ -1194,7 +1221,9 @@ impl ApplicationHandler<UserEvent> for App {
                 };
                 // Shift turns a wheel that only goes up and down sideways
                 let (dx, dy) = if self.mods.shift && dx == 0.0 { (dy, 0.0) } else { (dx, dy) };
-                self.wheel_xy(dx, dy);
+                if !self.menu_wheel() {
+                    self.wheel_xy(dx, dy);
+                }
             }
             WindowEvent::KeyboardInput { event, .. } => {
                 if event.state == ElementState::Pressed {
@@ -1242,7 +1271,9 @@ impl ApplicationHandler<UserEvent> for App {
         let busy = (self.browser.active_busy() || self.not_responding_shown()).then(|| Instant::now() + Duration::from_millis(250));
         // WebGL work left over from this turn's budget is served in the next one, soon
         let gl = self.browser.gl_backlog().then(|| Instant::now() + Duration::from_millis(2));
-        if let Some(due) = self.shot.as_ref().map(|s| s.0).into_iter().chain(busy).chain(gl).min() {
+        // a Shift+right-click's menu when the page does not answer in time (`context_menu.rs`)
+        let menu = self.menu_due();
+        if let Some(due) = self.shot.as_ref().map(|s| s.0).into_iter().chain(busy).chain(gl).chain(menu).min() {
             match el.control_flow() {
                 ControlFlow::WaitUntil(t) if t <= due => {}
                 _ => el.set_control_flow(ControlFlow::WaitUntil(due)),
@@ -1314,7 +1345,8 @@ impl App {
 }
 
 /// One step of scripted pointer input: at a time, move to a point of the page (`m`), or press
-/// (`d`) or release (`u`) the primary button there, or keys (`k`, see `edit_keys.rs`).
+/// (`d`) or release (`u`) the primary button there, or keys (`k`, see `edit_keys.rs`), or a
+/// right click there (`r`; `R` with Shift held).
 #[derive(Clone)]
 struct TestStep {
     at: Instant,

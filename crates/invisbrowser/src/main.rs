@@ -11,6 +11,7 @@ mod app_news;
 #[cfg(test)]
 mod app_tests;
 mod bookmarks;
+mod context_menu;
 mod edit_keys;
 #[cfg(test)]
 mod edit_tests;

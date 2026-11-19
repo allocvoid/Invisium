@@ -213,6 +213,9 @@ pub struct Browser {
     pub(crate) action_token: String,
     /// News from the visible page: what its scroll containers left of a sideways wheel turn.
     pub wheel_left_x: Option<f32>,
+    /// The context menu's question to the visible page and the answer it acts on
+    /// (`context_menu.rs`).
+    pub ctx: crate::context_menu::CtxUi,
 }
 
 /// A background tab that has not been looked at for this long hibernates deeply: its page
@@ -294,6 +297,7 @@ impl Browser {
             find: crate::find::FindUi::default(),
             action_token: crate::internal_guard::new_token(),
             wheel_left_x: None,
+            ctx: Default::default(),
         }
     }
 

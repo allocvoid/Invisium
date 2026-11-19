@@ -14,7 +14,7 @@ impl Browser {
     pub fn to_page(&mut self, idx: usize, msg: ToPage) {
         let Some(id) = self.tabs.get(idx).map(|t| t.id) else { return };
         use crate::msg::Pointer as P;
-        if matches!(msg, ToPage::Pointer(P::Down { .. } | P::Up { .. } | P::UpOutside { .. }) | ToPage::Key(_) | ToPage::Text(_) | ToPage::EditKey { .. } | ToPage::Paste(_)) {
+        if matches!(msg, ToPage::Pointer(P::Down { .. } | P::Up { .. } | P::UpOutside { .. }) | ToPage::Key(_) | ToPage::Text(_) | ToPage::EditKey { .. } | ToPage::Paste(_) | ToPage::ContextEdit { .. }) {
             self.tabs[idx].gesture = Some(Instant::now());
         }
         self.outbox.push_back((id, msg));
@@ -273,6 +273,7 @@ impl Browser {
                     self.wheel_left_x = Some(self.wheel_left_x.unwrap_or(0.0) + dx);
                 }
             }
+            FromPage::Context { seq, nav, info } => self.context_answer(idx, seq, nav, *info),
         }
     }
 

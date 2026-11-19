@@ -359,7 +359,7 @@ struct Builder<'x, 'a, 'f> {
     frags: Vec<Fragment>,
 }
 
-fn needs_fragment(st: &ComputedStyle) -> bool {
+pub(super) fn needs_fragment(st: &ComputedStyle) -> bool {
     !st.background_color.is_transparent()
         || st.background.is_some()
         || st.has_visible_border()
