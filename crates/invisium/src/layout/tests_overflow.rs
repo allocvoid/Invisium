@@ -497,3 +497,85 @@ fn twenty_thousand_nested_boxes_do_not_overflow_the_stack() {
     overflow::compute(&mut d.tree, &d.styles, &d.doc, 1280.0);
     assert_eq!(d.tree.height, 20_010.0);
 }
+
+// ── fixed table layout (a code host's file list: a `table-layout: fixed; width: 100%` table
+//    grew to the min-content of its longest `nowrap` commit message and ran under the sidebar) ──
+
+const FILE_LIST: &str = "<div id=page><div id=main><div id=col><div id=wrap><table id=t>\
+    <thead><tr><th class=small colspan=2>Name</th><th id=h1 class=name>Name</th><th id=h2>Message</th><th id=h3 class=date>Date</th></tr></thead>\
+    <tbody><tr><td class=small colspan=2>file</td><td id=c1>file</td><td id=c2><div id=m class=msg>LONGMESSAGE</div></td><td id=c3>Nov 17, 2026</td></tr></tbody>\
+    </table></div></div></div><div id=side></div></div>";
+const FILE_LIST_CSS: &str = "#page{display:flex;width:1280px} #main{flex:1 1 auto;min-width:1px;padding:0 16px}\
+    #col{display:flex;flex-direction:column} #side{flex:none;width:296px}\
+    table{width:100%;table-layout:fixed;box-sizing:border-box;border:1px solid;border-spacing:0}\
+    th,td{box-sizing:border-box;padding:0 0 0 16px} .small{display:none} .name{width:40%} .date{width:136px}\
+    .msg{overflow:hidden;white-space:nowrap;text-overflow:ellipsis;max-width:100%}";
+
+fn file_list(message: &str) -> Doc {
+    lay(&FILE_LIST.replace("LONGMESSAGE", message), FILE_LIST_CSS, 1280.0, &[])
+}
+
+#[test]
+fn a_fixed_layout_table_keeps_its_width_whatever_its_cells_hold() {
+    let words = "Merge of a long branch name into the main line, reviewed by several people ".repeat(4);
+    for msg in ["", words.as_str()] {
+        let d = file_list(msg);
+        // main: 1280 - 296 = 984, content 952; the table fills it and the columns come from the
+        // first row: 40% of 950, 136 px, and the rest for the message column
+        assert_xw!(d, "t", 16, 952);
+        assert_xw!(d, "h1", 17, 380);
+        assert_xw!(d, "h2", 397, 434);
+        assert_xw!(d, "h3", 831, 136);
+        assert_xw!(d, "c2", 397, 434);
+        assert_xw!(d, "m", 413, 418);
+        assert_xw!(d, "side", 984, 296);
+    }
+}
+
+#[test]
+fn fixed_layout_columns_come_from_the_first_row_only() {
+    let d = lay(
+        "<table id=t><tr><td id=a style='width:100px'></td><td id=b></td><td id=c></td></tr>\
+         <tr><td><div style='width:500px'></div></td><td id=d colspan=2></td></tr></table>",
+        "table{table-layout:fixed;width:400px;border-spacing:0} td{padding:0}",
+        1280.0,
+        &[],
+    );
+    // later rows never widen a column; the columns without a width share what is left
+    assert_xw!(d, "t", 0, 400);
+    assert_xw!(d, "a", 0, 100);
+    assert_xw!(d, "b", 100, 150);
+    assert_xw!(d, "c", 250, 150);
+    assert_xw!(d, "d", 100, 300);
+}
+
+#[test]
+fn a_fixed_layout_table_grows_to_its_columns_and_spreads_spare_room() {
+    let d = lay(
+        "<table id=t><tr><td id=a style='width:150px'></td><td id=b colspan=2 style='width:200px'></td></tr></table>\
+         <table id=u><tr><td id=e style='width:100px'></td><td id=f style='width:300px'></td></tr></table>",
+        "table{table-layout:fixed;border-spacing:0} td{padding:0} #t{width:200px} #u{width:800px}",
+        1280.0,
+        &[],
+    );
+    // the specified widths win over a narrower table width ...
+    assert_xw!(d, "t", 0, 350);
+    assert_xw!(d, "a", 0, 150);
+    assert_xw!(d, "b", 150, 200);
+    // ... and a wider table hands its spare room to the columns in proportion
+    assert_xw!(d, "u", 0, 800);
+    assert_xw!(d, "e", 0, 200);
+    assert_xw!(d, "f", 200, 600);
+}
+
+#[test]
+fn a_fixed_layout_table_with_an_auto_width_uses_the_automatic_algorithm() {
+    let d = lay(
+        "<div style='width:300px'><table id=t><tr><td id=a><div style='width:500px'></div></td></tr></table></div>",
+        "table{table-layout:fixed;border-spacing:0} td{padding:0}",
+        1280.0,
+        &[],
+    );
+    assert_xw!(d, "t", 0, 500);
+    assert_xw!(d, "a", 0, 500);
+}

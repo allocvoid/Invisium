@@ -104,17 +104,72 @@ impl Columns {
     }
 }
 
-fn columns(l: &mut Layout, id: BoxId, s: &Structure) -> Columns {
-    let st = l.st(id);
-    let n = s.ncols;
-    let (edge, gap, edge_v, gap_v) = if st.border_collapse {
+/// Space before the first / after the last column, between columns, and the same vertically.
+fn spacing(l: &Layout, id: BoxId, s: &Structure) -> (f32, f32, f32, f32) {
+    let st = l.styles.style(l.bx(id).style);
+    if st.border_collapse {
         // collapsed borders: neighbouring cells overlap by one border width
         let bw = s.cells.first().map_or(0.0, |c| l.styles.style(l.bx(c.id).style).border_width[3]);
         let bh = s.cells.first().map_or(0.0, |c| l.styles.style(l.bx(c.id).style).border_width[0]);
         (0.0, -bw, 0.0, -bh)
     } else {
         (st.border_spacing.0, st.border_spacing.0, st.border_spacing.1, st.border_spacing.1)
-    };
+    }
+}
+
+/// The fixed table layout (CSS 2.1 §17.5.2.1, CSS Tables 3 "fixed mode") applies when
+/// `table-layout` is `fixed` and the table's width is not `auto` (or an intrinsic keyword).
+fn is_fixed(st: &ComputedStyle) -> bool {
+    st.table_layout_fixed && matches!(st.width, Size::Px(_) | Size::Pct(_) | Size::Calc(_))
+}
+
+/// Column widths in the fixed table layout: only the first row's cells with a width count
+/// (a spanning cell's width is divided over its columns); the columns without one share what
+/// is left of `target` equally. Cell contents never matter. When every column has a width and
+/// room is left over, it goes to the columns in proportion to their widths.
+fn fixed_widths(l: &Layout, s: &Structure, gap: f32, target: f32) -> Vec<f32> {
+    let n = s.ncols;
+    let mut set: Vec<Option<f32>> = vec![None; n];
+    for c in s.cells.iter().filter(|c| c.row == 0) {
+        let cst = l.styles.style(l.bx(c.id).style);
+        let Some(v) = cst.width.resolve(target) else { continue };
+        // a length is the cell's width; a percentage of the table is the column's
+        let extra = if cst.box_sizing == BoxSizing::BorderBox || matches!(cst.width, Size::Pct(_)) {
+            0.0
+        } else {
+            l.edges(cst, 0.0).pb_w()
+        };
+        let end = (c.col + c.colspan).min(n);
+        if end <= c.col {
+            continue;
+        }
+        let span = (end - c.col) as f32;
+        let each = ((v + extra).max(0.0) - gap * (span - 1.0)).max(0.0) / span;
+        for w in &mut set[c.col..end] {
+            *w = Some(each);
+        }
+    }
+    let given: f32 = set.iter().flatten().sum();
+    let free = (target - given).max(0.0);
+    let autos = set.iter().filter(|w| w.is_none()).count();
+    set.iter()
+        .map(|w| match *w {
+            None => free / autos as f32,
+            Some(w) if autos > 0 => w,
+            Some(w) if given > 0.0 => w + free * w / given,
+            Some(w) => w + free / n as f32,
+        })
+        .collect()
+}
+
+fn columns(l: &mut Layout, id: BoxId, s: &Structure) -> Columns {
+    let n = s.ncols;
+    let (edge, gap, edge_v, gap_v) = spacing(l, id, s);
+    if is_fixed(l.styles.style(l.bx(id).style)) {
+        // contents are not measured: the intrinsic widths are the columns' fixed lengths
+        let w = fixed_widths(l, s, gap, 0.0);
+        return Columns { min: w.clone(), max: w, pct: vec![0.0; n], edge, gap, edge_v, gap_v };
+    }
     let mut min = vec![0.0f32; n];
     let mut max = vec![0.0f32; n];
     let mut pct = vec![0.0f32; n];
@@ -236,7 +291,9 @@ pub(crate) fn layout_table(l: &mut Layout, id: BoxId, cb_w: f32, cb_h: Option<f3
     let smin: f32 = cmin.iter().sum();
     let smax: f32 = cmax.iter().sum();
     let mut widths = vec![0.0f32; n];
-    if n > 0 {
+    if is_fixed(&st) {
+        widths = fixed_widths(l, &s, cols.gap, target);
+    } else if n > 0 {
         if target >= smax {
             let extra = target - smax;
             // growth goes to the flexible (non-percentage) columns, in proportion to their content
