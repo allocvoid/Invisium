@@ -20,7 +20,7 @@ fn page(script: &str) -> String {
 const SPIN_WASM: &str = "[0,97,115,109,1,0,0,0,1,4,1,96,0,0,3,2,1,0,7,8,1,4,115,112,105,110,0,0,10,9,1,7,0,3,64,12,0,11,11]";
 
 fn scope(src: &str, stop: StopHandle) -> WorkerScope {
-    let start = WorkerStart { id: 0, url: "https://example.test/w.js".into(), source: src.into(), module: false, name: String::new(), origin: "https://example.test".into() };
+    let start = WorkerStart { id: 0, url: "https://example.test/w.js".into(), source: src.into(), module: false, name: String::new(), origin: "https://example.test".into(), bitmaps: Default::default() };
     WorkerScope::new(start, stop, Box::new(Env(HashMap::new())), join())
 }
 

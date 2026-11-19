@@ -38,7 +38,7 @@ pub struct ParseOpts {
     pub super_call: bool,
 }
 
-pub fn parse_eval(src: &[char], o: ParseOpts) -> PResult<Program> {
+pub fn parse_eval(src: &str, o: ParseOpts) -> PResult<Program> {
     let mut p = Parser::new(src)?;
     p.ctx.new_target_ok = o.new_target;
     p.ctx.allow_super_prop = o.super_prop;
@@ -54,7 +54,7 @@ pub struct Parser<'a> {
     pub lex: Lexer<'a>,
     pub tok: Token,
     pub prev_end: usize,
-    pub lines: LineMap,
+    pub lines: LineMap<'a>,
     pub depth: u32,
     pub ctx: FnCtx,
     pub in_loop: u32,
@@ -64,10 +64,13 @@ pub struct Parser<'a> {
     pub top_await: bool,
     /// Module code: `import.meta` is allowed; the import / export declarations collected.
     pub module: Option<ModuleInfo>,
+    /// Lazy compilation re-reading one function: the records of the functions nested in it
+    /// (their text is skipped) and that function's text range (`parser_lazy.rs`).
+    pub skip: Option<(&'a crate::lazy::LazySet, u32, u32)>,
 }
 
 /// Parses module code (strict, top-level `await` allowed, `import` / `export` declarations).
-pub fn parse_module(src: &[char]) -> PResult<(Program, ModuleInfo)> {
+pub fn parse_module(src: &str) -> PResult<(Program, ModuleInfo)> {
     let mut p = Parser::new(src)?;
     p.module = Some(ModuleInfo::default());
     p.ctx.strict = true;
@@ -89,7 +92,7 @@ pub fn parse_module(src: &[char]) -> PResult<(Program, ModuleInfo)> {
     Ok((Program { body, strict: true }, info))
 }
 
-pub fn parse_program(src: &[char]) -> PResult<Program> {
+pub fn parse_program(src: &str) -> PResult<Program> {
     let mut p = Parser::new(src)?;
     let (body, strict) = p.parse_body_with_directives(true, false)?;
     if p.tok.tok != Tok::Eof {
@@ -99,14 +102,24 @@ pub fn parse_program(src: &[char]) -> PResult<Program> {
 }
 
 impl<'a> Parser<'a> {
-    pub fn new(src: &'a [char]) -> PResult<Self> {
-        let lines = LineMap::new(src);
+    pub fn new(src: &'a str) -> PResult<Self> {
+        Self::with_lines(src, LineMap::new(src), 0)
+    }
+
+    /// A parser that starts reading at byte `from`, which is at 1-based (`line`, `col`) of the
+    /// text; positions are those of the whole text. Only the text up to `to` is mapped.
+    pub fn new_at(src: &'a str, from: usize, to: usize, line: u32, col: u32) -> PResult<Self> {
+        Self::with_lines(src, LineMap::window(src, from, to, line, col), from)
+    }
+
+    fn with_lines(src: &'a str, lines: LineMap<'a>, from: usize) -> PResult<Self> {
         let mut lex = Lexer::new(src);
+        lex.pos = from;
         let first = lex.next_token();
         let mut p = Parser {
             lex,
             tok: Token { tok: Tok::Eof, start: 0, end: 0, nl_before: false, escaped: false, legacy_octal: false },
-            prev_end: 0,
+            prev_end: from,
             lines,
             depth: 0,
             ctx: FnCtx::default(),
@@ -115,12 +128,13 @@ impl<'a> Parser<'a> {
             labels: Vec::new(),
             top_await: false,
             module: None,
+            skip: None,
         };
         p.tok = p.lexed(first)?;
         Ok(p)
     }
 
-    fn lexed(&self, r: LexResult<Token>) -> PResult<Token> {
+    pub(crate) fn lexed(&self, r: LexResult<Token>) -> PResult<Token> {
         r.map_err(|(m, off)| self.error_at(&m, off))
     }
 
@@ -238,6 +252,9 @@ impl<'a> Parser<'a> {
 
     pub fn enter(&mut self) -> PResult<()> {
         self.depth += 1;
+        if self.depth == crate::compile_thread::DEEP_PARSE {
+            crate::compile_thread::mark_deep();
+        }
         if self.depth > MAX_DEPTH {
             return Err(self.error("Maximum nesting depth exceeded"));
         }

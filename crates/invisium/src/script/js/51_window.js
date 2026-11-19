@@ -128,7 +128,14 @@ function cssEscape(value) {
     cancelAnimationFrame: cancelFrame,
     requestIdleCallback: function (cb) { return addTimer(function () { cb({ didTimeout: false, timeRemaining: function () { return 10; } }); }, 1, false, []); },
     cancelIdleCallback: clearTimer,
-    getComputedStyle: function (el) { return new ComputedStyle(el); },
+    getComputedStyle: function (el, pseudo) {
+      if (!(el instanceof Element)) throw new TypeError("Failed to execute 'getComputedStyle' on 'Window': parameter 1 is not of type 'Element'.");
+      var p = pseudo === undefined || pseudo === null ? '' : String(pseudo).toLowerCase(), code = 0;
+      if (p === '::before' || p === ':before') code = 1;
+      else if (p === '::after' || p === ':after') code = 2;
+      else if (p !== '' && !/^::?(marker|placeholder|selection|first-line|first-letter|backdrop|file-selector-button)$/.test(p) && p[0] === ':') code = -1;
+      return new ComputedStyle(el, code);
+    },
     matchMedia: mediaQueryList,
     scrollTo: function (x, y) { var a = scrollArgs(x, y), v = n.viewport(); n.scrollTo(a[0] === undefined ? v[2] : +a[0], a[1] === undefined ? v[3] : +a[1]); },
     scrollBy: function (x, y) { var a = scrollArgs(x, y), v = n.viewport(); n.scrollTo(v[2] + (+a[0] || 0), v[3] + (+a[1] || 0)); },
@@ -176,9 +183,12 @@ function cssEscape(value) {
     HTMLMediaElement: HTMLMediaElement, HTMLVideoElement: HTMLVideoElement, HTMLAudioElement: HTMLAudioElement,
     HTMLTemplateElement: HTMLTemplateElement, HTMLTableElement: HTMLTableElement,
     HTMLTableSectionElement: HTMLTableSectionElement, HTMLTableRowElement: HTMLTableRowElement,
-    HTMLTableCellElement: HTMLTableCellElement, DOMTokenList: DOMTokenList, DOMRect: DOMRect, DOMRectReadOnly: DOMRect,
+    HTMLTableCellElement: HTMLTableCellElement, DOMTokenList: DOMTokenList, DOMRect: DOMRect, DOMRectReadOnly: DOMRectReadOnly,
+    DOMPoint: DOMPoint, DOMPointReadOnly: DOMPointReadOnly, DOMQuad: DOMQuad, DOMRectList: DOMRectList, DOMMatrix: DOMMatrix,
+    DOMMatrixReadOnly: DOMMatrixReadOnly, WebKitCSSMatrix: DOMMatrix, Path2D: Path2D, OffscreenCanvas: OffscreenCanvas,
+    OffscreenCanvasRenderingContext2D: OffscreenCanvasRenderingContext2D,
     CSSStyleDeclaration: CSSStyleDeclaration, CSSStyleSheet: CSSStyleSheet, Storage: Storage, URL: URL,
-    URLSearchParams: URLSearchParams, Range: Range, TreeWalker: TreeWalker, NodeFilter: NodeFilter,
+    URLSearchParams: URLSearchParams, Range: Range, TreeWalker: TreeWalker, NodeIterator: NodeIterator, NodeFilter: NodeFilter,
     MutationObserver: MutationObserver, MutationRecord: MutationRecord, IntersectionObserver: IntersectionObserver, ResizeObserver: ResizeObserver,
     CanvasRenderingContext2D: CanvasRenderingContext2D, WebGLRenderingContext: WebGLRenderingContext,
     WebGL2RenderingContext: WebGL2RenderingContext, ImageData: ImageData, CanvasGradient: CanvasGradient,
@@ -238,6 +248,10 @@ return {
   // an input event raised by the user; returns false if a listener cancelled it
   event: function (target, type, init) {
     if (type === 'click' || type === 'auxclick') init.detail = 1;
+    // an element's scrolling is its own news; the document's reaches the window
+    if ((type === 'scroll' || type === 'scrollend') && target !== null) { init.bubbles = target === document; init.cancelable = false; }
+    // the wheel: `data` carries deltaY; `key` 'passive' when the window already scrolled
+    if (type === 'wheel') { init.deltaY = +init.data || 0; init.cancelable = init.key !== 'passive'; delete init.data; delete init.key; }
     return trusted(target === null ? g : target, type, init);
   },
   // the pointer moved, a button changed, or it left the page (see pointerInput)

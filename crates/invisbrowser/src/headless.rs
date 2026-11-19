@@ -7,7 +7,7 @@
 //! `--settle MS` is how long timers may keep running once the network is quiet (default 1500),
 //! `--js` runs the page's scripts, `--console` prints what they log, `--eval <code>` runs
 //! one more script after the page has loaded (for diagnosing a page; implies nothing else).
-//! `--pointer "x,y d u d2 u w300"` moves and clicks, `--keys "t:text ctrl+shift+left ctrl+c"`
+//! `--pointer "x,y d u d2 u w300 s400"` moves, clicks and turns the wheel, `--keys "t:text ctrl+shift+left ctrl+c"`
 //! then presses keys in the focused field (see `edit_keys.rs`).
 
 use crate::internal::{self, Info, Internal};
@@ -330,7 +330,8 @@ pub fn run(args: &[String]) -> i32 {
         }
     }
     // `--pointer "x,y x,y d x,y u w300"`: move the pointer along these points of the viewport,
-    // with `d`/`u` for the primary button going down and up and `wN` for a pause of N ms.
+    // with `d`/`u` for the primary button going down and up, `wN` for a pause of N ms and `sN`
+    // for the wheel turning N pixels at the pointer.
     // Frames run for 50 ms after every step, as they would while a user moves the mouse.
     if let Some(path) = args.iter().position(|a| a == "--pointer").and_then(|i| args.get(i + 1)) {
         let mut at = (0.0f32, 0.0f32);
@@ -346,6 +347,14 @@ pub fn run(args: &[String]) -> i32 {
                 page.release(at.0, at.1, invisium::page::PointerButton::Primary, false);
             } else if let Some(ms) = step.strip_prefix('w').and_then(|n| n.parse::<u64>().ok()) {
                 pause = ms;
+            } else if let Some(dy) = step.strip_prefix('s').and_then(|n| n.parse::<f32>().ok()) {
+                // `sN`: the wheel turns N pixels at the pointer (negative: up); the scroll
+                // containers under it take what they can and the document the rest
+                let (_, left) = page.wheel_at(at.0, at.1, 0.0, dy);
+                if left != 0.0 {
+                    page.scroll_by(0.0, left);
+                }
+                pause = 400;
             } else if let Some((x, y)) = step.split_once(',') {
                 at = (x.parse().unwrap_or(0.0), y.parse().unwrap_or(0.0));
                 page.mouse_move(at.0, at.1);
@@ -363,6 +372,9 @@ pub fn run(args: &[String]) -> i32 {
         });
         console.extend(page.take_console());
         page.update(&mut fonts.borrow_mut());
+        if let Some(c) = &clip {
+            eprintln!("headless clipboard: {c:?}");
+        }
     }
     // the workers stop now; their threads get a moment to end before the process does
     let counts = live.finish();
@@ -465,6 +477,21 @@ pub fn run(args: &[String]) -> i32 {
                 gl.programs,
                 gl.pipelines
             );
+        }
+        let (full, inc, full_ms, inc_ms) = invisium::style::pass_stats();
+        eprintln!(
+            "style passes: {full} full ({:.2} ms each), {inc} incremental ({:.3} ms each){}",
+            full_ms / full.max(1) as f64,
+            inc_ms / inc.max(1) as f64,
+            if invisium::style::check_enabled() { ", each compared with a full pass (INVIS_STYLE_CHECK)" } else { "" }
+        );
+        let w = invisium::style::full_pass_reasons();
+        eprintln!(
+            "full style passes because: {} new or changed stylesheets / media, {} other document state, {} too many changes, {} unfollowable selector, {} change reaching everything, {} root font size",
+            w[0], w[1], w[2], w[3], w[4], w[5]
+        );
+        if w[3] > 0 {
+            eprintln!("unfollowable selector: {}", invisium::style::unfollowable_selector());
         }
         // what one fully invalidated frame costs
         let mut best = [f32::MAX; 3];

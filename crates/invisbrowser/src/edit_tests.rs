@@ -163,3 +163,71 @@ fn the_window_bounds_what_a_page_copies() {
     crate::edit_keys::cut_to(&mut s, 4);
     assert_eq!(s, "ab");
 }
+
+/// A tab whose page has text and no focused field, laid out.
+fn text_tab(b: &mut Browser) -> usize {
+    let idx = b.new_tab("invis://newtab");
+    b.active = idx;
+    let nav = b.next_nav;
+    b.next_nav += 1;
+    b.tabs[idx].nav = nav;
+    let html = "<p>First line</p><p>Second <b>bold</b></p><input id=p type=password value=secret>".to_string();
+    b.install(idx, nav, "https://example.test/text".into(), html, false, false);
+    b.frame_active();
+    idx
+}
+
+#[test]
+fn page_text_is_selected_and_copied_through_the_window() {
+    let mut b = browser();
+    let idx = text_tab(&mut b);
+    assert!(!b.tabs[idx].state.text_focus && !b.tabs[idx].state.selection);
+    key(&mut b, idx, EditKey::SelectAll, true, false);
+    assert!(b.tabs[idx].state.selection, "the window hears there is a selection");
+    key(&mut b, idx, EditKey::Copy, true, false);
+    // the password field's value is never part of it
+    assert_eq!(b.copied.take().as_deref(), Some("First line\n\nSecond bold"));
+    // Escape takes the selection away
+    b.to_page(idx, ToPage::Key(crate::msg::PageKey::Escape));
+    assert!(!b.tabs[idx].state.selection);
+    key(&mut b, idx, EditKey::Copy, true, false);
+    assert_eq!(b.copied, None);
+}
+
+#[test]
+fn selection_keys_reach_a_page_without_a_field() {
+    let named = |n| WKey::Named(n);
+    let ch = |c: &str| WKey::Character(c.into());
+    let sel = |k: &WKey, ctrl, shift, has| page_edit_for(k, ctrl, shift, false).and_then(|e| crate::edit_keys::selection_edit(e, has));
+    assert_eq!(sel(&ch("a"), true, false, false), Some(PageEdit::Key { key: EditKey::SelectAll, ctrl: false, shift: false }));
+    assert_eq!(sel(&ch("c"), true, false, false), Some(PageEdit::Key { key: EditKey::Copy, ctrl: false, shift: false }));
+    assert_eq!(sel(&named(NamedKey::Insert), true, false, true), Some(PageEdit::Key { key: EditKey::Copy, ctrl: false, shift: false }));
+    // Shift with a movement key only while there is a selection; plain keys scroll
+    assert_eq!(sel(&named(NamedKey::ArrowRight), false, true, true), Some(PageEdit::Key { key: EditKey::Right, ctrl: false, shift: true }));
+    assert_eq!(sel(&named(NamedKey::ArrowRight), false, true, false), None);
+    assert_eq!(sel(&named(NamedKey::ArrowDown), false, false, true), None);
+    // nothing that edits or pastes
+    assert_eq!(sel(&ch("v"), true, false, true), None);
+    assert_eq!(sel(&ch("x"), true, false, true), None);
+    assert_eq!(sel(&named(NamedKey::Backspace), false, false, true), None);
+}
+
+#[test]
+fn a_page_copy_from_a_background_tab_or_without_input_is_dropped() {
+    let mut b = browser();
+    let back = text_tab(&mut b);
+    key(&mut b, back, EditKey::SelectAll, true, false);
+    let front = text_tab(&mut b);
+    assert_eq!(b.active, front);
+    b.copied = None;
+    // the copy key reaches the background tab (a stale message): its text stays there
+    key(&mut b, back, EditKey::Copy, true, false);
+    assert_eq!(b.copied, None);
+    // the front tab copies only as the answer to the user's key
+    key(&mut b, front, EditKey::SelectAll, true, false);
+    b.tabs[front].gesture = None;
+    b.from_page(front, FromPage::Copy("made up".into()));
+    assert_eq!(b.copied, None);
+    key(&mut b, front, EditKey::Copy, true, false);
+    assert_eq!(b.copied.as_deref(), Some("First line\n\nSecond bold"));
+}

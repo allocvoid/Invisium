@@ -34,12 +34,14 @@ fn long(rt: &mut Runtime, v: Value) -> i64 {
 /// Largest side of a bitmap (a script-given size is refused above it before anything is
 /// multiplied).
 const MAX_SIDE: i64 = 65_536;
+/// Most pixel bytes one `bitmapDecode` makes (its scanlines may hold about as much again).
+const MAX_DECODE_BYTES: usize = 128 << 20;
 
 /// The part `(x, y, w, h)` of a picture (`w`, `h` > 0); what lies outside it is transparent.
 /// `None` if a size does not fit or `src` is shorter than `sw` x `sh` (all arithmetic checked).
 fn crop(src: &[u8], sw: u32, sh: u32, x: i64, y: i64, w: u32, h: u32) -> Option<Vec<u8>> {
     let len = (w as usize).checked_mul(h as usize)?.checked_mul(4)?;
-    if (src.len() as u64) < sw as u64 * sh as u64 * 4 {
+    if (src.len() as u64) < super::px_bytes(sw, sh) {
         return None;
     }
     let mut out = vec![0u8; len];
@@ -67,8 +69,26 @@ fn n_bitmap_create(rt: &mut Runtime, cx: &Cx, args: &[Value]) -> NRes {
         A::Pixels(p) => p.at_natural_size(),
         A::NotReady => return Err(dom_error(rt, cx, "InvalidStateError", "The source image has not been decoded yet.")),
         A::Broken(m) => return Err(dom_error(rt, cx, "InvalidStateError", m)),
-        _ => return Err(super::super::natives::err(rt, "TypeError", "The provided value is not of type '(Blob or HTMLCanvasElement or HTMLImageElement or ImageBitmap or ImageData)'.")),
+        _ => return Err(super::super::natives::err(rt, "TypeError", "The provided value is not of type '(Blob or HTMLCanvasElement or HTMLImageElement or ImageBitmap or ImageData or OffscreenCanvas)'.")),
     };
+    finish(rt, cx, px, args)
+}
+
+/// `bitmapDecode(bytes, cropped, sx, sy, sw, sh)` → as `bitmapCreate`, for the bytes of a Blob
+/// decoded here (where there is no document to load a picture with: a worker). PNG only;
+/// anything else, damaged, or over the bitmap budget throws `InvalidStateError`.
+fn n_bitmap_decode(rt: &mut Runtime, cx: &Cx, args: &[Value]) -> NRes {
+    let bytes = rt.buffer_bytes(arg(args, 0)).unwrap_or_default();
+    // what the tab's bitmaps still have room for, and never more than one decode may make
+    let room = cx.st.borrow().page.img.bitmap_room().min(MAX_DECODE_BYTES);
+    let Some((w, h, px)) = super::png_decode::decode(&bytes, room as u64) else {
+        return Err(dom_error(rt, cx, "InvalidStateError", "The source image could not be decoded."));
+    };
+    finish(rt, cx, Px { w, h, buf: PxBuf::Own(px), clean: true, natural: None }, args)
+}
+
+/// The bitmap of `px` (or of the part `args[2..6]` when `args[1]` is true).
+fn finish(rt: &mut Runtime, cx: &Cx, px: Px, args: &[Value]) -> NRes {
     let (mut x, mut y, mut w, mut h) = (0i64, 0i64, px.w as i64, px.h as i64);
     if rt.to_boolean(arg(args, 1)) {
         x = long(rt, arg(args, 2));
@@ -91,7 +111,7 @@ fn n_bitmap_create(rt: &mut Runtime, cx: &Cx, args: &[Value]) -> NRes {
         return Err(dom_error(rt, cx, "InvalidStateError", "The source image width or height is 0."));
     }
     // a side over the limit (a script may ask for 2^31) is refused before any size is multiplied
-    let fits = w <= MAX_SIDE && h <= MAX_SIDE && (w as u64 * h as u64 * 4) <= crate::page::images::BITMAP_BUDGET as u64;
+    let fits = w <= MAX_SIDE && h <= MAX_SIDE && super::px_bytes(w as u32, h as u32) <= crate::page::images::BITMAP_BUDGET as u64;
     if !fits {
         return Err(dom_error(rt, cx, "InvalidStateError", "The ImageBitmap could not be allocated."));
     }
@@ -123,8 +143,20 @@ fn n_bitmap_close(rt: &mut Runtime, cx: &Cx, args: &[Value]) -> NRes {
     Ok(Value::Undefined)
 }
 
+/// `bitmapClean(id)`: is the live bitmap `id` origin-clean (false for one that is not live)?
+fn n_bitmap_clean(rt: &mut Runtime, cx: &Cx, args: &[Value]) -> NRes {
+    let id = rt.to_number(arg(args, 0));
+    let live = (id.fract() == 0.0 && id >= 1.0 && id <= u32::MAX as f64).then(|| cx.st.borrow().page.img.bitmap(id as u32)).flatten();
+    Ok(Value::Bool(live.is_some_and(|p| p.clean)))
+}
+
 pub(super) fn install(rt: &mut Runtime, n: Value, cx: &Rc<Cx>) {
-    let table: &[(&str, u32, Native)] = &[("bitmapCreate", 6, n_bitmap_create), ("bitmapClose", 1, n_bitmap_close)];
+    let table: &[(&str, u32, Native)] = &[
+        ("bitmapCreate", 6, n_bitmap_create),
+        ("bitmapClose", 1, n_bitmap_close),
+        ("bitmapDecode", 6, n_bitmap_decode),
+        ("bitmapClean", 1, n_bitmap_clean),
+    ];
     for &(name, arity, f) in table {
         def(rt, n, cx, name, arity, f);
     }

@@ -56,8 +56,8 @@ pub(crate) struct TabShare {
     pub decodes: Rc<Cell<usize>>,
     /// Decoded pixels kept for `drawImage`.
     pub pixels: Rc<Cell<usize>>,
-    /// Pixels held by `ImageBitmap`s.
-    pub bitmaps: Rc<Cell<usize>>,
+    /// Pixels held by `ImageBitmap`s (also by the tab's workers, on their threads).
+    pub bitmaps: crate::worker::BitmapShare,
     /// Frame documents installed.
     pub frames: Rc<Cell<usize>>,
     /// The `blob:` loads answered in the current pump of the top document (every document

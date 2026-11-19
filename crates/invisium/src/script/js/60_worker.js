@@ -15,34 +15,8 @@ class WorkerNavigator {}
 class WorkerGlobalScope extends EventTarget {}
 class DedicatedWorkerGlobalScope extends WorkerGlobalScope {}
 
-// Pixels as a page's ImageData has them (the same constructor forms and checks; there is no
-// canvas here to draw them on).
-class ImageData {
-  constructor(a, b, c, settings) {
-    var data, width, height;
-    if (arguments.length < 2) throw new TypeError("Failed to construct 'ImageData': 2 arguments required, but only " + arguments.length + ' present.');
-    if (typeof a === 'number' || !(a instanceof Uint8ClampedArray)) {
-      if (typeof a === 'object' && a !== null) throw new TypeError("Failed to construct 'ImageData': parameter 1 is not of type 'Uint8ClampedArray'");
-      width = a >>> 0; height = b >>> 0;
-      if (!width || !height) throw new DOMException('The source width or height is zero.', 'IndexSizeError');
-      if (width * height * 4 > 0x7fffffff) throw new RangeError('The requested image size exceeds the supported range.');
-      data = new Uint8ClampedArray(width * height * 4);
-    } else {
-      data = a; width = b >>> 0;
-      if (!data.length) throw new DOMException('The input data has zero elements.', 'InvalidStateError');
-      if (data.length % 4) throw new DOMException('The input data length is not a multiple of 4.', 'InvalidStateError');
-      if (!width) throw new DOMException('The source width is zero or not a number.', 'IndexSizeError');
-      if ((data.length / 4) % width) throw new DOMException('The input data length is not a multiple of (4 * width).', 'IndexSizeError');
-      height = c === undefined ? data.length / 4 / width : c >>> 0;
-      if (height * width * 4 !== data.length) throw new DOMException('The input data length is not equal to (4 * width * height).', 'IndexSizeError');
-    }
-    var space = settings && settings.colorSpace === 'display-p3' ? 'display-p3' : 'srgb';
-    Object.defineProperty(this, 'data', { value: data, enumerable: true });
-    Object.defineProperty(this, 'width', { value: width, enumerable: true });
-    Object.defineProperty(this, 'height', { value: height, enumerable: true });
-    Object.defineProperty(this, 'colorSpace', { value: space, enumerable: true });
-  }
-}
+// (ImageData, ImageBitmap, OffscreenCanvas, Path2D and the geometry interfaces: 49_canvas.js,
+// 49_offscreen.js and 49_geometry.js, shared with the page)
 
 var WORKER_INFO = n.workerInfo();   // [name, origin, module]
 
@@ -188,8 +162,13 @@ function importScripts() {
     WorkerLocation: WorkerLocation, WorkerNavigator: WorkerNavigator, ImageData: ImageData,
     IDBFactory: IDBFactory, IDBRequest: IDBRequest, IDBOpenDBRequest: IDBOpenDBRequest, IDBDatabase: IDBDatabase,
     IDBObjectStore: IDBObjectStore, IDBIndex: IDBIndex, IDBCursor: IDBCursor, IDBCursorWithValue: IDBCursorWithValue,
-    IDBTransaction: IDBTransaction, IDBKeyRange: IDBKeyRange, IDBVersionChangeEvent: IDBVersionChangeEvent
+    IDBTransaction: IDBTransaction, IDBKeyRange: IDBKeyRange, IDBVersionChangeEvent: IDBVersionChangeEvent,
+    ImageBitmap: ImageBitmap, OffscreenCanvas: OffscreenCanvas, OffscreenCanvasRenderingContext2D: OffscreenCanvasRenderingContext2D,
+    Path2D: Path2D, CanvasGradient: CanvasGradient, CanvasPattern: CanvasPattern, DOMMatrix: DOMMatrix,
+    DOMMatrixReadOnly: DOMMatrixReadOnly, DOMPoint: DOMPoint, DOMPointReadOnly: DOMPointReadOnly, DOMRect: DOMRect,
+    DOMRectReadOnly: DOMRectReadOnly, DOMQuad: DOMQuad
   };
+  globals.createImageBitmap = createImageBitmap;
   if (HAS_BYTES) { classes.TextEncoder = TextEncoder; classes.TextDecoder = TextDecoder; }
   var tag = function (name, C) {
     if (typeof C !== 'function' || !C.prototype || Object.prototype.hasOwnProperty.call(C.prototype, Symbol.toStringTag)) return;

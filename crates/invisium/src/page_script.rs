@@ -377,7 +377,17 @@ impl Page {
         self.dirty_paint |= fx.dirty_paint;
         let mut sheets = fx.sheets_changed;
         let mut title = false;
+        // a root inside the subtree of one walked already was walked with it (the tree is the
+        // same for all of them now): one walk each, not one per insertion (a script that nests
+        // N elements one inside the other would cost N^2 here)
+        let mut walked: std::collections::HashSet<NodeId> = std::collections::HashSet::new();
         for root in fx.inserted {
+            if walked.contains(&root) {
+                if !self.images.is_empty() {
+                    self.svg_changed(root);
+                }
+                continue;
+            }
             if !self.doc.is_connected(root) {
                 continue;
             }
@@ -385,6 +395,7 @@ impl Page {
                 self.svg_changed(root);
             }
             let nodes: Vec<NodeId> = std::iter::once(root).chain(self.doc.descendants(root)).collect();
+            walked.extend(nodes.iter().copied());
             for n in nodes {
                 match self.doc.tag(n) {
                     a::STYLE | a::LINK => sheets = true,

@@ -2,14 +2,14 @@
 //! against such a snapshot (the code runs as an arrow-like function in the caller's
 //! environment chain).
 
-use crate::analyze::{analyze, var_names};
+use crate::analyze::{analyze_tree, var_names};
 use crate::ast::*;
 use crate::bytecode::*;
 use crate::compiler::*;
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::sync::Arc;
 
-fn kind_code(k: BKind) -> u8 {
+pub(crate) fn kind_code(k: BKind) -> u8 {
     match k {
         BKind::Var => 0,
         BKind::Let => 1,
@@ -18,7 +18,7 @@ fn kind_code(k: BKind) -> u8 {
     }
 }
 
-fn code_kind(c: u8) -> BKind {
+pub(crate) fn code_kind(c: u8) -> BKind {
     match c {
         0 => BKind::Var,
         1 => BKind::Let,
@@ -28,12 +28,14 @@ fn code_kind(c: u8) -> BKind {
 }
 
 /// Compiles eval code that runs at the call site described by `scope`.
-pub fn compile_eval(prog: &Program, source: Arc<[char]>, script: &str, scope: &EvalScope) -> CResult<CompiledScript> {
-    let mut c = Compiler { fns: Vec::new(), names: Vec::new(), name_map: HashMap::new(), source, script: script.into(), depth: 0, dyn_count: 0, dynamic: true };
+pub fn compile_eval(prog: &Program, source: Arc<str>, script: &str, scope: &EvalScope) -> CResult<CompiledScript> {
+    let mut c = Compiler { fns: Vec::new(), names: Vec::new(), name_map: HashMap::new(), source, script: script.into(), depth: 0, dyn_count: 0, dynamic: true, refs_memo: Default::default(), source_charge: 0, lazy: Default::default() };
+    c.source_charge = crate::source_charge(&c.source);
     for info in &scope.fns {
         c.push_stub(info);
     }
     let top = c.compile_eval_code(prog)?;
+    c.freeze_lazy();
     Ok(CompiledScript { names: c.names, top })
 }
 
@@ -53,7 +55,7 @@ impl Compiler {
                     .iter()
                     .map(|s| ScopeInfo {
                         bindings: s
-                            .bindings
+                            .all_bindings()
                             .iter()
                             .filter_map(|b| match b.loc {
                                 Loc::Env(slot) => Some((b.name.clone(), slot, kind_code(b.kind))),
@@ -77,14 +79,14 @@ impl Compiler {
     }
 
     /// Rebuilds an enclosing function's compile-time state from a snapshot (name resolution only).
-    fn push_stub(&mut self, info: &FnInfo) {
-        self.new_fn(info.kind, info.strict, HashSet::new(), info.is_script);
+    pub(crate) fn push_stub(&mut self, info: &FnInfo) {
+        self.new_fn(info.kind, info.strict, Default::default(), info.is_script);
         let f = self.f();
         f.capture_all = true;
         f.is_eval = info.is_eval;
         for s in &info.scopes {
             let bindings = s.bindings.iter().map(|(n, slot, k)| Binding { name: n.clone(), loc: Loc::Env(*slot), kind: code_kind(*k) }).collect();
-            f.scopes.push(Scope { bindings, env: s.env, env_slots: 0, obj_slot: s.obj_slot, is_with: s.is_with });
+            f.scopes.push(Scope { bindings, env: s.env, env_slots: 0, obj_slot: s.obj_slot, is_with: s.is_with, ..Default::default() });
         }
         self.dyn_count += info.scopes.iter().filter(|s| s.obj_slot.is_some()).count() as u32;
     }
@@ -97,7 +99,7 @@ impl Compiler {
         let mut target = None;
         'outer: for f in self.fns.iter().rev() {
             for s in f.scopes.iter().rev() {
-                if s.bindings.iter().any(|b| b.name == name) {
+                if s.has(name) {
                     return;
                 }
                 if let (Some(slot), false, false) = (s.obj_slot, s.is_with, f.is_eval) {
@@ -123,7 +125,8 @@ impl Compiler {
     }
 
     fn compile_eval_code(&mut self, prog: &Program) -> CResult<Arc<FuncCode>> {
-        let refs = analyze(&[], None, &prog.body);
+        let (refs, memo) = analyze_tree(&[], None, &prog.body);
+        self.refs_memo = memo;
         let strict = prog.strict;
         self.new_fn(FuncKind::Arrow, strict, refs.inner, false);
         self.f().capture_all = refs.has_eval;

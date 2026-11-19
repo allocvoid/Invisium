@@ -158,6 +158,22 @@ fn search(rt: &mut Runtime, this: Value, a: &[Value], mode: u8) -> JsResult<Valu
     let start = if from < 0.0 { (nf + from).max(0.0) } else { from } as u64;
     for i in start..n {
         tick(rt, i)?;
+        // an element stored in a plain array is compared in place (a hole, or any other kind
+        // of object, takes the general path below: the prototype chain may supply it)
+        if let Value::Object(oid) = o {
+            let stored = match &rt.obj(oid).kind {
+                ObjKind::Array(items) => items.get(i as usize).copied().flatten(),
+                _ => None,
+            };
+            if let Some(v) = stored {
+                let hit = if mode == 2 { rt.same_value_zero(v, target) } else { rt.strict_equals(v, target) };
+                if hit {
+                    return Ok(if mode == 2 { Value::Bool(true) } else { Value::Number(i as f64) });
+                }
+                rt.drain_pending_steps()?;
+                continue;
+            }
+        }
         if mode == 2 {
             let v = rt.get_idx(o, i)?;
             if rt.same_value_zero(v, target) {

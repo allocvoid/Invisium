@@ -4,6 +4,11 @@
 use crate::atom::{a, Atom};
 
 pub mod shadow;
+pub mod live;
+pub mod template;
+pub mod names;
+pub mod changes;
+pub use changes::ChangeLog;
 
 pub type NodeId = u32;
 pub const NO_NODE: NodeId = u32::MAX;
@@ -13,8 +18,17 @@ pub struct Attr {
     pub value: Box<str>,
 }
 
+/// Element namespaces (`Element::ns`). Tags and attribute names are stored lower-case in every
+/// namespace; `html/foreign.rs` gives SVG and MathML names their standard spelling on output.
+pub const NS_HTML: u8 = 0;
+pub const NS_SVG: u8 = 1;
+pub const NS_MATHML: u8 = 2;
+/// No namespace or one the engine does not know (`createElementNS`): inert (`dom/names.rs`).
+pub const NS_OTHER: u8 = 3;
+
 pub struct Element {
     pub tag: Atom,
+    pub ns: u8,
     pub id: Atom,
     pub classes: Vec<Atom>,
     pub attrs: Vec<Attr>,
@@ -57,7 +71,7 @@ pub enum NodeData {
     Doctype,
     Element(Box<Element>),
     Text(String),
-    /// Only created by scripts (the parser drops comments); never styled or laid out.
+    /// `<!-- -->` from the parser or `createComment`; never styled, laid out or painted.
     Comment(String),
 }
 
@@ -78,6 +92,14 @@ pub struct Document {
     pub shadow: shadow::ShadowData,
     /// The top layer: modal dialogs in the order they were shown (the last one is on top).
     pub top_layer: Vec<NodeId>,
+    /// Live ranges and the tree's change count (`dom/live.rs`).
+    pub live: live::Live,
+    /// `<template>` content fragments (`dom/template.rs`).
+    pub templates: template::Templates,
+    /// Names of script-made elements the tag atom cannot carry (`dom/names.rs`).
+    pub names: names::ElementNames,
+    /// Changes since the last style pass (`dom/changes.rs`).
+    pub changes: ChangeLog,
 }
 
 pub const DOCUMENT_NODE: NodeId = 0;
@@ -93,7 +115,7 @@ impl Default for Document {
 
 impl Document {
     pub fn new() -> Document {
-        let mut d = Document { nodes: Vec::with_capacity(256), quirks: true, shadow: shadow::ShadowData::default(), top_layer: Vec::new() };
+        let mut d = Document { nodes: Vec::with_capacity(256), quirks: true, shadow: shadow::ShadowData::default(), top_layer: Vec::new(), live: live::Live::default(), templates: Default::default(), names: Default::default(), changes: ChangeLog::everything() };
         d.push(NodeData::Document);
         d
     }
@@ -112,7 +134,7 @@ impl Document {
     }
 
     pub fn create_element(&mut self, tag: Atom, attrs: Vec<(Atom, String)>) -> NodeId {
-        let mut el = Element { tag, id: Atom::NONE, classes: Vec::new(), attrs: Vec::with_capacity(attrs.len()) };
+        let mut el = Element { tag, ns: NS_HTML, id: Atom::NONE, classes: Vec::new(), attrs: Vec::with_capacity(attrs.len()) };
         for (name, value) in attrs {
             if el.has_attr(name) {
                 continue; // first occurrence wins, per the HTML parser spec
@@ -149,6 +171,15 @@ impl Document {
 
     /// Replace the character data of a text or comment node. Returns false for other nodes.
     pub fn set_char_data(&mut self, id: NodeId, text: &str) -> bool {
+        if self.live.count() > 0 {
+            if let NodeData::Text(t) | NodeData::Comment(t) = &self.nodes[id as usize].data {
+                let old = t.clone();
+                self.live_replacing(id, &old, text);
+            }
+        }
+        if let NodeData::Text(_) = self.nodes[id as usize].data {
+            self.changes.note_children(self.nodes[id as usize].parent);
+        }
         match &mut self.nodes[id as usize].data {
             NodeData::Text(t) | NodeData::Comment(t) => {
                 t.clear();
@@ -188,8 +219,14 @@ impl Document {
     /// Detach every child of `parent`.
     pub fn remove_children(&mut self, parent: NodeId) {
         self.shadow_changed();
+        self.live.tree_gen += 1;
+        self.live_emptying(parent);
         let mut c = self.nodes[parent as usize].first_child;
+        if c != NO_NODE {
+            self.changes.note_children(parent);
+        }
         while c != NO_NODE {
+            self.changes.note_removed(c);
             let next = self.nodes[c as usize].next;
             let n = &mut self.nodes[c as usize];
             n.parent = NO_NODE;
@@ -211,24 +248,36 @@ impl Document {
             NodeData::Comment(t) => NodeData::Comment(t.clone()),
             NodeData::Element(e) => NodeData::Element(Box::new(Element {
                 tag: e.tag,
+                ns: e.ns,
                 id: e.id,
                 classes: e.classes.clone(),
                 attrs: e.attrs.iter().map(|x| Attr { name: x.name, value: x.value.clone() }).collect(),
             })),
         };
-        self.push(data)
+        let n = self.push(data);
+        if let Some(e) = self.names.map.get(&id) {
+            let copy = names::ElName { uri: e.uri.clone(), prefix: e.prefix.clone(), local: e.local.clone() };
+            self.names.map.insert(n, copy);
+        }
+        n
     }
 
-    /// Deep copy of a subtree within this document, detached. Iterative: depth is page-controlled.
+    /// Deep copy of a subtree within this document, detached; templates get copies of their
+    /// contents. Iterative: depth is page-controlled.
     pub fn clone_subtree(&mut self, root: NodeId) -> NodeId {
         let new_root = self.clone_node(root);
         let mut stack: Vec<(NodeId, NodeId)> = vec![(root, new_root)];
         while let Some((src, dst)) = stack.pop() {
+            let content = self.template_content(src);
+            if content != NO_NODE {
+                let to = self.ensure_template_content(dst);
+                stack.push((content, to));
+            }
             let mut c = self.nodes[src as usize].first_child;
             while c != NO_NODE {
                 let copy = self.clone_node(c);
                 self.append_child(dst, copy);
-                if self.nodes[c as usize].first_child != NO_NODE {
+                if self.nodes[c as usize].first_child != NO_NODE || self.template_content(c) != NO_NODE {
                     stack.push((c, copy));
                 }
                 c = self.nodes[c as usize].next;
@@ -243,7 +292,12 @@ impl Document {
             match &from.nodes[id as usize].data {
                 NodeData::Text(t) => to.create_text(t.clone()),
                 NodeData::Comment(t) => to.create_comment(t.clone()),
-                NodeData::Element(e) => to.create_element(e.tag, e.attrs.iter().map(|x| (x.name, x.value.to_string())).collect()),
+                NodeData::Element(e) => {
+                    let n = to.create_element(e.tag, e.attrs.iter().map(|x| (x.name, x.value.to_string())).collect());
+                    to.set_ns(n, e.ns);
+                    to.copy_name(from, id, n);
+                    n
+                }
                 NodeData::Doctype => to.create_doctype(),
                 NodeData::Document => to.create_text(String::new()),
             }
@@ -251,11 +305,16 @@ impl Document {
         let new_root = copy_one(self, from, root);
         let mut stack: Vec<(NodeId, NodeId)> = vec![(root, new_root)];
         while let Some((src, dst)) = stack.pop() {
+            let content = from.template_content(src);
+            if content != NO_NODE {
+                let to = self.ensure_template_content(dst);
+                stack.push((content, to));
+            }
             let mut c = from.nodes[src as usize].first_child;
             while c != NO_NODE {
                 let copy = copy_one(self, from, c);
                 self.append_child(dst, copy);
-                if from.nodes[c as usize].first_child != NO_NODE {
+                if from.nodes[c as usize].first_child != NO_NODE || from.template_content(c) != NO_NODE {
                     stack.push((c, copy));
                 }
                 c = from.nodes[c as usize].next;
@@ -281,6 +340,7 @@ impl Document {
     pub fn element_mut(&mut self, id: NodeId) -> Option<&mut Element> {
         // (a `slot` or `name` attribute may change: cached slotting goes)
         self.shadow_changed();
+        self.note_attrs(id);
         match &mut self.nodes[id as usize].data {
             NodeData::Element(e) => Some(e),
             _ => None,
@@ -292,6 +352,18 @@ impl Document {
         match &self.nodes[id as usize].data {
             NodeData::Element(e) => e.tag,
             _ => Atom::NONE,
+        }
+    }
+
+    /// An element's namespace (`NS_HTML` for anything else).
+    #[inline]
+    pub fn ns(&self, id: NodeId) -> u8 {
+        self.element(id).map_or(NS_HTML, |e| e.ns)
+    }
+
+    pub fn set_ns(&mut self, id: NodeId, ns: u8) {
+        if let Some(e) = self.element_mut(id) {
+            e.ns = ns;
         }
     }
 
@@ -325,6 +397,10 @@ impl Document {
             return;
         }
         self.shadow_changed();
+        self.live.tree_gen += 1;
+        self.live_removing(id);
+        self.changes.note_children(parent);
+        self.changes.note_removed(id);
         if prev != NO_NODE {
             self.nodes[prev as usize].next = next;
         } else {
@@ -344,6 +420,9 @@ impl Document {
     pub fn append_child(&mut self, parent: NodeId, child: NodeId) {
         self.detach(child);
         self.shadow_changed();
+        self.live.tree_gen += 1;
+        self.changes.note_children(parent);
+        self.changes.note_inserted(child);
         let last = self.nodes[parent as usize].last_child;
         {
             let c = &mut self.nodes[child as usize];
@@ -366,6 +445,8 @@ impl Document {
         }
         self.detach(child);
         self.shadow_changed();
+        self.changes.note_children(parent);
+        self.changes.note_inserted(child);
         let prev = self.nodes[before as usize].prev;
         {
             let c = &mut self.nodes[child as usize];
@@ -379,6 +460,8 @@ impl Document {
         } else {
             self.nodes[parent as usize].first_child = child;
         }
+        self.live.tree_gen += 1;
+        self.live_inserted(child);
     }
 
     /// Append text to `parent`, merging with a trailing text node when possible.
@@ -387,6 +470,7 @@ impl Document {
         if last != NO_NODE {
             if let NodeData::Text(t) = &mut self.nodes[last as usize].data {
                 t.push_str(text);
+                self.changes.note_children(parent);
                 return;
             }
         }
@@ -526,7 +610,7 @@ impl Document {
         self.nodes.shrink_to_fit();
         for n in &mut self.nodes {
             match &mut n.data {
-                NodeData::Text(t) => t.shrink_to_fit(),
+                NodeData::Text(t) | NodeData::Comment(t) => t.shrink_to_fit(),
                 NodeData::Element(e) => {
                     e.attrs.shrink_to_fit();
                     e.classes.shrink_to_fit();

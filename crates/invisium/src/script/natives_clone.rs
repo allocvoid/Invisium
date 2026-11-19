@@ -34,6 +34,10 @@ const TAG_MODULE: u32 = 2;
 const TAG_PORT: u32 = 3;
 /// The mark an ImageData leaves beside its pixels (width, height, colour space).
 const TAG_IMAGEDATA: u32 = 4;
+/// An ImageBitmap: width, height, origin-clean, pixels (straight-alpha RGBA8).
+const TAG_BITMAP: u32 = 5;
+/// An OffscreenCanvas transferred before it had a context: its width and height.
+const TAG_OFFSCREEN: u32 = 6;
 /// Stand-ins of all clones open at once.
 const MAX_ITEMS: usize = 100_000;
 /// Clones open at once (nested by getters that post).
@@ -55,6 +59,9 @@ pub(crate) enum CloneItem {
     Module(Arc<invisium_wasm::Module>),
     Port(u64),
     ImageData { width: u32, height: u32, space: String },
+    /// An ImageBitmap's pixels (shared with the bitmap until the message is written).
+    Bitmap(Rc<crate::page::images::Pic>),
+    Offscreen { width: f64, height: f64 },
 }
 
 /// One clone script opened.
@@ -260,7 +267,9 @@ pub(crate) fn refusal(rt: &mut Runtime, name: &str, text: &str) -> Value {
 
 /// `cloneItem(tok, kind, ...)`: a stand-in, in clone `tok`, for a Blob (1: bytes, type, name
 /// or null, last modified), a WebAssembly module (2: its number), a MessagePort of the
-/// transfer list (3: its id) or the mark of an ImageData (4: width, height, colour space).
+/// transfer list (3: its id), the mark of an ImageData (4: width, height, colour space), an
+/// ImageBitmap (5: its id; false for one that is not origin-clean, which may not be cloned) or
+/// an OffscreenCanvas being transferred (6: width, height).
 fn n_clone_item(rt: &mut Runtime, cx: &Cx, args: &[Value]) -> NRes {
     let tok = rt.to_number(arg(args, 0)) as u32;
     let kind = rt.to_number(arg(args, 1)) as i32;
@@ -276,6 +285,8 @@ fn n_clone_item(rt: &mut Runtime, cx: &Cx, args: &[Value]) -> NRes {
             }
             Err(_) => 0,
         },
+        // (a bitmap's pixels are counted before anything is copied)
+        5 => bitmap_of(rt, cx, arg(args, 2)).map_or(0, |p| p.px.len()),
         _ => 0,
     };
     if cx.st.borrow().clone.open_bytes().saturating_add(pre) > CLONE_LIMIT {
@@ -323,6 +334,15 @@ fn n_clone_item(rt: &mut Runtime, cx: &Cx, args: &[Value]) -> NRes {
             let space = rt.to_string_lossy(arg(args, 4)).chars().take(32).collect();
             CloneItem::ImageData { width, height, space }
         }
+        5 => match bitmap_of(rt, cx, arg(args, 2)) {
+            Some(p) if !p.clean => return Ok(Value::Bool(false)),
+            Some(p) => CloneItem::Bitmap(p),
+            None => return Err(rt.throw_error("TypeError", "An ImageBitmap is detached and could not be cloned.")),
+        },
+        6 => {
+            let dim = |v: f64| if v.is_finite() && v >= 0.0 { v.min(9_007_199_254_740_991.0).trunc() } else { 0.0 };
+            CloneItem::Offscreen { width: dim(rt.to_number(arg(args, 2))), height: dim(rt.to_number(arg(args, 3))) }
+        }
         _ => {
             let n = rt.to_number(arg(args, 2));
             let m = if n >= 0.0 && n.fract() == 0.0 { cx.wasm.borrow().modules.get(n as usize).cloned() } else { None };
@@ -334,7 +354,8 @@ fn n_clone_item(rt: &mut Runtime, cx: &Cx, args: &[Value]) -> NRes {
     };
     let size = match &item {
         CloneItem::Blob { bytes, mime, file } => bytes.len() + mime.len() + file.as_ref().map_or(0, |f| f.0.len()) + 32,
-        CloneItem::Module(_) | CloneItem::Port(_) | CloneItem::ImageData { .. } => 32,
+        CloneItem::Bitmap(p) => p.px.len() + 32,
+        CloneItem::Module(_) | CloneItem::Port(_) | CloneItem::ImageData { .. } | CloneItem::Offscreen { .. } => 32,
     };
     if cx.st.borrow().clone.open_bytes().saturating_add(size) > CLONE_LIMIT {
         return Err(rt.throw_error("RangeError", &format!("The value is too large to clone (over {CLONE_LIMIT} bytes).")));
@@ -361,6 +382,15 @@ fn n_clone_item(rt: &mut Runtime, cx: &Cx, args: &[Value]) -> NRes {
         Some(c) => Ok(rt.host_object(c, id as u64)),
         None => Ok(Value::Null),
     }
+}
+
+/// The pixels of ImageBitmap id `v`, if it is open.
+fn bitmap_of(rt: &mut Runtime, cx: &Cx, v: Value) -> Option<Rc<crate::page::images::Pic>> {
+    let id = rt.to_number(v);
+    if !(id.fract() == 0.0 && id >= 1.0 && id <= u32::MAX as f64) {
+        return None;
+    }
+    cx.st.borrow().page.img.bitmap(id as u32)
 }
 
 /// `cloneHooks(make)`: the script function that rebuilds Blobs and modules.
@@ -448,6 +478,20 @@ impl CloneHost for Host<'_> {
                 put_str(&mut out, space);
                 return Some((TAG_IMAGEDATA, out));
             }
+            CloneItem::Bitmap(p) => {
+                let mut out = Vec::with_capacity(9 + p.px.len());
+                out.extend_from_slice(&p.w.to_le_bytes());
+                out.extend_from_slice(&p.h.to_le_bytes());
+                out.push(p.clean as u8);
+                out.extend_from_slice(&p.px);
+                return Some((TAG_BITMAP, out));
+            }
+            CloneItem::Offscreen { width, height } => {
+                let mut out = Vec::with_capacity(16);
+                out.extend_from_slice(&width.to_le_bytes());
+                out.extend_from_slice(&height.to_le_bytes());
+                return Some((TAG_OFFSCREEN, out));
+            }
             CloneItem::Module(m) => m.clone(),
         };
         let key = park(module, chan);
@@ -510,6 +554,28 @@ impl CloneHost for Host<'_> {
                 let space = take_str(&mut d).ok_or_else(bad)?;
                 let space = rt.string(&space);
                 vec![Value::Number(4.0), Value::Number(width as f64), Value::Number(height as f64), space]
+            }
+            TAG_BITMAP => {
+                let mut d = data;
+                let bad = || fail("an ImageBitmap in the message is damaged");
+                let w = u32::from_le_bytes(take(&mut d, 4).ok_or_else(bad)?.try_into().map_err(|_| bad())?);
+                let h = u32::from_le_bytes(take(&mut d, 4).ok_or_else(bad)?.try_into().map_err(|_| bad())?);
+                let clean = take(&mut d, 1).ok_or_else(bad)?[0] != 0;
+                if d.len() as u64 != super::natives_canvas::px_bytes(w, h) {
+                    return Err(bad());
+                }
+                let pic = crate::page::images::Pic { w, h, px: d.to_vec(), clean };
+                let id = self.cx.st.borrow_mut().page.img.add_bitmap(pic).ok_or_else(|| fail("the receiver holds too many ImageBitmap pixels"))?;
+                vec![Value::Number(5.0), Value::Number(id as f64), Value::Number(w as f64), Value::Number(h as f64)]
+            }
+            TAG_OFFSCREEN => {
+                let bad = || fail("an OffscreenCanvas in the message is damaged");
+                if data.len() != 16 {
+                    return Err(bad());
+                }
+                let w = f64::from_le_bytes(data[0..8].try_into().map_err(|_| bad())?);
+                let h = f64::from_le_bytes(data[8..16].try_into().map_err(|_| bad())?);
+                vec![Value::Number(6.0), Value::Number(w), Value::Number(h)]
             }
             _ => return Err(fail("the message holds an object of an unknown kind")),
         };

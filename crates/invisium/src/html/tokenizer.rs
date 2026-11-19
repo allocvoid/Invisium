@@ -1,8 +1,9 @@
-//! HTML tokenizer: turns markup into start tags, end tags and decoded text.
-//! Comments are dropped at this level unless scripting is on: nothing in the engine reads them,
-//! but scripts do (frameworks mark hydration boundaries with comments).
+//! HTML tokenizer: turns markup into start tags, end tags, comments and decoded text.
+//! Comments are always tokens (frameworks mark hydration boundaries with them); their states
+//! are in `tok_comment.rs`.
 
 use super::entities;
+use super::tok_comment;
 use crate::atom::{a, Atom};
 
 pub enum Token {
@@ -10,7 +11,6 @@ pub enum Token {
     Start { name: Atom, attrs: Vec<(Atom, String)>, self_closing: bool },
     End { name: Atom },
     Text(String),
-    /// Only produced when scripting is enabled.
     Comment(String),
     Eof,
 }
@@ -32,6 +32,27 @@ pub struct Tokenizer<'a> {
     raw: Raw,
     /// When true `<noscript>` content is raw text (scripting enabled); when false it is markup.
     pub scripting: bool,
+    /// Set by the tree builder while the current node is SVG/MathML: `<![CDATA[` is then a
+    /// CDATA section (text) instead of a bogus comment.
+    pub cdata: bool,
+}
+
+/// Longest tag or attribute name kept: names are interned for the life of the process, so a
+/// hostile page must not intern megabytes. Longer tag names are cut here; longer attribute
+/// names drop the attribute. (No real name comes near.)
+const MAX_NAME: usize = 1024;
+/// Most attributes kept per tag (later ones are dropped).
+const MAX_ATTRS: usize = 256;
+
+fn clip(s: &str) -> &str {
+    if s.len() <= MAX_NAME {
+        return s;
+    }
+    let mut end = MAX_NAME;
+    while !s.is_char_boundary(end) {
+        end -= 1;
+    }
+    &s[..end]
 }
 
 #[inline]
@@ -41,7 +62,7 @@ fn is_ws(c: u8) -> bool {
 
 impl<'a> Tokenizer<'a> {
     pub fn new(src: &'a str, scripting: bool) -> Self {
-        Tokenizer { src, b: src.as_bytes(), pos: 0, raw: Raw::None, scripting }
+        Tokenizer { src, b: src.as_bytes(), pos: 0, raw: Raw::None, scripting, cdata: false }
     }
 
     fn find(&self, from: usize, needle: &[u8]) -> Option<usize> {
@@ -69,7 +90,8 @@ impl<'a> Tokenizer<'a> {
         None
     }
 
-    /// Find `</name` (ASCII case-insensitive) followed by whitespace, `/` or `>`.
+    /// Find `</name` (ASCII case-insensitive) followed by whitespace, `/` or `>` (at the end of
+/// the input it is text, as in the standard's end tag name states).
     fn find_end_tag(&self, from: usize, name: &str) -> Option<usize> {
         let nb = name.as_bytes();
         let mut i = from;
@@ -77,7 +99,7 @@ impl<'a> Tokenizer<'a> {
             let s = p + 2;
             if s + nb.len() <= self.b.len()
                 && self.b[s..s + nb.len()].eq_ignore_ascii_case(nb)
-                && self.b.get(s + nb.len()).map_or(true, |&c| is_ws(c) || c == b'/' || c == b'>')
+                && self.b.get(s + nb.len()).map_or(false, |&c| is_ws(c) || c == b'/' || c == b'>')
             {
                 return Some(p);
             }
@@ -100,7 +122,12 @@ impl<'a> Tokenizer<'a> {
                 Raw::RawText(name) | Raw::RcData(name) => {
                     let rc = matches!(self.raw, Raw::RcData(_));
                     self.raw = Raw::None;
-                    let end = self.find_end_tag(self.pos, name.as_str()).unwrap_or(self.b.len());
+                    let end = if name == a::SCRIPT {
+                        super::tok_script::find_script_end(self.b, self.pos)
+                    } else {
+                        self.find_end_tag(self.pos, name.as_str())
+                    };
+                    let end = end.unwrap_or(self.b.len());
                     if end > self.pos {
                         let s = &self.src[self.pos..end];
                         self.pos = end;
@@ -134,35 +161,28 @@ impl<'a> Tokenizer<'a> {
                     self.pos += 3;
                     continue;
                 }
-                // bogus comment
-                self.pos = self.find(self.pos, b">").map_or(self.b.len(), |p| p + 1);
-                continue;
+                if self.pos + 2 >= self.b.len() {
+                    // `</` at the end of the file is text
+                    self.pos = self.b.len();
+                    return Token::Text("</".to_owned());
+                }
+                // `</ x>`, `</3>`: a bogus comment
+                let (d, end) = tok_comment::bogus(self.src, self.pos + 2);
+                self.pos = end;
+                return Token::Comment(d);
             }
             if next == b'!' {
                 let rest = &self.b[self.pos + 2..];
                 if rest.starts_with(b"--") {
-                    let body = self.pos + 4;
-                    let (end, next) = if self.b[body..].starts_with(b">") {
-                        (body, body + 1)
-                    } else if self.b[body..].starts_with(b"->") {
-                        (body, body + 2)
-                    } else {
-                        match self.find(body, b"-->") {
-                            Some(p) => (p, p + 3),
-                            None => (self.b.len(), self.b.len()),
-                        }
-                    };
-                    self.pos = next;
-                    if self.scripting {
-                        return Token::Comment(self.src[body..end].to_owned());
-                    }
-                    continue;
+                    let (d, end) = tok_comment::comment(self.src, self.pos + 4);
+                    self.pos = end;
+                    return Token::Comment(d);
                 }
                 if rest.len() >= 7 && rest[..7].eq_ignore_ascii_case(b"doctype") {
                     self.pos = self.find(self.pos, b">").map_or(self.b.len(), |p| p + 1);
                     return Token::Doctype;
                 }
-                if rest.starts_with(b"[CDATA[") {
+                if self.cdata && rest.starts_with(b"[CDATA[") {
                     let start = self.pos + 9;
                     let end = self.find(start, b"]]>").unwrap_or(self.b.len());
                     let s = self.src[start..end].to_owned();
@@ -172,12 +192,16 @@ impl<'a> Tokenizer<'a> {
                     }
                     return Token::Text(s);
                 }
-                self.pos = self.find(self.pos, b">").map_or(self.b.len(), |p| p + 1);
-                continue;
+                // `<!x>`, and `<![CDATA[` in HTML content: a bogus comment
+                let (d, end) = tok_comment::bogus(self.src, self.pos + 2);
+                self.pos = end;
+                return Token::Comment(d);
             }
             if next == b'?' {
-                self.pos = self.find(self.pos, b">").map_or(self.b.len(), |p| p + 1);
-                continue;
+                // `<?x>`: a bogus comment whose data keeps the `?`
+                let (d, end) = tok_comment::bogus(self.src, self.pos + 1);
+                self.pos = end;
+                return Token::Comment(d);
             }
             // A lone '<' is text.
             let end = self.b[self.pos + 1..]
@@ -196,7 +220,7 @@ impl<'a> Tokenizer<'a> {
         while self.pos < self.b.len() && !is_ws(self.b[self.pos]) && self.b[self.pos] != b'/' && self.b[self.pos] != b'>' {
             self.pos += 1;
         }
-        let name = Atom::lower(&self.src[start..self.pos]);
+        let name = Atom::lower(clip(&self.src[start..self.pos]));
         let mut attrs: Vec<(Atom, String)> = Vec::new();
         let mut self_closing = false;
 
@@ -258,7 +282,7 @@ impl<'a> Tokenizer<'a> {
                     value = if raw.as_bytes().contains(&b'&') { entities::decode(raw, true) } else { raw.to_owned() };
                 }
             }
-            if !is_end && attrs.len() < 256 {
+            if !is_end && attrs.len() < MAX_ATTRS && aname.len() <= MAX_NAME {
                 attrs.push((Atom::lower(aname), value));
             }
         }
@@ -281,5 +305,15 @@ impl<'a> Tokenizer<'a> {
     /// Cancel raw-text mode (used for `<title>`/`<style>` inside SVG, which are ordinary markup).
     pub fn cancel_raw(&mut self) {
         self.raw = Raw::None;
+    }
+
+    /// The element whose content the tokenizer is reading as raw text or RCDATA right now
+    /// (`Atom::NONE` in the data state).
+    pub fn raw_element(&self) -> Atom {
+        match self.raw {
+            Raw::RawText(n) | Raw::RcData(n) => n,
+            Raw::Plaintext => a::PLAINTEXT,
+            Raw::None => Atom::NONE,
+        }
     }
 }

@@ -84,8 +84,11 @@ fn n_assigned_slot(rt: &mut Runtime, cx: &Cx, args: &[Value]) -> NRes {
 fn n_ce_defined(rt: &mut Runtime, cx: &Cx, args: &[Value]) -> NRes {
     let n = node(rt, cx, arg(args, 0))?;
     let mut st = cx.st.borrow_mut();
-    if st.page.doc.shadow.defined.insert(n) && st.page.doc.is_connected(n) {
-        st.fx.dirty_style = true;
+    if st.page.doc.shadow.defined.insert(n) {
+        st.page.doc.changes.note_state(n);
+        if st.page.doc.is_connected(n) {
+            st.fx.dirty_style = true;
+        }
     }
     Ok(Value::Undefined)
 }

@@ -36,7 +36,7 @@ class Node extends EventTarget {
   get nodeType() { return n.kind(this); }
   get nodeName() {
     switch (n.kind(this)) {
-      case 1: return n.tag(this).toUpperCase();
+      case 1: return n.tagName(this);
       case 3: return '#text';
       case 8: return '#comment';
       case 9: return '#document';
@@ -55,9 +55,12 @@ class Node extends EventTarget {
   get isConnected() { return n.connected(this); }
   get baseURI() { return n.resolve('') || n.url(); }
   get textContent() { return n.text(this); }
-  set textContent(v) { n.setText(this, v === null || v === undefined ? '' : String(v)); }
+  set textContent(v) {
+    var s = v === null || v === undefined ? '' : String(v);
+    if (isCharData(n.kind(this))) charReplace(this, 0, 0xffffffff, s); else n.setText(this, s);
+  }
   get nodeValue() { return isCharData(n.kind(this)) ? n.text(this) : null; }
-  set nodeValue(v) { if (isCharData(n.kind(this))) n.setText(this, v === null ? '' : String(v)); }
+  set nodeValue(v) { if (isCharData(n.kind(this))) charReplace(this, 0, 0xffffffff, v === null ? '' : String(v)); }
   appendChild(c) { n.insert(this, c, null); return c; }
   insertBefore(c, ref) { n.insert(this, c, ref === undefined ? null : ref); return c; }
   removeChild(c) {
@@ -175,20 +178,37 @@ function mixGetters(proto, table) {
   for (var k in table) if (hasOwn(table, k)) getter(proto, k, table[k]);
 }
 
+// The DOM standard's "replace data": `count` code units at `at` become `s`; live ranges move
+// by these numbers (setText's last three arguments), not by comparing the texts.
+function charReplace(node, at, count, s) {
+  var d = n.text(node), len = d.length;
+  at = at >>> 0; count = count >>> 0;
+  if (at > len) throw new DOMException('The offset ' + at + ' is larger than the node\'s length (' + len + ').', 'IndexSizeError');
+  if (count > len - at) count = len - at;
+  n.setText(node, d.slice(0, at) + s + d.slice(at + count), at, count, s.length);
+}
 class CharacterData extends Node {
   get data() { return n.text(this); }
-  set data(v) { n.setText(this, v === null ? '' : String(v)); }
+  set data(v) { charReplace(this, 0, 0xffffffff, v === null ? '' : String(v)); }
   get length() { return n.text(this).length; }
-  appendData(s) { n.setText(this, n.text(this) + String(s)); }
-  insertData(at, s) { var d = n.text(this); n.setText(this, d.slice(0, at) + String(s) + d.slice(at)); }
-  deleteData(at, count) { var d = n.text(this); n.setText(this, d.slice(0, at) + d.slice(at + count)); }
-  replaceData(at, count, s) { var d = n.text(this); n.setText(this, d.slice(0, at) + String(s) + d.slice(at + count)); }
+  appendData(s) { charReplace(this, n.text(this).length, 0, String(s)); }
+  insertData(at, s) { charReplace(this, at, 0, String(s)); }
+  deleteData(at, count) { charReplace(this, at, count, ''); }
+  replaceData(at, count, s) { charReplace(this, at, count, String(s)); }
   substringData(at, count) { return n.text(this).substr(at, count); }
 }
 methods(CharacterData.prototype, childNode);
 mixGetters(CharacterData.prototype, siblingElements);
 
+// `new Text(data)`, `new Comment(data)`, `new DocumentFragment()`: the native node, given the
+// prototype the constructor was called for (subclasses keep theirs).
+function constructed(self, node, proto) {
+  var p = Object.getPrototypeOf(self);
+  if (p !== proto) Object.setPrototypeOf(node, p);
+  return node;
+}
 class Text extends CharacterData {
+  constructor(data) { super(); return constructed(this, n.createText(data === undefined ? '' : String(data)), Text.prototype); }
   get wholeText() { return n.text(this); }
   splitText(at) {
     var d = n.text(this);
@@ -199,7 +219,9 @@ class Text extends CharacterData {
     return rest;
   }
 }
-class Comment extends CharacterData {}
+class Comment extends CharacterData {
+  constructor(data) { super(); return constructed(this, n.createComment(data === undefined ? '' : String(data)), Comment.prototype); }
+}
 // never created by this engine's parser, but libraries patch their prototypes by name
 class CDATASection extends Text {}
 class ProcessingInstruction extends CharacterData {}
@@ -211,6 +233,7 @@ class DocumentType extends Node {
 methods(DocumentType.prototype, childNode);
 
 class DocumentFragment extends Node {
+  constructor() { super(); return constructed(this, n.createFragment(), DocumentFragment.prototype); }
   getElementById(id) {
     id = String(id);
     var all = n.byTag(this, '*');
@@ -224,11 +247,7 @@ mixGetters(DocumentFragment.prototype, parentGetters);
 // A shadow root is a fragment that hangs off its host element (host, mode, slots and adopted
 // sheets are in 43_shadow.js).
 class ShadowRoot extends DocumentFragment {
-  get innerHTML() {
-    var s = '';
-    for (var c = this.firstChild; c; c = c.nextSibling) s += c.nodeType === 1 ? c.outerHTML : c.nodeType === 3 ? c.data : '';
-    return s;
-  }
+  get innerHTML() { return n.html(this, false); }
   set innerHTML(v) {
     while (this.firstChild) this.removeChild(this.firstChild);
     var tmp = n.createElement('div');

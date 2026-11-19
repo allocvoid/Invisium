@@ -269,5 +269,6 @@ fn computed_insets_and_size_limits_use_keywords() {
         </script>",
     );
     ok(&t);
-    assert_eq!(t.logs(), vec!["auto auto auto auto none none auto", "5px 10% 300px"]);
+    // a positioned box's percentage inset resolves against its containing block (800px wide)
+    assert_eq!(t.logs(), vec!["auto auto auto auto none none auto", "5px 80px 300px"]);
 }

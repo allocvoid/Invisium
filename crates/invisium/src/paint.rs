@@ -30,6 +30,10 @@ mod tests3;
 mod hit;
 #[path = "paint_order.rs"]
 mod order;
+#[path = "paint_select.rs"]
+mod select;
+#[path = "paint_scroll.rs"]
+mod scroll_bars;
 
 use hit::{HitEntry, MAX_HIT_ENTRIES, NO_ENV};
 pub use hit::HitList;
@@ -108,6 +112,10 @@ struct Deferred {
     /// It is a stacking context of its own. Otherwise (a positioned box with `z-index: auto`)
     /// its positioned descendants belong to the enclosing stacking context.
     sc: bool,
+    /// How many of the clips around it an absolutely positioned descendant keeps (its
+    /// containing block's), as it was where the box was deferred: a stacking context that is
+    /// not positioned (opacity, isolation, a flex item's z-index) is no containing block.
+    cb: usize,
 }
 
 /// Where a stacking context's negative layer ends: list and hit indices right before its
@@ -181,6 +189,8 @@ struct Painter<'a> {
     record_only: bool,
     /// Hit entries recorded so far (bounded by `MAX_HIT_ENTRIES`).
     recorded: usize,
+    /// The document's selection, for its highlight (`paint_select.rs`).
+    sel: Option<&'a crate::page::select::SelPaint<'a>>,
 }
 
 fn radii_of(st: &ComputedStyle, w: f32, h: f32) -> Radii {
@@ -320,6 +330,7 @@ impl<'a> Painter<'a> {
                             self.clipped_text(&layers, area, x + f.x, y + f.baseline, st.font_size, (f.g0, f.g1), alpha, &ctx);
                         }
                     }
+                    self.sel_text(f.box_id, &f, x, y);
                     self.list.glyphs(x + f.x, y + f.baseline, f.w, st.font_size, color, (f.g0, f.g1));
                     if st.text_decoration != 0 {
                         let t = (st.font_size / 14.0).round().max(1.0);
@@ -339,6 +350,7 @@ impl<'a> Painter<'a> {
                 FragKind::Atomic => {
                     let (dx, dy) = self.inline_offset(f.box_id, id);
                     self.paint_child(f.box_id, x + dx, y + dy, alpha);
+                    self.sel_tint(f.box_id, x + dx, y + dy);
                 }
             }
         }
@@ -788,6 +800,11 @@ impl<'a> Painter<'a> {
 
 /// Paint the document. The returned list's `Glyphs` spans index `tree.glyphs`.
 pub fn paint(tree: &mut LayoutTree, input: PaintInput) -> PaintOutput {
+    paint_with(tree, input, None)
+}
+
+/// `paint`, with the document's selection highlighted.
+pub(crate) fn paint_with<'a>(tree: &mut LayoutTree, input: PaintInput<'a>, sel: Option<&'a crate::page::select::SelPaint<'a>>) -> PaintOutput {
     let mut out = PaintOutput { list: DrawList::new(), canvas: Rgba::WHITE, hits: HitList::default() };
     if tree.root == NO_BOX {
         return out;
@@ -827,6 +844,7 @@ pub fn paint(tree: &mut LayoutTree, input: PaintInput) -> PaintOutput {
     let tree_ref: &LayoutTree = tree;
     let (vw, vh) = (input.viewport_w, input.viewport_h);
     let mut p = Painter::new(tree_ref, input, glyphs, canvas_box, false);
+    p.sel = sel;
     if canvas_style.background.is_some() {
         let area = Rect::new(0.0, 0.0, tree_ref.width.max(vw), tree_ref.height.max(vh));
         let ctx = p.ctx(&canvas_style);
@@ -836,7 +854,7 @@ pub fn paint(tree: &mut LayoutTree, input: PaintInput) -> PaintOutput {
             }
         }
     }
-    p.paint_context(Deferred { id: root, ox: 0.0, oy: 0.0, alpha: 1.0, z: 0, env: NO_ENV, fixed: false, sc: true });
+    p.paint_context(Deferred { id: root, ox: 0.0, oy: 0.0, alpha: 1.0, z: 0, env: NO_ENV, fixed: false, sc: true, cb: 0 });
     p.top_layer(vw, vh);
     let Painter { glyphs, list, hits, env_tree, modal, .. } = p;
     tree.glyphs = glyphs;
@@ -876,6 +894,7 @@ impl<'a> Painter<'a> {
             modal: None,
             depth: 0,
             record_only,
+            sel: None,
             recorded: 0,
         }
     }

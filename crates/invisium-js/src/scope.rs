@@ -210,7 +210,7 @@ impl Runtime {
         };
         let atoms: Rc<[Atom]> = script.names.iter().map(|n| self.intern16(n)).collect::<Vec<Atom>>().into();
         // the retained source text is heap the script is responsible for
-        self.grow(script.top.source.len() * 4);
+        self.grow(script.top.source_charge);
         let fr = &self.frames[fi];
         let c = Closure { code: crate::rtcode::Code::new(script.top, atoms), env: fr.env, this_val: fr.this, new_target: fr.new_target, home: fr.home, ctor_callee: fr.ctor_callee, fields: None };
         let fp = self.intr.function_proto;

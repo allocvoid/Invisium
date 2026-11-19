@@ -1,6 +1,6 @@
 //! AST -> bytecode compiler: state, scopes and name resolution, function driver.
 
-use crate::analyze::{analyze, block_func_names, pattern_names, var_names};
+use crate::analyze::{analyze, analyze_tree, block_func_names, pattern_names, var_names};
 use crate::ast::*;
 use crate::bytecode::*;
 use crate::parser::ParseError;
@@ -34,6 +34,51 @@ pub struct Scope {
     /// the variables a sloppy direct `eval` declared in this function.
     pub obj_slot: Option<u32>,
     pub is_with: bool,
+    /// Name -> index in `bindings`, built on the first lookup in a scope with more than
+    /// `INDEX_FROM` bindings and extended lazily (bindings are only ever appended).
+    /// (Nothing is allocated or initialised for the small scopes that never need it.)
+    pub index: std::cell::RefCell<Option<Box<HashMap<Box<str>, u32>>>>,
+    pub indexed: std::cell::Cell<u32>,
+    /// A scope around a lazily compiled function: its bindings, shared (`lazy::Frozen`).
+    pub frozen: Option<Arc<crate::lazy::Frozen>>,
+}
+
+/// Scopes with at most this many bindings are searched linearly.
+const INDEX_FROM: usize = 12;
+
+impl Scope {
+    /// The binding of `name` in this scope (a scope never holds a name twice: `declare`
+    /// reuses an existing binding, and the module / eval scope builders reject or skip
+    /// repeats).
+    pub fn find(&self, name: &str) -> Option<&Binding> {
+        if let Some(fz) = &self.frozen {
+            return fz.find(name);
+        }
+        let b = &self.bindings;
+        if b.len() <= INDEX_FROM {
+            return b.iter().rev().find(|x| x.name == name);
+        }
+        let mut ix = self.index.borrow_mut();
+        let ix = ix.get_or_insert_with(Default::default);
+        for (i, x) in b.iter().enumerate().skip(self.indexed.get() as usize) {
+            // the last binding of a name wins, as the linear search from the end found it
+            ix.insert(x.name.as_str().into(), i as u32);
+        }
+        self.indexed.set(b.len() as u32);
+        ix.get(name).map(|&i| &b[i as usize])
+    }
+
+    /// The bindings (a frozen scope's when it has them).
+    pub fn all_bindings(&self) -> &[Binding] {
+        match &self.frozen {
+            Some(fz) => &fz.bindings,
+            None => &self.bindings,
+        }
+    }
+
+    pub fn has(&self, name: &str) -> bool {
+        self.find(name).is_some()
+    }
 }
 
 pub enum CtlKind {
@@ -61,7 +106,7 @@ pub struct FnState {
     pub templates: Vec<Template>,
     pub scopes: Vec<Scope>,
     pub nlocals: u32,
-    pub captured: HashSet<String>,
+    pub captured: crate::analyze::Captured,
     pub controls: Vec<Control>,
     pub kind: FuncKind,
     pub is_async: bool,
@@ -87,25 +132,62 @@ pub struct Compiler {
     pub fns: Vec<FnState>,
     pub names: Vec<Str16>,
     pub name_map: HashMap<Str16, u32>,
-    pub source: Arc<[char]>,
+    pub source: Arc<str>,
     pub script: Arc<str>,
     pub depth: u32,
     /// Scope objects (`Scope::obj_slot`) currently in scope, over all enclosing functions.
     pub dyn_count: u32,
     /// The code is compiled on behalf of a script (see `FuncCode::dynamic`).
     pub dynamic: bool,
+    /// `source_charge` of the source when `dynamic` (0 otherwise), copied into every function.
+    pub source_charge: usize,
+    /// Capture analysis of every function of the code being compiled, by the address of its
+    /// `Function` node (see `analyze_tree`); a function missing here (one the compiler made
+    /// itself) is analysed when it is compiled.
+    pub refs_memo: crate::analyze::Memo,
+    /// Lazy compilation (`compile_lazy.rs`).
+    pub lazy: crate::compile_lazy::LazyState,
 }
 
 pub type CResult<T> = Result<T, ParseError>;
 
-pub fn compile_program(prog: &Program, source: Arc<[char]>, script: &str, dynamic: bool) -> CResult<CompiledScript> {
-    let mut c = Compiler { fns: Vec::new(), names: Vec::new(), name_map: HashMap::new(), source, script: script.into(), depth: 0, dyn_count: 0, dynamic };
+#[cfg(test)]
+thread_local! {
+    /// Functions analysed on their own because `refs_memo` had no entry for them (tests).
+    pub static FALLBACKS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+pub fn compile_program(prog: &Program, source: Arc<str>, script: &str, dynamic: bool) -> CResult<CompiledScript> {
+    compile_program_mode(prog, source, script, dynamic, crate::lazy::enabled())
+}
+
+/// `compile_program` with lazy compilation on or off (`lazy.rs`).
+pub fn compile_program_mode(prog: &Program, source: Arc<str>, script: &str, dynamic: bool, lazy: bool) -> CResult<CompiledScript> {
+    let mut c = Compiler { fns: Vec::new(), names: Vec::new(), name_map: HashMap::new(), source, script: script.into(), depth: 0, dyn_count: 0, dynamic, refs_memo: Default::default(), source_charge: 0, lazy: Default::default() };
+    c.lazy.on = lazy;
+    if dynamic {
+        c.source_charge = crate::source_charge(&c.source);
+    }
     let top = c.compile_script(prog)?;
+    c.freeze_lazy();
     Ok(CompiledScript { names: c.names, top })
 }
 
 pub fn s16(s: &str) -> Str16 {
     s.encode_utf16().collect()
+}
+
+/// Appends each name of `more` that `vars` does not hold yet, in order.
+fn add_missing(vars: &mut Vec<String>, more: &[String]) {
+    if more.is_empty() {
+        return;
+    }
+    let mut have: HashSet<String> = vars.iter().cloned().collect();
+    for n in more {
+        if have.insert(n.clone()) {
+            vars.push(n.clone());
+        }
+    }
 }
 
 fn is_ident_text(s: &str) -> bool {
@@ -159,6 +241,9 @@ impl Compiler {
 
     pub fn enter(&mut self, pos: Pos) -> CResult<()> {
         self.depth += 1;
+        if self.depth == crate::compile_thread::DEEP_COMPILE {
+            crate::compile_thread::mark_deep();
+        }
         if self.depth > 20000 {
             return Err(self.err("Expression too deeply nested", pos));
         }
@@ -250,7 +335,8 @@ impl Compiler {
     /// Declares a binding in the innermost scope. The scope's `env` flag must be set by
     /// `push_scope_for` before any binding is declared.
     pub fn declare(&mut self, name: &str, kind: BKind) -> Loc {
-        if let Some(b) = self.fr().scopes.last().and_then(|s| s.bindings.iter().find(|b| b.name == name)) {
+        self.lazy.ver += 1;
+        if let Some(b) = self.fr().scopes.last().and_then(|s| s.find(name)) {
             return b.loc;
         }
         let captured = self.fr().capture_all || self.fr().captured.contains(name);
@@ -268,6 +354,7 @@ impl Compiler {
 
     /// Pushes a block scope for the given names; emits PushEnv when any is captured.
     pub fn push_scope(&mut self, names: &[(String, BKind)]) {
+        self.lazy.ver += 1;
         let env = (self.fr().capture_all && !names.is_empty()) || names.iter().any(|(n, _)| self.fr().captured.contains(n));
         self.f().scopes.push(Scope { env, ..Default::default() });
         for (n, k) in names {
@@ -287,6 +374,7 @@ impl Compiler {
     }
 
     pub fn pop_scope(&mut self) {
+        self.lazy.ver += 1;
         if let Some(s) = self.f().scopes.pop() {
             if s.env {
                 self.emit(Op::PopEnv);
@@ -303,7 +391,7 @@ impl Compiler {
         let mut hops = 0;
         for f in self.fns.iter().rev() {
             for s in f.scopes.iter().rev() {
-                if s.bindings.iter().any(|b| b.name == name) {
+                if s.has(name) {
                     return out;
                 }
                 if let Some(slot) = s.obj_slot {
@@ -344,7 +432,7 @@ impl Compiler {
         let n = self.fns.len();
         for (fi, f) in self.fns.iter().enumerate().rev() {
             for s in f.scopes.iter().rev() {
-                if let Some(b) = s.bindings.iter().rev().find(|b| b.name == name) {
+                if let Some(b) = s.find(name) {
                     return match b.loc {
                         Loc::Local(i) if fi + 1 == n => Ref::Local(i, b.kind),
                         Loc::Local(_) => Ref::Global,
@@ -448,7 +536,8 @@ impl Compiler {
         };
     }
 
-    pub fn new_fn(&mut self, kind: FuncKind, strict: bool, captured: HashSet<String>, is_script: bool) {
+    pub fn new_fn(&mut self, kind: FuncKind, strict: bool, captured: crate::analyze::Captured, is_script: bool) {
+        self.lazy.ver += 1;
         self.fns.push(FnState {
             ops: Vec::new(),
             lines: Vec::new(),
@@ -475,6 +564,7 @@ impl Compiler {
     }
 
     pub fn finish_fn(&mut self, name: Str16, length: u32, range: (usize, usize)) -> FuncCode {
+        self.lazy.ver += 1;
         let f = self.fns.pop().expect("function state");
         self.dyn_count -= f.scopes.iter().filter(|s| s.obj_slot.is_some()).count() as u32;
         FuncCode {
@@ -496,11 +586,14 @@ impl Compiler {
             dyn_refs: f.dyn_refs,
             eval_scopes: f.eval_scopes,
             dynamic: self.dynamic,
+            source_charge: self.source_charge,
+            lazy: None,
         }
     }
 
     fn compile_script(&mut self, prog: &Program) -> CResult<Arc<FuncCode>> {
-        let refs = analyze(&[], None, &prog.body);
+        let (refs, memo) = analyze_tree(&[], None, &prog.body);
+        self.refs_memo = memo;
         self.new_fn(FuncKind::Normal, prog.strict, refs.inner, true);
         self.f().capture_all = refs.has_eval;
         // the script's top-level scope: declarations there are global
@@ -510,11 +603,7 @@ impl Compiler {
         if !prog.strict {
             let mut block_funcs = Vec::new();
             block_func_names(&prog.body, &mut block_funcs);
-            for n in &block_funcs {
-                if !vars.contains(n) {
-                    vars.push(n.clone());
-                }
-            }
+            add_missing(&mut vars, &block_funcs);
             self.f().annexb = block_funcs;
         }
         for v in &vars {
@@ -616,7 +705,7 @@ impl Compiler {
     fn lexically_shadowed(&self, name: &str) -> bool {
         let scopes = &self.fr().scopes;
         let inner = scopes.len().saturating_sub(1);
-        scopes.iter().take(inner).skip(1).any(|s| s.bindings.iter().any(|b| b.name == name && b.kind != BKind::Var))
+        scopes.iter().take(inner).skip(1).any(|s| s.find(name).is_some_and(|b| b.kind != BKind::Var))
     }
 
     /// Assigns the value on the stack to the function-level `var` binding `name`, bypassing
@@ -629,7 +718,7 @@ impl Compiler {
         }
         let f = self.fr();
         let hops = f.scopes.iter().skip(1).filter(|s| s.env).count() as u32;
-        let loc = f.scopes.first().and_then(|s| s.bindings.iter().find(|b| b.name == name)).map(|b| b.loc);
+        let loc = f.scopes.first().and_then(|s| s.find(name)).map(|b| b.loc);
         match loc {
             Some(Loc::Local(i)) => self.emit(Op::PutLocal(i)),
             Some(Loc::Env(s)) => self.emit(Op::PutEnv(hops, s)),
@@ -639,8 +728,21 @@ impl Compiler {
 
     /// Compiles a nested function; returns its child index in the current function.
     pub fn compile_function(&mut self, f: &Function, name_hint: Option<Str16>) -> CResult<u32> {
+        if let Some(i) = self.lazy_function(f, &name_hint)? {
+            return Ok(i);
+        }
         self.enter(f.pos)?;
-        let refs = analyze(&f.params, f.rest.as_ref(), &f.body);
+        let refs = match self.refs_memo.get(f as *const Function as usize) {
+            Some(r) => r,
+            None => {
+                #[cfg(test)]
+                FALLBACKS.with(|n| n.set(n.get() + 1));
+                match self.lazy_refs(f) {
+                    Some(r) => r,
+                    None => analyze(&f.params, f.rest.as_ref(), &f.body),
+                }
+            }
+        };
         let mut captured = refs.inner;
         if f.kind == FuncKind::DerivedCtor && refs.arrow_uses_this {
             captured.insert("this".to_string());
@@ -663,11 +765,7 @@ impl Compiler {
             let mut block_funcs = Vec::new();
             block_func_names(&f.body, &mut block_funcs);
             block_funcs.retain(|n| !param_names.contains(n) && !lex.iter().any(|(m, k)| m == n && *k != BKind::Var));
-            for n in &block_funcs {
-                if !vars.contains(n) {
-                    vars.push(n.clone());
-                }
-            }
+            add_missing(&mut vars, &block_funcs);
             self.f().annexb = block_funcs;
         }
         let mut all: Vec<(String, BKind)> = Vec::new();
@@ -805,6 +903,7 @@ impl Compiler {
             simple_params: true,
             pos,
             source: (0, 0),
+            reparse: Default::default(),
         };
         self.compile_function(&f, None)
     }

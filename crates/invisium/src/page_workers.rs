@@ -70,13 +70,15 @@ pub struct WorkerRequest {
     pub document_url: String,
     /// Stops the worker's script; the page raises it on `terminate()` and when it goes away.
     pub stop: StopHandle,
+    /// The tab's `ImageBitmap` budget, which the worker's bitmaps count against.
+    pub bitmaps: crate::worker::BitmapShare,
 }
 
 impl WorkerRequest {
     /// What the worker starts from: `url` is the script's final address (after redirects),
     /// `source` its text.
     pub fn start(&self, url: String, source: String) -> WorkerStart {
-        WorkerStart { id: self.id, url, source, module: self.module, name: self.name.clone(), origin: self.origin.clone() }
+        WorkerStart { id: self.id, url, source, module: self.module, name: self.name.clone(), origin: self.origin.clone(), bitmaps: self.bitmaps.clone() }
     }
 }
 
@@ -140,7 +142,8 @@ impl Page {
         let stop = StopHandle::new();
         self.workers.live.insert(id, stop.clone());
         let document_url = self.url.clone();
-        self.workers.requests.push(WorkerRequest { id, url, source, module, name, origin, document_url, stop });
+        let bitmaps = self.blob.share.bitmaps.clone();
+        self.workers.requests.push(WorkerRequest { id, url, source, module, name, origin, document_url, stop, bitmaps });
         Ok(id)
     }
 

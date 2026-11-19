@@ -84,7 +84,7 @@ pub(crate) struct ImgState {
     bitmaps: HashMap<u32, Rc<Pic>>,
     next_bitmap: u32,
     bitmap_bytes: usize,
-    tab_bitmaps: Rc<Cell<usize>>,
+    tab_bitmaps: crate::worker::BitmapShare,
 }
 
 /// Pixels the `ImageBitmap`s of one tab may hold together, and how many it may have.
@@ -103,15 +103,20 @@ impl ImgState {
         self.tab_pixels.set(self.tab_pixels.get().saturating_sub(self.pixel_bytes));
         self.tab_pixels = share.pixels.clone();
         self.tab_pixels.set(self.tab_pixels.get() + self.pixel_bytes);
-        self.tab_bitmaps.set(self.tab_bitmaps.get().saturating_sub(self.bitmap_bytes));
-        self.tab_bitmaps = share.bitmaps.clone();
-        self.tab_bitmaps.set(self.tab_bitmaps.get() + self.bitmap_bytes);
+        self.join_bitmaps(&share.bitmaps);
+    }
+
+    /// Count this document's (or worker's) bitmaps against the tab's budget `share`.
+    pub fn join_bitmaps(&mut self, share: &crate::worker::BitmapShare) {
+        self.tab_bitmaps.sub(self.bitmap_bytes);
+        self.tab_bitmaps = share.clone();
+        self.tab_bitmaps.add(self.bitmap_bytes);
     }
 
     /// Keep the pixels of a new `ImageBitmap`; `None` if the tab's bitmaps hold too much.
     pub fn add_bitmap(&mut self, pic: Pic) -> Option<u32> {
         let n = pic.px.len();
-        if self.bitmaps.len() >= MAX_BITMAPS || self.tab_bitmaps.get() + n > BITMAP_BUDGET {
+        if self.bitmaps.len() >= MAX_BITMAPS || !self.tab_bitmaps.try_add(n, BITMAP_BUDGET) {
             return None;
         }
         self.next_bitmap = self.next_bitmap.wrapping_add(1).max(1);
@@ -119,9 +124,13 @@ impl ImgState {
             self.next_bitmap = self.next_bitmap.wrapping_add(1).max(1);
         }
         self.bitmap_bytes += n;
-        self.tab_bitmaps.set(self.tab_bitmaps.get() + n);
         self.bitmaps.insert(self.next_bitmap, Rc::new(pic));
         Some(self.next_bitmap)
+    }
+
+    /// Bytes of pixels a new bitmap may still have (what the tab's budget has room for).
+    pub fn bitmap_room(&self) -> usize {
+        BITMAP_BUDGET.saturating_sub(self.tab_bitmaps.get())
     }
 
     /// The pixels of a live bitmap.
@@ -133,7 +142,7 @@ impl ImgState {
     pub fn close_bitmap(&mut self, id: u32) {
         if let Some(p) = self.bitmaps.remove(&id) {
             self.bitmap_bytes -= p.px.len();
-            self.tab_bitmaps.set(self.tab_bitmaps.get().saturating_sub(p.px.len()));
+            self.tab_bitmaps.sub(p.px.len());
         }
     }
 
@@ -147,7 +156,7 @@ impl ImgState {
 impl Drop for ImgState {
     fn drop(&mut self) {
         self.tab_pixels.set(self.tab_pixels.get().saturating_sub(self.pixel_bytes));
-        self.tab_bitmaps.set(self.tab_bitmaps.get().saturating_sub(self.bitmap_bytes));
+        self.tab_bitmaps.sub(self.bitmap_bytes);
     }
 }
 

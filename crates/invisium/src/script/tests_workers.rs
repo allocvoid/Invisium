@@ -14,7 +14,7 @@ impl WorkerEnv for Env {
 }
 
 pub(super) fn start(url: &str, source: &str) -> WorkerStart {
-    WorkerStart { id: 0, url: url.to_string(), source: source.to_string(), module: false, name: "w1".to_string(), origin: "https://example.test".to_string() }
+    WorkerStart { id: 0, url: url.to_string(), source: source.to_string(), module: false, name: "w1".to_string(), origin: "https://example.test".to_string(), bitmaps: Default::default() }
 }
 
 pub(super) fn scope(source: &str) -> WorkerScope {

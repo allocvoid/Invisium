@@ -197,11 +197,14 @@ impl Runtime {
         let Some(c) = self.closure_data(f) else { return Err(self.type_error("not a function")) };
         let code = c.code.clone();
         let env = c.env;
+        let captured = (c.this_val, c.new_target, c.home, c.ctor_callee);
+        // a function compiled lazily: compiled on its first call (`lazy_run.rs`)
+        let code = if code.ops.is_empty() && code.lazy.is_some() { self.lazy_code(f, code)? } else { code };
         let arrow = code.kind == crate::ast::FuncKind::Arrow;
         let (this, new_target, home, ctor_callee) = if arrow {
-            (c.this_val, c.new_target, c.home, c.ctor_callee)
+            captured
         } else {
-            let home = c.home;
+            let home = captured.2;
             let this = if code.strict || construct {
                 this
             } else {

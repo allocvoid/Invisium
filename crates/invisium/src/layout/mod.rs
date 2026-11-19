@@ -28,6 +28,8 @@ use std::rc::Rc;
 
 pub type BoxId = u32;
 pub const NO_BOX: BoxId = u32::MAX;
+/// `LayoutTree::glyph_src` of a glyph that shows no character of a text node.
+pub const NO_SRC: u32 = u32::MAX;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 #[repr(u8)]
@@ -144,6 +146,9 @@ pub struct LayoutTree {
     pub glyphs: Vec<LGlyph>,
     /// Number of glyphs produced by layout; anything after this was appended by the painter.
     pub glyph_base: u32,
+    /// For each glyph layout made of a text node: the byte offset in the node's text of the
+    /// character it shows (`NO_SRC` for generated text; shorter than `glyphs` at the end).
+    pub glyph_src: Vec<u32>,
     pub gen_text: Vec<String>,
     pub root: BoxId,
     /// Extent of the laid-out document: the viewport's scrollable overflow (overflow.rs).
@@ -156,7 +161,14 @@ pub struct LayoutTree {
     /// Whether the user may scroll the viewport on each axis (`overflow` of the root, or of the
     /// body when the root's is `visible`, is not hidden or clip). Scripts may scroll it anyway.
     pub user_scroll: (bool, bool),
+    /// Scroll containers other than the viewport that are scrolled or show a scrollbar (kept
+    /// by the page, `page_scroll.rs`; painting shifts their content, sticky boxes stick in
+    /// them): box -> (x, y, `INNER_BAR_X` | `INNER_BAR_Y` for the scrollbars shown).
+    pub inner_scroll: HashMap<BoxId, (f32, f32, u8)>,
 }
+
+pub const INNER_BAR_X: u8 = 1;
+pub const INNER_BAR_Y: u8 = 2;
 
 /// A `position: sticky` box and where it sits when nothing makes it stick.
 #[derive(Clone, Copy, Debug)]
@@ -168,7 +180,7 @@ pub struct StickyBox {
 
 impl LayoutTree {
     pub fn empty() -> LayoutTree {
-        LayoutTree { boxes: Vec::new(), fragments: Vec::new(), glyphs: Vec::new(), glyph_base: 0, gen_text: Vec::new(), root: NO_BOX, width: 0.0, height: 0.0, sticky: Vec::new(), scroll_sizes: HashMap::new(), user_scroll: (true, true) }
+        LayoutTree { boxes: Vec::new(), fragments: Vec::new(), glyphs: Vec::new(), glyph_base: 0, glyph_src: Vec::new(), gen_text: Vec::new(), root: NO_BOX, width: 0.0, height: 0.0, sticky: Vec::new(), scroll_sizes: HashMap::new(), user_scroll: (true, true), inner_scroll: HashMap::new() }
     }
 
     pub fn children(&self, id: BoxId) -> BoxChildren<'_> {
@@ -194,9 +206,23 @@ impl LayoutTree {
         (x, y)
     }
 
-    /// Move every `position: sticky` box to where it belongs for this scroll position (document
-    /// scrolling only: a box inside a clipping ancestor sticks to that ancestor, which never
-    /// scrolls here, so it stays put). Returns true if any box moved.
+    /// A scroll container other than the viewport: a clipping box whose `overflow` on some
+    /// axis is `hidden`, `scroll` or `auto` (`clip` cuts content off without making one; the
+    /// root's, and the body's when it goes to the viewport, belong to the viewport and leave
+    /// that box without `F_CLIP`; replaced elements keep their own content).
+    pub fn is_scroller(&self, styles: &StyleStore, id: BoxId) -> bool {
+        let Some(b) = self.boxes.get(id as usize) else { return false };
+        if b.flags & F_CLIP == 0 || id == self.root || matches!(b.kind, BoxKind::Inline | BoxKind::Text | BoxKind::Break | BoxKind::Marker | BoxKind::Replaced) {
+            return false;
+        }
+        let st = styles.style(b.style);
+        let scroller = |o: Overflow| matches!(o, Overflow::Hidden | Overflow::Scroll | Overflow::Auto);
+        scroller(st.overflow_x) || scroller(st.overflow_y)
+    }
+
+    /// Move every `position: sticky` box to where it belongs for this scroll position: against
+    /// the viewport (`scroll`, `viewport`), or against the nearest scroll container around it
+    /// at that container's scroll position (`inner_scroll`). Returns true if any box moved.
     pub fn place_sticky(&mut self, styles: &StyleStore, scroll: (f32, f32), viewport: (f32, f32)) -> bool {
         let mut moved = false;
         for i in 0..self.sticky.len() {
@@ -205,29 +231,44 @@ impl LayoutTree {
             let (w, h, margin, parent) = (b.w, b.h, b.margin, b.parent);
             let st = styles.style(b.style);
             let (mut dx, mut dy) = (0.0f32, 0.0f32);
-            // the scroller is the document unless an ancestor clips or is viewport-fixed
-            let mut free = parent != NO_BOX;
+            // the scroller: the nearest ancestor scroll container, else the document; inside a
+            // viewport-fixed box nothing scrolls and it stays put
+            // (`port`: the scrollport's left, top, width, height in layout coordinates)
+            let mut port = Some((scroll.0, scroll.1, viewport.0, viewport.1));
             let mut a = parent;
-            while a != NO_BOX && free {
+            while a != NO_BOX {
                 let ab = &self.boxes[a as usize];
-                // `overflow: clip` cuts content off without making a scroller, and what the root
-                // and the body ask for applies to the viewport itself
-                let scroller = |o: Overflow| matches!(o, Overflow::Hidden | Overflow::Scroll | Overflow::Auto);
                 let ast = styles.style(ab.style);
-                let own_scroller = ab.flags & F_CLIP != 0 && (scroller(ast.overflow_x) || scroller(ast.overflow_y));
-                if ab.flags & F_FIXED != 0 || (own_scroller && a != self.root && ab.parent != self.root) {
-                    free = false;
+                if ab.flags & F_FIXED != 0 {
+                    port = None;
+                    break;
+                }
+                if self.is_scroller(styles, a) {
+                    let (ax, ay) = self.abs_pos(a);
+                    let bw = ast.border_width;
+                    let (ox, oy, _) = self.inner_scroll.get(&a).copied().unwrap_or_default();
+                    let (cw, ch) = ((ab.w - bw[1] - bw[3]).max(0.0), (ab.h - bw[0] - bw[2]).max(0.0));
+                    port = Some((ax + bw[3] + ox, ay + bw[0] + oy, cw, ch));
+                    break;
                 }
                 a = ab.parent;
             }
-            if free {
+            if let (Some((vx, vy, vw, vh)), true) = (port, parent != NO_BOX) {
+                let (scroll, viewport) = ((vx, vy), (vw, vh));
                 let pb = &self.boxes[parent as usize];
                 let pst = styles.style(pb.style);
                 let (px, py) = self.abs_pos(parent);
                 let bw = pst.border_width;
                 // content box of the containing block, in document coordinates
-                let (c_top, c_bottom) = (py + bw[0] + pb.pad[0], py + pb.h - bw[2] - pb.pad[2]);
-                let (c_left, c_right) = (px + bw[3] + pb.pad[3], px + pb.w - bw[1] - pb.pad[1]);
+                let (c_top, mut c_bottom) = (py + bw[0] + pb.pad[0], py + pb.h - bw[2] - pb.pad[2]);
+                let (c_left, mut c_right) = (px + bw[3] + pb.pad[3], px + pb.w - bw[1] - pb.pad[1]);
+                // directly in a scroll container: it may travel over everything that scrolls
+                if a == parent {
+                    if let Some(&(sw, sh)) = self.scroll_sizes.get(&parent) {
+                        c_bottom = c_bottom.max(py + bw[0] + sh - pb.pad[2]);
+                        c_right = c_right.max(px + bw[3] + sw - pb.pad[1]);
+                    }
+                }
                 let (nx, ny) = (px + s.base_x, py + s.base_y);
                 if let Some(t) = st.inset[0].resolve(viewport.1) {
                     let room = (c_bottom - h - margin[2]) - ny;
@@ -480,7 +521,21 @@ pub(crate) struct Layout<'a> {
     pub tree: LayoutTree,
     pub ifc_items: HashMap<BoxId, Rc<inline::Items>>,
     pub anon_styles: HashMap<(StyleId, Display), StyleId>,
+    /// Box nesting while the box tree is built (bounded by `MAX_BOX_DEPTH`; a table part
+    /// counts for the anonymous wrappers it may get).
+    pub depth: u32,
 }
+
+/// Elements nested deeper than this (in box levels: a table part counts three) get no boxes:
+/// they are neither laid out nor painted nor hit. Every walk over the box tree (building,
+/// layout, intrinsic sizing, the positioned pass, painting, the hit record) recurses once or a
+/// few times per level, and running out of Rust stack ends the whole browser. A page thread
+/// has 32 MB of stack, half of it reserved for scripts (`invisbrowser` `PAGE_STACK`,
+/// `SCRIPT_STACK`), so layout must fit in 16 MB even when a deep script forces it: at this
+/// limit the worst case measured (nested tables, test profile) needs under 4 MB and nested
+/// blocks, flex, grid, floats and inline boxes under 4 MB. Real pages nest a few hundred
+/// levels at most (another engine's HTML parser stops nesting at 512).
+pub const MAX_BOX_DEPTH: u32 = 2048;
 
 #[inline]
 pub(crate) fn collapse_margins(a: f32, b: f32) -> f32 {
@@ -1408,6 +1463,7 @@ pub fn layout_document(input: LayoutInput) -> LayoutTree {
         tree: LayoutTree::empty(),
         ifc_items: HashMap::new(),
         anon_styles: HashMap::new(),
+        depth: 0,
     };
     build::build_tree(&mut l);
     let root = l.tree.root;

@@ -599,9 +599,18 @@ impl App {
             return;
         }
         let z = self.zoom();
-        // a frame under the pointer scrolls first; the page moves once the frame cannot (the
-        // host answers `WheelLeft` and the news glides the document)
         if let Some((px, py)) = self.page_point(x, y) {
+            let free = self.browser.tabs.get(self.browser.active).is_some_and(|t| crate::scroll_plan::wheel_free(&t.state));
+            if free {
+                // nothing in the page can take or cancel it (`PageState::wheel_free`): the
+                // document glides at once, also while the page is busy, and the page's
+                // listeners hear of it afterwards
+                self.scroll_smoothly(dy_px / z);
+                self.to_active(ToPage::WheelSeen { x: px, y: py, dy: dy_px / z });
+                return;
+            }
+            // frames and scroll containers under the pointer take what they can first (the
+            // host answers what is left with `WheelLeft` and the news glides the document)
             self.to_active(ToPage::Wheel { x: px, y: py, dy: dy_px / z });
             return;
         }
@@ -709,12 +718,14 @@ impl App {
             }
         }
         // keys the chrome did not want go to the page
-        let z = self.zoom();
-        let view_h = self.page_rect.h / z;
         let Some(tab) = self.browser.tabs.get(self.browser.active).filter(|t| t.state.nav != 0) else { return };
         let text_focus = tab.state.text_focus;
-        if text_focus {
-            if let Some(edit) = crate::edit_keys::page_edit_for(key, self.mods.ctrl, self.mods.shift, self.mods.alt) {
+        let selection = tab.state.selection;
+        {
+            // without a field: the keys that act on the page's selection (`edit_keys.rs`)
+            let edit = crate::edit_keys::page_edit_for(key, self.mods.ctrl, self.mods.shift, self.mods.alt)
+                .and_then(|e| if text_focus { Some(e) } else { crate::edit_keys::selection_edit(e, selection) });
+            if let Some(edit) = edit {
                 self.caret_on = true;
                 self.caret_elapsed = 0;
                 match edit {
@@ -737,26 +748,57 @@ impl App {
             // with or without a field that has the keyboard: the host decides (see `host.rs`)
             Some(Key::Escape) => self.to_active(ToPage::Key(PageKey::Escape)),
             Some(k) if !text_focus => {
-                let glide = match k {
-                    Key::Down => Some(48.0),
-                    Key::Up => Some(-48.0),
-                    Key::PageDown => Some(view_h * 0.9),
-                    Key::PageUp => Some(-view_h * 0.9),
+                use invisium::page::ScrollKey as S;
+                let key = match k {
+                    Key::Down => Some(S::Down),
+                    Key::Up => Some(S::Up),
+                    Key::PageDown => Some(S::PageDown),
+                    Key::PageUp => Some(S::PageUp),
+                    Key::Home => Some(S::Home),
+                    Key::End => Some(S::End),
                     _ => None,
                 };
-                if let Some(dy) = glide {
-                    self.scroll_smoothly(dy);
-                } else if matches!(k, Key::Home | Key::End) {
-                    self.scroll_goal = None;
-                    self.to_active(ToPage::Key(if matches!(k, Key::Home) { PageKey::Home } else { PageKey::End }));
+                if let Some(key) = key {
+                    self.scroll_key(key);
                 }
             }
             _ => {
                 // space scrolls a page that is not being typed into
                 if typing && !text_focus && text == Some(" ") {
-                    self.scroll_smoothly(view_h * 0.9);
+                    self.scroll_key(if self.mods.shift { invisium::page::ScrollKey::PageUp } else { invisium::page::ScrollKey::PageDown });
                 }
             }
+        }
+    }
+
+    /// A key that scrolls. A scroll container inside the page that keys go to
+    /// (`PageState::key_inner`) takes it first: the host answers what is left with
+    /// `WheelLeft`. Otherwise the window moves the document itself at once, so a page busy
+    /// in a long script still scrolls.
+    pub(crate) fn scroll_key(&mut self, key: invisium::page::ScrollKey) {
+        use crate::scroll_plan::{key_plan, KeyPlan};
+        use invisium::page::ScrollKey as S;
+        let Some(tab) = self.browser.tabs.get(self.browser.active) else { return };
+        if matches!(key, S::Home | S::End) {
+            self.scroll_goal = None;
+        }
+        let view_h = self.page_rect.h / self.zoom();
+        match key_plan(&tab.state, key, view_h) {
+            KeyPlan::Page => self.to_active(ToPage::KeyScroll(key)),
+            KeyPlan::Glide(dy) => {
+                self.scroll_smoothly(dy);
+            }
+            KeyPlan::Jump(y) => {
+                // straight to the top or the end; the window paints it at once and the page
+                // follows (`ScrollTo`)
+                let active = self.browser.active;
+                let Some(tab) = self.browser.tabs.get_mut(active) else { return };
+                let x = tab.state.scroll.0;
+                tab.state.scroll.1 = y;
+                self.to_active(ToPage::ScrollTo { x, y });
+                self.redraw_soon();
+            }
+            KeyPlan::Nothing => {}
         }
     }
 

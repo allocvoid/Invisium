@@ -182,7 +182,7 @@ fn bytes_from_a_worker_are_bounded_and_one_pump_hands_out_a_bounded_batch() {
 }
 
 fn scope_for_start(src: &str) -> WorkerScope {
-    let start = WorkerStart { id: 0, url: "https://example.test/w.js".into(), source: src.into(), module: false, name: String::new(), origin: "https://example.test".into() };
+    let start = WorkerStart { id: 0, url: "https://example.test/w.js".into(), source: src.into(), module: false, name: String::new(), origin: "https://example.test".into(), bitmaps: Default::default() };
     WorkerScope::new(start, StopHandle::new(), Box::new(Env(HashMap::new())), join())
 }
 

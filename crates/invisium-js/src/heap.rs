@@ -401,7 +401,7 @@ impl Runtime {
             if let ObjKind::Function(f) = &o.kind {
                 if let FuncData::Closure(c) = &**f {
                     if c.code.dynamic && sources.insert(c.code.source.as_ptr() as usize) {
-                        n += c.code.source.len() * 4;
+                        n += c.code.source_charge;
                     }
                 }
             }
@@ -433,6 +433,8 @@ impl Runtime {
     // ---- garbage collection ----
     pub(crate) fn collect_garbage(&mut self) {
         self.gc_count += 1;
+        self.peak_heap = self.peak_heap.max(self.total_heap());
+        self.gc_scanned += self.total_heap() as u64;
         let mut mo = vec![false; self.objs.len()];
         let mut me = vec![false; self.envs.len()];
         let mut ms = vec![false; self.strs.len()];
@@ -763,7 +765,40 @@ impl Runtime {
         self.flat_bytes.set(0);
         let live = self.total_heap();
         let max = self.limits.max_heap_bytes;
-        self.gc_threshold = (live * 2).max(4 << 20).min(max.max(live + (1 << 20)));
+        self.gc_threshold = next_threshold(live, max);
         self.gc_requested = false;
+    }
+}
+
+/// Next collection point: the heap may double (as before) and is collected at `GC_MIN_STEP`
+/// at the earliest (as before), but it grows by at most `GC_MAX_STEP` past the live size (a
+/// large heap no longer doubles: low memory comes first). Never past the heap limit unless
+/// already within a megabyte of it (as before).
+///
+/// Measured (gc_bench): more headroom for small heaps (8 or 16 MB minimum steps) did not make
+/// collection cheaper here. Every collection measures and sweeps the whole arena, so the
+/// collector's work follows the bytes allocated, not the number of collections, and the
+/// bigger arena was slower to sweep (cache misses) while raising the peak.
+pub(crate) const GC_MIN_STEP: usize = 4 << 20;
+pub(crate) const GC_MAX_STEP: usize = 64 << 20;
+
+pub(crate) fn next_threshold(live: usize, max: usize) -> usize {
+    (live + live.min(GC_MAX_STEP)).max(GC_MIN_STEP).min(max.max(live + (1 << 20)))
+}
+
+#[cfg(test)]
+mod threshold_tests {
+    use super::next_threshold;
+    const MB: usize = 1 << 20;
+
+    #[test]
+    fn headroom_is_bounded_and_respects_the_limit() {
+        assert_eq!(next_threshold(MB, 512 * MB), 4 * MB);
+        assert_eq!(next_threshold(3 * MB, 512 * MB), 6 * MB);
+        assert_eq!(next_threshold(20 * MB, 512 * MB), 40 * MB);
+        assert_eq!(next_threshold(200 * MB, 512 * MB), 264 * MB);
+        // near the heap limit: capped at the limit, or live + 1 MB when already past it
+        assert_eq!(next_threshold(300 * MB, 320 * MB), 320 * MB);
+        assert_eq!(next_threshold(330 * MB, 320 * MB), 331 * MB);
     }
 }

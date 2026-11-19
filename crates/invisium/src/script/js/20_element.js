@@ -3,7 +3,13 @@
 
 // "a: b; c: d !important" -> [[name, value, important], ...]. Semicolons and colons inside
 // parentheses or quotes (data: URLs) do not split.
+// Declaration text over 1 MiB is cut at the last declaration boundary before the cap.
+var CSS_TEXT_CAP = 1048576;
 function parseDecls(text) {
+  if (text.length > CSS_TEXT_CAP) {
+    var cut = text.lastIndexOf(';', CSS_TEXT_CAP);
+    text = text.slice(0, cut < 0 ? 0 : cut);
+  }
   var out = [], depth = 0, quote = '', start = 0, colon = -1, i, c;
   function flush(end) {
     if (colon > start) {
@@ -32,14 +38,6 @@ function parseDecls(text) {
   flush(text.length);
   return out;
 }
-function serializeDecls(list) {
-  var s = '';
-  for (var i = 0; i < list.length; i++) {
-    if (i) s += ' ';
-    s += list[i][0] + ': ' + list[i][1] + (list[i][2] ? ' !important' : '') + ';';
-  }
-  return s;
-}
 function cssName(prop) {
   // camelCase / cssFloat -> kebab-case
   if (prop === 'cssFloat') return 'float';
@@ -54,59 +52,109 @@ function cssName(prop) {
 }
 
 class CSSStyleDeclaration {
-  constructor(el) { hide(this, '_el', el); }
-  _list() { return parseDecls(n.getAttr(this._el, 'style') || ''); }
+  constructor(el) { hide(this, '_el', el); hide(this, '_src', null); hide(this, '_decls', null); }
+  // The declarations of the `style` attribute: validated, shorthands split (see 21_style.js).
+  // Parsed again only when the attribute text changed.
+  _list() {
+    var src = n.getAttr(this._el, 'style') || '';
+    if (src !== this._src) {
+      var raw = parseDecls(src), out = [], i, j;
+      for (i = 0; i < raw.length; i++) styleNormalize(raw[i][0], raw[i][1], raw[i][2], out);
+      // a later declaration of the same property replaces the earlier one
+      var last = {}, list = [];
+      for (i = 0; i < out.length; i++) last[out[i][0]] = i;
+      for (j = 0; j < out.length; j++) if (last[out[j][0]] === j) list.push(out[j]);
+      this._src = src;
+      this._decls = list;
+      styleIndexUpTo(list.length);
+    }
+    return this._decls.map(function (d) { return d.slice(); });
+  }
   _store(list) {
     if (list.length) n.setAttr(this._el, 'style', serializeDecls(list));
     else n.removeAttr(this._el, 'style');
   }
   getPropertyValue(name) {
     name = cssName(String(name));
-    var l = this._list();
-    for (var i = l.length - 1; i >= 0; i--) if (l[i][0] === name) return l[i][1];
+    var l = this._list(), i;
+    for (i = l.length - 1; i >= 0; i--) if (l[i][0] === name) return l[i][1];
+    if (shLonghands(name)) {
+      var map = {};
+      for (i = 0; i < l.length; i++) map[l[i][0]] = [l[i][1], l[i][2]];
+      return shCompose(name, map);
+    }
     return '';
   }
   getPropertyPriority(name) {
     name = cssName(String(name));
-    var l = this._list();
-    for (var i = l.length - 1; i >= 0; i--) if (l[i][0] === name) return l[i][2] ? 'important' : '';
+    var l = this._list(), longs = shLonghands(name), i;
+    for (i = l.length - 1; i >= 0; i--) if (l[i][0] === name) return l[i][2] ? 'important' : '';
+    if (longs && this.getPropertyValue(name)) {
+      for (i = 0; i < l.length; i++) if (l[i][0] === longs[0]) return l[i][2] ? 'important' : '';
+    }
     return '';
   }
   setProperty(name, value, priority) {
     name = cssName(String(name));
     if (value === null || value === undefined || value === '') { this.removeProperty(name); return; }
-    value = String(value);
-    var l = this._list(), important = String(priority || '').toLowerCase() === 'important';
-    for (var i = 0; i < l.length; i++) {
-      if (l[i][0] === name) { l[i][1] = value; l[i][2] = important; this._store(l); return; }
+    value = String(value).trim();
+    priority = String(priority === undefined || priority === null ? '' : priority).toLowerCase();
+    if (priority !== '' && priority !== 'important') return;
+    var add = [];
+    styleNormalize(name, value, priority === 'important', add);
+    if (!add.length) return;
+    var l = this._list(), names = {}, i;
+    for (i = 0; i < add.length; i++) names[add[i][0]] = add[i];
+    var longs = shLonghands(name);
+    // a shorthand kept as written replaces its longhands, and the other way round
+    if (longs) for (i = 0; i < longs.length; i++) if (!names[longs[i]]) names[longs[i]] = null;
+    if (!(name in names)) names[name] = null;
+    var kept = [];
+    for (i = 0; i < l.length; i++) {
+      var d = l[i];
+      if (d[0] in names) {
+        if (names[d[0]]) { kept.push(names[d[0]]); delete names[d[0]]; }
+      } else kept.push(d);
     }
-    l.push([name, value, important]);
-    this._store(l);
+    for (i = 0; i < add.length; i++) if (names[add[i][0]]) kept.push(add[i]);
+    this._store(kept);
   }
   removeProperty(name) {
     name = cssName(String(name));
-    var l = this._list(), old = '', kept = [];
-    for (var i = 0; i < l.length; i++) { if (l[i][0] === name) old = l[i][1]; else kept.push(l[i]); }
+    var old = this.getPropertyValue(name), longs = shLonghands(name) || [], l = this._list(), kept = [];
+    for (var i = 0; i < l.length; i++) if (l[i][0] !== name && longs.indexOf(l[i][0]) < 0) kept.push(l[i]);
     if (kept.length !== l.length) this._store(kept);
     return old;
   }
   get cssText() { return serializeDecls(this._list()); }
-  set cssText(v) { this._store(parseDecls(String(v))); }
+  set cssText(v) {
+    var raw = parseDecls(String(v)), out = [];
+    for (var i = 0; i < raw.length; i++) styleNormalize(raw[i][0], raw[i][1], raw[i][2], out);
+    this._store(out);
+  }
   get length() { return this._list().length; }
-  item(i) { var l = this._list(); return i >= 0 && i < l.length ? l[i][0] : ''; }
+  item(i) { var l = this._list(); i = Number(i) >>> 0; return i < l.length ? l[i][0] : ''; }
   get parentRule() { return null; }
 }
 
-// What `getComputedStyle` returns: read-only, backed by the engine's computed values.
+// What `getComputedStyle` returns: read-only, live (every read asks the engine), listing every
+// longhand the engine resolves. `_ps`: 0 the element, 1 ::before, 2 ::after, -1 an unknown
+// pseudo-element (an empty declaration).
+var COMPUTED_NAMES = n.computedNames();
+function computedReadOnly(name) {
+  throw new DOMException("Failed to set the '" + name + "' property on 'CSSStyleDeclaration': These styles are computed, and therefore the '" + name + "' property is read-only.", 'NoModificationAllowedError');
+}
 class ComputedStyle {
-  constructor(el) { hide(this, '_el', el); }
-  getPropertyValue(name) { return n.computed(this._el, cssName(String(name))); }
+  constructor(el, pseudo) { hide(this, '_el', el); hide(this, '_ps', pseudo | 0); }
+  getPropertyValue(name) { return this._ps < 0 ? '' : n.computed(this._el, cssName(String(name)), this._ps); }
   getPropertyPriority() { return ''; }
-  setProperty() {}
-  removeProperty() { return ''; }
+  setProperty(name) { computedReadOnly(cssName(String(name))); }
+  removeProperty(name) { computedReadOnly(cssName(String(name))); }
   get cssText() { return ''; }
-  get length() { return 0; }
-  item() { return ''; }
+  set cssText(v) { computedReadOnly('cssText'); }
+  get length() { return this._ps < 0 ? 0 : COMPUTED_NAMES.length; }
+  item(i) { i = Number(i) >>> 0; return i < this.length ? COMPUTED_NAMES[i] : ''; }
+  get parentRule() { return null; }
 }
 
 var CSS_PROPS = ('align-content align-items align-self animation animation-delay animation-direction animation-duration ' +
@@ -134,6 +182,18 @@ var CSS_PROPS = ('align-content align-items align-self animation animation-delay
   'user-select vertical-align visibility white-space width will-change word-break word-spacing word-wrap ' +
   'writing-mode z-index zoom -webkit-transform -webkit-transition -webkit-user-select -webkit-appearance ' +
   '-webkit-line-clamp -webkit-box-orient -webkit-overflow-scrolling -webkit-tap-highlight-color').split(' ');
+var CSS_LOGICAL = ('margin-inline margin-block margin-inline-start margin-inline-end margin-block-start ' +
+  'margin-block-end padding-inline padding-block padding-inline-start padding-inline-end padding-block-start ' +
+  'padding-block-end inset-inline inset-block inset-inline-start inset-inline-end inset-block-start inset-block-end ' +
+  'inline-size block-size min-inline-size min-block-size max-inline-size max-block-size border-inline ' +
+  'border-block border-inline-start border-inline-end border-block-start border-block-end ' +
+  'border-inline-start-width border-inline-end-width border-block-start-width border-block-end-width ' +
+  'border-inline-start-color border-inline-end-color border-block-start-color border-block-end-color ' +
+  'border-inline-start-style border-inline-end-style border-block-start-style border-block-end-style ' +
+  'border-start-start-radius border-start-end-radius border-end-start-radius border-end-end-radius ' +
+  'grid-row-gap grid-column-gap overflow-inline overflow-block text-decoration-style caret-color accent-color ' +
+  'list-style-position list-style-image object-position text-shadow background-origin background-attachment ' +
+  'font-stretch font-variant-numeric direction unicode-bidi columns column-rule').split(' ');
 
 function camel(name) {
   var out = '', up = false;
@@ -153,27 +213,69 @@ function camel(name) {
     getter(proto, c, get, set);
     if (c !== name) getter(proto, name, get, set);
   }
-  for (var i = 0; i < CSS_PROPS.length; i++) {
-    install(CSSStyleDeclaration.prototype, CSS_PROPS[i]);
-    install(ComputedStyle.prototype, CSS_PROPS[i]);
+  var all = CSS_PROPS.concat(COMPUTED_NAMES, CSS_LOGICAL), i;
+  for (i = 0; i < all.length; i++) {
+    install(CSSStyleDeclaration.prototype, all[i]);
+    install(ComputedStyle.prototype, all[i]);
   }
   getter(CSSStyleDeclaration.prototype, 'cssFloat', function () { return this.getPropertyValue('float'); }, function (v) { this.setProperty('float', v); });
-  getter(ComputedStyle.prototype, 'cssFloat', function () { return this.getPropertyValue('float'); });
+  getter(ComputedStyle.prototype, 'cssFloat', function () { return this.getPropertyValue('float'); }, function () { computedReadOnly('float'); });
+  for (i = 0; i < COMPUTED_NAMES.length; i++) {
+    (function (k) { getter(ComputedStyle.prototype, String(k), function () { return k < this.length ? COMPUTED_NAMES[k] : undefined; }); })(i);
+  }
 })();
+
+// Index access on inline declarations: style[i] is item(i). Getters on the prototype, added as
+// longer declaration blocks show up (a block never has more than its text allows).
+var STYLE_INDEXED = 0;
+function styleIndexUpTo(count) {
+  for (; STYLE_INDEXED < count; STYLE_INDEXED++) {
+    (function (k) {
+      getter(CSSStyleDeclaration.prototype, String(k), function () { var l = this._list(); return k < l.length ? l[k][0] : undefined; });
+    })(STYLE_INDEXED);
+  }
+}
+styleIndexUpTo(64);
 
 // ───────────────────────────── elements ─────────────────────────────
 
-class DOMRect {
-  constructor(x, y, w, h) { this.x = +x || 0; this.y = +y || 0; this.width = +w || 0; this.height = +h || 0; }
-  get top() { return this.y; }
-  get left() { return this.x; }
-  get right() { return this.x + this.width; }
-  get bottom() { return this.y + this.height; }
-  toJSON() { return { x: this.x, y: this.y, width: this.width, height: this.height, top: this.top, left: this.left, right: this.right, bottom: this.bottom }; }
-}
+// (DOMRect and the other geometry interfaces: 49_geometry.js)
 
 var SVG_TAGS = { svg: 1, path: 1, g: 1, rect: 1, circle: 1, ellipse: 1, line: 1, polygon: 1, polyline: 1, use: 1, defs: 1, symbol: 1, text: 1, tspan: 1, lineargradient: 1, radialgradient: 1, stop: 1, clippath: 1, mask: 1, pattern: 1, image: 1, foreignobject: 1 };
 var STYLE = Symbol('style'), CLASSES = Symbol('classList'), DATA = Symbol('dataset');
+// Attribute namespaces. Attributes are stored by qualified name; their namespace comes from the
+// standard's "adjust foreign attributes" table on SVG / MathML elements, or from what
+// setAttributeNS recorded on the element (NSATTRS: qualified name -> [namespace, prefix, local]).
+var XLINK_NS = 'http://www.w3.org/1999/xlink', XML_NS = 'http://www.w3.org/XML/1998/namespace', XMLNS_NS = 'http://www.w3.org/2000/xmlns/';
+var NSATTRS = Symbol('nsAttrs');
+var FOREIGN_ATTRS = {
+  'xlink:actuate': [XLINK_NS, 'xlink', 'actuate'], 'xlink:arcrole': [XLINK_NS, 'xlink', 'arcrole'],
+  'xlink:href': [XLINK_NS, 'xlink', 'href'], 'xlink:role': [XLINK_NS, 'xlink', 'role'],
+  'xlink:show': [XLINK_NS, 'xlink', 'show'], 'xlink:title': [XLINK_NS, 'xlink', 'title'],
+  'xlink:type': [XLINK_NS, 'xlink', 'type'], 'xml:lang': [XML_NS, 'xml', 'lang'],
+  'xml:space': [XML_NS, 'xml', 'space'], 'xmlns': [XMLNS_NS, null, 'xmlns'], 'xmlns:xlink': [XMLNS_NS, 'xmlns', 'xlink']
+};
+function attrInfo(el, q) {
+  var lq = q.toLowerCase(), rec = el[NSATTRS];
+  if (rec && rec[lq]) return rec[lq];
+  var f = n.ns(el) === 1 || n.ns(el) === 2 ? FOREIGN_ATTRS[lq] : undefined;
+  return f || [null, null, q];
+}
+function nsArg(ns) { return ns === null || ns === undefined || ns === '' ? null : String(ns); }
+// The qualified name of the attribute with namespace `ns` and local name `local`, or null.
+function findAttrNS(el, ns, local) {
+  ns = nsArg(ns); local = String(local).toLowerCase();
+  var names = n.attrNames(el);
+  for (var i = 0; i < names.length; i++) {
+    var info = attrInfo(el, names[i]);
+    if (info[0] === ns && String(info[2]).toLowerCase() === local) return names[i];
+  }
+  return null;
+}
+function attrNode(el, q, v) {
+  var info = attrInfo(el, q);
+  return { name: q, localName: info[2], prefix: info[1], namespaceURI: info[0], nodeName: q, value: v, nodeValue: v, specified: true, ownerElement: el };
+}
 
 function dataName(prop) {
   var out = 'data-';
@@ -217,13 +319,25 @@ function adjacent(el, where, node) {
     default: throw new DOMException('Invalid position', 'SyntaxError');
   }
 }
-function isRootScroller(el) { var t = n.tag(el); return t === 'html' || t === 'body'; }
+function isRootScroller(el) { var t = n.tag(el); return t === 'html' || (t === 'body' && !n.scrollPos(el)[2]); }
+// scrollIntoView's alignments and every scrolling call's `behavior`
+function scrollAlign(v, dflt) { var i = ['start', 'center', 'end', 'nearest'].indexOf(v); return i < 0 ? dflt : i; }
+function scrollBehavior(v) { return v === 'smooth' ? 2 : v === 'instant' ? 1 : 0; }
+// element.scrollTo / scrollBy: two numbers or { left, top, behavior }
+function elementScroll(el, x, y, by) {
+  var p = n.scrollPos(el), l = x, t = y, b = 0;
+  if (x !== null && typeof x === 'object') { l = x.left; t = x.top; b = scrollBehavior(x.behavior); }
+  l = l === undefined ? (by ? 0 : p[0]) : (+l || 0);
+  t = t === undefined ? (by ? 0 : p[1]) : (+t || 0);
+  if (by) { l += p[0]; t += p[1]; }
+  n.scrollSet(el, l, t, b);
+}
 
 class Element extends Node {
-  get tagName() { return n.tag(this).toUpperCase(); }
-  get localName() { return n.tag(this); }
-  get prefix() { return null; }
-  get namespaceURI() { return SVG_TAGS[n.tag(this)] ? 'http://www.w3.org/2000/svg' : 'http://www.w3.org/1999/xhtml'; }
+  get tagName() { return n.tagName(this); }
+  get localName() { return n.localName(this); }
+  get prefix() { return n.prefix(this); }
+  get namespaceURI() { return n.nsUri(this); }
   get id() { return n.getAttr(this, 'id') || ''; }
   set id(v) { n.setAttr(this, 'id', String(v)); }
   get className() { return n.getAttr(this, 'class') || ''; }
@@ -237,7 +351,7 @@ class Element extends Node {
 
   getAttribute(name) { return n.getAttr(this, String(name)); }
   setAttribute(name, value) { n.setAttr(this, String(name), String(value)); }
-  removeAttribute(name) { n.removeAttr(this, String(name)); }
+  removeAttribute(name) { if (this[NSATTRS]) delete this[NSATTRS][String(name).toLowerCase()]; n.removeAttr(this, String(name)); }
   hasAttribute(name) { return n.hasAttr(this, String(name)); }
   toggleAttribute(name, force) {
     name = String(name);
@@ -248,13 +362,34 @@ class Element extends Node {
   }
   getAttributeNames() { return n.attrNames(this); }
   hasAttributes() { return n.attrNames(this).length > 0; }
-  getAttributeNS(ns, name) { return n.getAttr(this, String(name)); }
-  setAttributeNS(ns, name, value) { n.setAttr(this, String(name), String(value)); }
-  removeAttributeNS(ns, name) { n.removeAttr(this, String(name)); }
-  hasAttributeNS(ns, name) { return n.hasAttr(this, String(name)); }
+  getAttributeNS(ns, local) { var q = findAttrNS(this, ns, local); return q === null ? null : n.getAttr(this, q); }
+  hasAttributeNS(ns, local) { return findAttrNS(this, ns, local) !== null; }
+  removeAttributeNS(ns, local) {
+    var q = findAttrNS(this, ns, local);
+    if (q === null) return;
+    if (this[NSATTRS]) delete this[NSATTRS][q.toLowerCase()];
+    n.removeAttr(this, q);
+  }
+  setAttributeNS(ns, qname, value) {
+    ns = nsArg(ns); qname = String(qname);
+    var c = qname.indexOf(':'), prefix = c >= 0 ? qname.slice(0, c) : null, local = c >= 0 ? qname.slice(c + 1) : qname;
+    if ((prefix !== null && ns === null) || (prefix === 'xml' && ns !== XML_NS) ||
+        ((prefix === 'xmlns' || qname === 'xmlns') !== (ns === XMLNS_NS)))
+      throw new DOMException('The namespace is not valid for this name', 'NamespaceError');
+    // an attribute with this namespace and local name keeps its qualified name
+    var q = findAttrNS(this, ns, local);
+    if (q === null) {
+      q = qname;
+      if (ns !== null) {
+        if (!this[NSATTRS]) hide(this, NSATTRS, {});
+        this[NSATTRS][q.toLowerCase()] = [ns, prefix, local];
+      }
+    }
+    n.setAttr(this, q, String(value));
+  }
   getAttributeNode(name) {
     var v = n.getAttr(this, String(name));
-    return v === null ? null : { name: String(name).toLowerCase(), localName: String(name).toLowerCase(), value: v, nodeValue: v, specified: true, ownerElement: this };
+    return v === null ? null : attrNode(this, String(name).toLowerCase(), v);
   }
   setAttributeNode(attr) {
     var old = this.getAttributeNode(attr.name);
@@ -271,7 +406,7 @@ class Element extends Node {
     var names = n.attrNames(this), out = [], self = this;
     for (var i = 0; i < names.length; i++) {
       var v = n.getAttr(this, names[i]);
-      out.push({ name: names[i], localName: names[i], nodeName: names[i], value: v, nodeValue: v, specified: true, ownerElement: this });
+      out.push(attrNode(this, names[i], v));
     }
     for (var j = 0; j < out.length; j++) if (!(out[j].name in out)) hide(out, out[j].name, out[j]);
     hide(out, 'item', function (i) { return this[i] || null; });
@@ -311,7 +446,7 @@ class Element extends Node {
   getElementsByClassName(names) { return nodeList(n.byClass(this, String(names))); }
 
   getBoundingClientRect() { var r = n.rect(this); return new DOMRect(r[0], r[1], r[2], r[3]); }
-  getClientRects() { var r = n.rect(this); return r[2] || r[3] ? [new DOMRect(r[0], r[1], r[2], r[3])] : []; }
+  getClientRects() { var r = n.rect(this); return geoRectList(r[2] || r[3] ? [new DOMRect(r[0], r[1], r[2], r[3])] : []); }
   get offsetParent() { return n.offsetParent(this); }
   get offsetLeft() { return Math.round(n.metrics(this)[0]); }
   get offsetTop() { return Math.round(n.metrics(this)[1]); }
@@ -323,13 +458,18 @@ class Element extends Node {
   get clientHeight() { return Math.round(n.metrics(this)[7]); }
   get scrollWidth() { return Math.round(n.metrics(this)[8]); }
   get scrollHeight() { return Math.round(n.metrics(this)[9]); }
-  get scrollTop() { return isRootScroller(this) ? n.viewport()[3] : 0; }
-  set scrollTop(v) { if (isRootScroller(this)) n.scrollTo(n.viewport()[2], +v || 0); }
-  get scrollLeft() { return isRootScroller(this) ? n.viewport()[2] : 0; }
-  set scrollLeft(v) { if (isRootScroller(this)) n.scrollTo(+v || 0, n.viewport()[3]); }
-  scrollIntoView() { var r = n.rect(this), v = n.viewport(); n.scrollTo(v[2], v[3] + r[1]); }
-  scrollTo(x, y) { if (isRootScroller(this)) g.scrollTo(x, y); }
-  scrollBy(x, y) { if (isRootScroller(this)) g.scrollBy(x, y); }
+  // the root (and a body that is not a scroll container of its own) answer for the viewport;
+  // other elements for themselves if they are scroll containers (natives_scroll.rs)
+  get scrollTop() { return isRootScroller(this) ? n.viewport()[3] : n.scrollPos(this)[1]; }
+  set scrollTop(v) { if (isRootScroller(this)) n.scrollTo(n.viewport()[2], +v || 0); else n.scrollSet(this, n.scrollPos(this)[0], +v || 0, 0); }
+  get scrollLeft() { return isRootScroller(this) ? n.viewport()[2] : n.scrollPos(this)[0]; }
+  set scrollLeft(v) { if (isRootScroller(this)) n.scrollTo(+v || 0, n.viewport()[3]); else n.scrollSet(this, +v || 0, n.scrollPos(this)[1], 0); }
+  scrollIntoView(arg) {
+    var o = arg === false ? { block: 'end' } : (arg !== null && typeof arg === 'object' ? arg : {});
+    n.scrollInto(this, scrollAlign(o.block, 0), scrollAlign(o.inline, 3), scrollBehavior(o.behavior));
+  }
+  scrollTo(x, y) { if (isRootScroller(this)) g.scrollTo(x, y); else elementScroll(this, x, y, false); }
+  scrollBy(x, y) { if (isRootScroller(this)) g.scrollBy(x, y); else elementScroll(this, x, y, true); }
   scroll(x, y) { this.scrollTo(x, y); }
   // pointer events go to this element until the buttons are up (only while one is down)
   setPointerCapture() {

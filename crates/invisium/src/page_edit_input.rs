@@ -56,7 +56,8 @@ impl Page {
     /// cancel what the key does), what it does, `keyup`.
     pub(crate) fn edit_key_own(&mut self, key: EditKey, ctrl: bool, shift: bool) -> PageAction {
         if !self.has_text_focus_own() {
-            return PageAction::None;
+            // the document's selection (`page_select_input.rs`)
+            return self.select_key(key, ctrl, shift);
         }
         let node = self.focus;
         self.dl.new_input();

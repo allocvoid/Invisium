@@ -428,6 +428,7 @@ fn scope(src: &str) -> invisium::worker::WorkerScope {
         module: false,
         name: String::new(),
         origin: "https://example.test".into(),
+        bitmaps: Default::default(),
     };
     invisium::worker::WorkerScope::new(start, invisium::StopHandle::new(), Box::new(NoImports), crate::loader::url_join())
 }
@@ -494,6 +495,7 @@ fn ctx(origin: &str, document_url: &str, top: &str) -> crate::worker_thread::Ctx
         origin: origin.into(),
         document_url: document_url.into(),
         stop: invisium::StopHandle::new(),
+        bitmaps: Default::default(),
     };
     crate::worker_thread::Ctx {
         req,

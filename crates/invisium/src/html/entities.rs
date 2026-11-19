@@ -1,117 +1,30 @@
-//! Named character references. The full HTML table has 2,231 names; this is the subset that
-//! actually appears on the web (all of HTML 4 plus the common HTML5 additions).
+//! Character references: the HTML standard's full table of 2,231 named references (2,125 names,
+//! 106 of which also work without `;`), generated into `entities_table.rs`, plus numeric ones.
 
-use std::collections::HashMap;
-use std::sync::OnceLock;
+use super::entities_table::{INDEX, NAMES, VALUES};
 
-static ENTITIES: &[(&str, &str)] = &[
-    ("amp", "&"), ("lt", "<"), ("gt", ">"), ("quot", "\""), ("apos", "'"), ("nbsp", "\u{a0}"),
-    ("iexcl", "¡"), ("cent", "¢"), ("pound", "£"), ("curren", "¤"), ("yen", "¥"), ("brvbar", "¦"),
-    ("sect", "§"), ("uml", "¨"), ("copy", "©"), ("ordf", "ª"), ("laquo", "«"), ("not", "¬"),
-    ("shy", "\u{ad}"), ("reg", "®"), ("macr", "¯"), ("deg", "°"), ("plusmn", "±"), ("sup2", "²"),
-    ("sup3", "³"), ("acute", "´"), ("micro", "µ"), ("para", "¶"), ("middot", "·"), ("cedil", "¸"),
-    ("sup1", "¹"), ("ordm", "º"), ("raquo", "»"), ("frac14", "¼"), ("frac12", "½"), ("frac34", "¾"),
-    ("iquest", "¿"), ("Agrave", "À"), ("Aacute", "Á"), ("Acirc", "Â"), ("Atilde", "Ã"), ("Auml", "Ä"),
-    ("Aring", "Å"), ("AElig", "Æ"), ("Ccedil", "Ç"), ("Egrave", "È"), ("Eacute", "É"), ("Ecirc", "Ê"),
-    ("Euml", "Ë"), ("Igrave", "Ì"), ("Iacute", "Í"), ("Icirc", "Î"), ("Iuml", "Ï"), ("ETH", "Ð"),
-    ("Ntilde", "Ñ"), ("Ograve", "Ò"), ("Oacute", "Ó"), ("Ocirc", "Ô"), ("Otilde", "Õ"), ("Ouml", "Ö"),
-    ("times", "×"), ("Oslash", "Ø"), ("Ugrave", "Ù"), ("Uacute", "Ú"), ("Ucirc", "Û"), ("Uuml", "Ü"),
-    ("Yacute", "Ý"), ("THORN", "Þ"), ("szlig", "ß"), ("agrave", "à"), ("aacute", "á"), ("acirc", "â"),
-    ("atilde", "ã"), ("auml", "ä"), ("aring", "å"), ("aelig", "æ"), ("ccedil", "ç"), ("egrave", "è"),
-    ("eacute", "é"), ("ecirc", "ê"), ("euml", "ë"), ("igrave", "ì"), ("iacute", "í"), ("icirc", "î"),
-    ("iuml", "ï"), ("eth", "ð"), ("ntilde", "ñ"), ("ograve", "ò"), ("oacute", "ó"), ("ocirc", "ô"),
-    ("otilde", "õ"), ("ouml", "ö"), ("divide", "÷"), ("oslash", "ø"), ("ugrave", "ù"), ("uacute", "ú"),
-    ("ucirc", "û"), ("uuml", "ü"), ("yacute", "ý"), ("thorn", "þ"), ("yuml", "ÿ"),
-    ("OElig", "Œ"), ("oelig", "œ"), ("Scaron", "Š"), ("scaron", "š"), ("Yuml", "Ÿ"), ("fnof", "ƒ"),
-    ("circ", "ˆ"), ("tilde", "˜"),
-    ("Alpha", "Α"), ("Beta", "Β"), ("Gamma", "Γ"), ("Delta", "Δ"), ("Epsilon", "Ε"), ("Zeta", "Ζ"),
-    ("Eta", "Η"), ("Theta", "Θ"), ("Iota", "Ι"), ("Kappa", "Κ"), ("Lambda", "Λ"), ("Mu", "Μ"),
-    ("Nu", "Ν"), ("Xi", "Ξ"), ("Omicron", "Ο"), ("Pi", "Π"), ("Rho", "Ρ"), ("Sigma", "Σ"),
-    ("Tau", "Τ"), ("Upsilon", "Υ"), ("Phi", "Φ"), ("Chi", "Χ"), ("Psi", "Ψ"), ("Omega", "Ω"),
-    ("alpha", "α"), ("beta", "β"), ("gamma", "γ"), ("delta", "δ"), ("epsilon", "ε"), ("zeta", "ζ"),
-    ("eta", "η"), ("theta", "θ"), ("iota", "ι"), ("kappa", "κ"), ("lambda", "λ"), ("mu", "μ"),
-    ("nu", "ν"), ("xi", "ξ"), ("omicron", "ο"), ("pi", "π"), ("rho", "ρ"), ("sigmaf", "ς"),
-    ("sigma", "σ"), ("tau", "τ"), ("upsilon", "υ"), ("phi", "φ"), ("chi", "χ"), ("psi", "ψ"),
-    ("omega", "ω"), ("thetasym", "ϑ"), ("upsih", "ϒ"), ("piv", "ϖ"),
-    ("ensp", "\u{2002}"), ("emsp", "\u{2003}"), ("thinsp", "\u{2009}"), ("zwnj", "\u{200c}"),
-    ("zwj", "\u{200d}"), ("lrm", "\u{200e}"), ("rlm", "\u{200f}"), ("ndash", "–"), ("mdash", "—"),
-    ("lsquo", "‘"), ("rsquo", "’"), ("sbquo", "‚"), ("ldquo", "“"), ("rdquo", "”"), ("bdquo", "„"),
-    ("dagger", "†"), ("Dagger", "‡"), ("bull", "•"), ("hellip", "…"), ("permil", "‰"), ("prime", "′"),
-    ("Prime", "″"), ("lsaquo", "‹"), ("rsaquo", "›"), ("oline", "‾"), ("frasl", "⁄"), ("euro", "€"),
-    ("image", "ℑ"), ("weierp", "℘"), ("real", "ℜ"), ("trade", "™"), ("alefsym", "ℵ"),
-    ("larr", "←"), ("uarr", "↑"), ("rarr", "→"), ("darr", "↓"), ("harr", "↔"), ("crarr", "↵"),
-    ("lArr", "⇐"), ("uArr", "⇑"), ("rArr", "⇒"), ("dArr", "⇓"), ("hArr", "⇔"),
-    ("forall", "∀"), ("part", "∂"), ("exist", "∃"), ("empty", "∅"), ("nabla", "∇"), ("isin", "∈"),
-    ("notin", "∉"), ("ni", "∋"), ("prod", "∏"), ("sum", "∑"), ("minus", "−"), ("lowast", "∗"),
-    ("radic", "√"), ("prop", "∝"), ("infin", "∞"), ("ang", "∠"), ("and", "∧"), ("or", "∨"),
-    ("cap", "∩"), ("cup", "∪"), ("int", "∫"), ("there4", "∴"), ("sim", "∼"), ("cong", "≅"),
-    ("asymp", "≈"), ("ne", "≠"), ("equiv", "≡"), ("le", "≤"), ("ge", "≥"), ("sub", "⊂"),
-    ("sup", "⊃"), ("nsub", "⊄"), ("sube", "⊆"), ("supe", "⊇"), ("oplus", "⊕"), ("otimes", "⊗"),
-    ("perp", "⊥"), ("sdot", "⋅"), ("lceil", "⌈"), ("rceil", "⌉"), ("lfloor", "⌊"), ("rfloor", "⌋"),
-    ("lang", "〈"), ("rang", "〉"), ("loz", "◊"), ("spades", "♠"), ("clubs", "♣"), ("hearts", "♥"),
-    ("diams", "♦"),
-    // common HTML5 additions
-    ("AMP", "&"), ("LT", "<"), ("GT", ">"), ("QUOT", "\""), ("COPY", "©"), ("REG", "®"),
-    ("hyphen", "‐"), ("dash", "‐"), ("check", "✓"), ("checkmark", "✓"), ("cross", "✗"),
-    ("star", "☆"), ("starf", "★"), ("bigstar", "★"), ("phone", "☎"), ("female", "♀"), ("male", "♂"),
-    ("num", "#"), ("excl", "!"), ("percnt", "%"), ("lpar", "("), ("rpar", ")"), ("ast", "*"),
-    ("plus", "+"), ("comma", ","), ("period", "."), ("sol", "/"), ("colon", ":"), ("semi", ";"),
-    ("equals", "="), ("quest", "?"), ("commat", "@"), ("lsqb", "["), ("lbrack", "["), ("bsol", "\\"),
-    ("rsqb", "]"), ("rbrack", "]"), ("Hat", "^"), ("lowbar", "_"), ("grave", "`"), ("lcub", "{"),
-    ("lbrace", "{"), ("verbar", "|"), ("vert", "|"), ("rcub", "}"), ("rbrace", "}"), ("dollar", "$"),
-    ("Tab", "\t"), ("NewLine", "\n"), ("nbsp", "\u{a0}"), ("NoBreak", "\u{2060}"),
-    ("ZeroWidthSpace", "\u{200b}"), ("hairsp", "\u{200a}"), ("numsp", "\u{2007}"), ("puncsp", "\u{2008}"),
-    ("emsp13", "\u{2004}"), ("emsp14", "\u{2005}"), ("mldr", "…"), ("nldr", "‥"), ("centerdot", "·"),
-    ("bullet", "•"), ("caret", "⁁"), ("hybull", "⁃"), ("horbar", "―"), ("Vert", "‖"),
-    ("triangleright", "▹"), ("triangleleft", "◃"), ("rtrif", "▸"), ("ltrif", "◂"), ("utrif", "▴"),
-    ("dtrif", "▾"), ("rtri", "▹"), ("ltri", "◃"), ("utri", "▵"), ("dtri", "▿"), ("squ", "□"),
-    ("squf", "▪"), ("blk14", "░"), ("blk12", "▒"), ("blk34", "▓"), ("block", "█"), ("cir", "○"),
-    ("xcirc", "◯"), ("larrhk", "↩"), ("rarrhk", "↪"), ("nearr", "↗"), ("searr", "↘"), ("swarr", "↙"),
-    ("nwarr", "↖"), ("varr", "↕"), ("lsh", "↰"), ("rsh", "↱"), ("map", "↦"), ("rarrw", "↝"),
-    ("xlarr", "⟵"), ("xrarr", "⟶"), ("xharr", "⟷"), ("Larr", "↞"), ("Rarr", "↠"),
-    ("leftarrow", "←"), ("rightarrow", "→"), ("uparrow", "↑"), ("downarrow", "↓"),
-    ("LeftArrow", "←"), ("RightArrow", "→"), ("UpArrow", "↑"), ("DownArrow", "↓"),
-    ("approx", "≈"), ("ap", "≈"), ("leq", "≤"), ("geq", "≥"), ("neq", "≠"), ("pm", "±"), ("mp", "∓"),
-    ("half", "½"), ("frac13", "⅓"), ("frac23", "⅔"), ("frac15", "⅕"), ("frac18", "⅛"),
-    ("ell", "ℓ"), ("hbar", "ℏ"), ("planck", "ℏ"), ("angst", "Å"), ("ohm", "Ω"), ("mho", "℧"),
-    ("naturals", "ℕ"), ("integers", "ℤ"), ("rationals", "ℚ"), ("reals", "ℝ"), ("complexes", "ℂ"),
-    ("setminus", "∖"), ("compfn", "∘"), ("Sqrt", "√"), ("vellip", "⋮"), ("ctdot", "⋯"), ("dtdot", "⋱"),
-    ("lt", "<"), ("ll", "≪"), ("gg", "≫"), ("sbquo", "‚"), ("lsquor", "‚"), ("ldquor", "„"),
-    ("rdquor", "”"), ("rsquor", "’"), ("OpenCurlyQuote", "‘"), ("CloseCurlyQuote", "’"),
-    ("OpenCurlyDoubleQuote", "“"), ("CloseCurlyDoubleQuote", "”"), ("fflig", "ﬀ"), ("filig", "ﬁ"),
-    ("fllig", "ﬂ"), ("inodot", "ı"), ("imath", "ı"), ("Scedil", "Ş"), ("scedil", "ş"),
-    ("Ccaron", "Č"), ("ccaron", "č"), ("Zcaron", "Ž"), ("zcaron", "ž"), ("Lstrok", "Ł"),
-    ("lstrok", "ł"), ("Nacute", "Ń"), ("nacute", "ń"), ("Sacute", "Ś"), ("sacute", "ś"),
-    ("Zacute", "Ź"), ("zacute", "ź"), ("Zdot", "Ż"), ("zdot", "ż"), ("Cacute", "Ć"), ("cacute", "ć"),
-    ("Eogon", "Ę"), ("eogon", "ę"), ("Aogon", "Ą"), ("aogon", "ą"), ("Rcaron", "Ř"), ("rcaron", "ř"),
-    ("Ecaron", "Ě"), ("ecaron", "ě"), ("Uring", "Ů"), ("uring", "ů"), ("Gbreve", "Ğ"), ("gbreve", "ğ"),
-    ("Idot", "İ"), ("odblac", "ő"), ("Odblac", "Ő"), ("udblac", "ű"), ("Udblac", "Ű"),
-    ("amacr", "ā"), ("emacr", "ē"), ("imacr", "ī"), ("omacr", "ō"), ("umacr", "ū"),
-    ("copysr", "℗"), ("sung", "♪"), ("flat", "♭"), ("natural", "♮"), ("sharp", "♯"),
-    ("spadesuit", "♠"), ("clubsuit", "♣"), ("heartsuit", "♥"), ("diamondsuit", "♦"),
-    ("larrb", "⇤"), ("rarrb", "⇥"), ("cularr", "↶"), ("curarr", "↷"), ("olarr", "↺"), ("orarr", "↻"),
-    ("lharu", "↼"), ("rharu", "⇀"), ("rlarr", "⇄"), ("lrarr", "⇆"), ("udarr", "⇅"),
-    ("bull", "•"), ("middot", "·"), ("boxh", "─"), ("boxv", "│"), ("boxdr", "┌"), ("boxdl", "┐"),
-    ("boxur", "└"), ("boxul", "┘"), ("boxvr", "├"), ("boxvl", "┤"), ("boxhd", "┬"), ("boxhu", "┴"),
-    ("boxvh", "┼"),
-];
+/// Longest name in the table (`CounterClockwiseContourIntegral`).
+const MAX_NAME: usize = 32;
 
-/// The legacy names that are recognised even without a trailing semicolon.
-static NO_SEMICOLON: &[&str] = &[
-    "amp", "lt", "gt", "quot", "nbsp", "copy", "reg", "AMP", "LT", "GT", "QUOT", "COPY", "REG", "deg",
-    "laquo", "raquo", "middot", "para", "sect", "pound", "yen", "cent", "times", "divide", "plusmn",
-    "frac12", "frac14", "frac34", "sup1", "sup2", "sup3", "shy", "iexcl", "iquest", "micro", "not",
-    "acute", "cedil", "uml", "macr", "ordf", "ordm", "curren", "brvbar", "szlig", "eacute", "egrave",
-    "aacute", "agrave", "auml", "ouml", "uuml", "Auml", "Ouml", "Uuml", "ntilde", "ccedil",
-];
-
-fn table() -> &'static HashMap<&'static str, &'static str> {
-    static T: OnceLock<HashMap<&'static str, &'static str>> = OnceLock::new();
-    T.get_or_init(|| ENTITIES.iter().copied().collect())
+fn find(name: &[u8]) -> Option<usize> {
+    INDEX
+        .binary_search_by(|&(ns, _, nl, _)| NAMES.as_bytes()[ns as usize..ns as usize + (nl & 0x7f) as usize].cmp(name))
+        .ok()
 }
 
+pub(super) fn value(i: usize) -> &'static str {
+    let (_, vs, _, vl) = INDEX[i];
+    &VALUES[vs as usize..vs as usize + vl as usize]
+}
+
+/// The replacement for `&name;` (`name` without the `;`).
 pub fn lookup(name: &str) -> Option<&'static str> {
-    table().get(name).copied()
+    find(name.as_bytes()).map(value)
+}
+
+/// The replacement for `&name` without a `;` (the legacy names only).
+pub fn lookup_legacy(name: &str) -> Option<&'static str> {
+    find(name.as_bytes()).filter(|&i| INDEX[i].2 & 0x80 != 0).map(value)
 }
 
 fn numeric(code: u32) -> char {
@@ -162,8 +75,10 @@ pub fn decode(s: &str, in_attr: bool) -> String {
                 replacement = Some(numeric(code).to_string());
             }
         } else {
+            // the standard's longest match: `&name;` with the whole alphanumeric run, else the
+            // longest legacy prefix without `;`
             let mut j = 0;
-            while j < rest.len() && j < 32 && rest[j].is_ascii_alphanumeric() {
+            while j < rest.len() && j <= MAX_NAME && rest[j].is_ascii_alphanumeric() {
                 j += 1;
             }
             if j > 0 {
@@ -175,16 +90,13 @@ pub fn decode(s: &str, in_attr: bool) -> String {
                     }
                 }
                 if replacement.is_none() {
-                    // longest legacy prefix without semicolon
-                    for len in (2..=j.min(6)).rev() {
-                        let prefix = &name[..len];
-                        if NO_SEMICOLON.contains(&prefix) {
+                    for len in (2..=j.min(8)).rev() {
+                        if let Some(v) = lookup_legacy(&name[..len]) {
                             let next = rest.get(len).copied();
-                            let blocked =
-                                in_attr && next.map_or(false, |c| c == b'=' || c.is_ascii_alphanumeric());
+                            let blocked = in_attr && next.map_or(false, |c| c == b'=' || c.is_ascii_alphanumeric());
                             if !blocked {
                                 consumed = len;
-                                replacement = lookup(prefix).map(|v| v.to_string());
+                                replacement = Some(v.to_string());
                             }
                             break;
                         }
@@ -206,17 +118,4 @@ pub fn decode(s: &str, in_attr: bool) -> String {
     }
     out.push_str(&s[start..]);
     out
-}
-
-#[cfg(test)]
-mod tests {
-    use super::decode;
-
-    #[test]
-    fn decodes() {
-        assert_eq!(decode("a &amp; b &lt;c&gt; &#65;&#x42; &nbsp;x", false), "a & b <c> AB \u{a0}x");
-        assert_eq!(decode("&copy 2024 &unknown; &", false), "© 2024 &unknown; &");
-        assert_eq!(decode("?a=1&copy=2&amp;b=3", true), "?a=1&copy=2&b=3");
-        assert_eq!(decode("&#150;&#8212;", false), "–—");
-    }
 }

@@ -75,6 +75,11 @@ impl<'a> Parser<'a> {
     }
 
     pub fn assign(&mut self, no_in: bool) -> PResult<Expr> {
+        if self.skip.is_some() {
+            if let Some(e) = self.skip_arrow()? {
+                return Ok(e);
+            }
+        }
         self.enter()?;
         let r = self.assign_inner(no_in);
         self.leave();

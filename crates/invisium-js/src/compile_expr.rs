@@ -323,6 +323,7 @@ impl Compiler {
                 self.emit(Op::DirectEval(argc, idx));
             }
             Expr::Call { callee, args, optional, pos } => {
+                self.lazy.eager_next = crate::lazy_check::called_on_the_spot(callee);
                 let method = self.callee(callee)?;
                 if *optional {
                     self.opt_jump(if method { 2 } else { 1 });

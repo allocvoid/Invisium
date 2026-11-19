@@ -33,6 +33,20 @@ them out in this project's own format. No code from those crates is included
 in this repository, and neither crate is a dependency of the regular
 expression engine.
 
+Data derived from the HTML Standard
+-----------------------------------
+
+crates/invisium/src/html/entities_table.rs
+    The named character references of the HTML Standard: the names and the
+    characters they stand for. Written out in this project's own format by
+    crates/invisium/tools/gen_entities.py from the copy of that table in
+    Python's standard library (html.entities.html5). No code is included,
+    only the table.
+
+    HTML Standard: Copyright (c) WHATWG (Apple, Google, Mozilla, Microsoft).
+    Licensed under the Creative Commons Attribution 4.0 International
+    License: https://creativecommons.org/licenses/by/4.0/
+
 -------------------------------------------------------------------------------
 
 UNICODE LICENSE V3

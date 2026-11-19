@@ -136,6 +136,23 @@ pub struct Function {
     pub pos: Pos,
     /// Source text (for Function.prototype.toString).
     pub source: (usize, usize),
+    pub reparse: Reparse,
+}
+
+/// Where a function's text can be read again (lazy compilation, `lazy.rs`).
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Reparse {
+    /// Byte offset of the parameter list's `(` (an arrow: its first token).
+    pub entry: u32,
+    /// Byte offset just past the function's text; 0 for a function the compiler made.
+    pub end: u32,
+    /// Line and column of `entry`.
+    pub line: u32,
+    pub col: u32,
+    /// The parser context at `entry` (`Parser::ctx_bits`).
+    pub ctx: u16,
+    /// Read again with its body skipped: compiled from its record (`lazy::Rec`).
+    pub skipped: bool,
 }
 
 #[derive(Clone, Debug)]

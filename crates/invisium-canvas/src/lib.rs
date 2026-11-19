@@ -7,6 +7,7 @@
 //! The public items in this file are the contract; see `docs/agents/CANVAS.md`.
 
 pub use invisium_draw::{FontId, FontMetrics, Glyph, GlyphBitmap};
+pub use path2d::{Path2d, LENT_PATH};
 
 mod budget;
 mod composite;
@@ -16,6 +17,7 @@ mod geom;
 mod image;
 mod paint;
 mod path;
+mod path2d;
 mod raster;
 mod shadow;
 mod state;

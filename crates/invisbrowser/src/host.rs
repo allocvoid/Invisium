@@ -258,10 +258,32 @@ impl PageHost {
             }
             ToPage::Wheel { x, y, dy } => {
                 let Some(lp) = self.page.as_mut() else { return };
-                if lp.page.scroll_frame_at(x, y, 0.0, dy) {
+                // frames and scroll containers under the pointer take what they can, innermost
+                // first; the rest glides the document
+                let (_, left) = lp.page.wheel_at(x, y, 0.0, dy);
+                if left != dy {
                     self.out.push(FromPage::Redraw);
-                } else {
-                    self.out.push(FromPage::WheelLeft { dy });
+                }
+                if left != 0.0 {
+                    self.out.push(FromPage::WheelLeft { dy: left });
+                }
+            }
+            ToPage::WheelSeen { x, y, dy } => {
+                let Some(lp) = self.page.as_mut() else { return };
+                lp.page.wheel_event(x, y, dy, false);
+                self.run_scripts(now, true, true);
+            }
+            ToPage::KeyScroll(key) => {
+                let Some(lp) = self.page.as_mut() else { return };
+                match lp.page.key_scroll(key) {
+                    Ok((_, 0.0)) => self.out.push(FromPage::Redraw),
+                    Ok((_, dy)) => self.out.push(FromPage::WheelLeft { dy }),
+                    // Home / End that no container took: the document's top or end
+                    Err(top) => {
+                        if lp.page.scroll_to(0.0, if top { 0.0 } else { f32::MAX }) {
+                            self.out.push(FromPage::Redraw);
+                        }
+                    }
                 }
             }
             ToPage::ScrollTo { x, y } => {
@@ -292,14 +314,14 @@ impl PageHost {
                             lp.page.blur();
                             PageAction::Redraw
                         }
+                        // and otherwise the page's selection goes
+                        PageAction::None if lp.page.clear_selection() => PageAction::Redraw,
                         a => a,
                     },
                     K::Blur => {
                         lp.page.blur();
                         PageAction::Redraw
                     }
-                    K::Home if lp.page.scroll_to(0.0, 0.0) => PageAction::Redraw,
-                    K::End if lp.page.scroll_to(0.0, f32::MAX) => PageAction::Redraw,
                     _ => PageAction::None,
                 };
                 self.user_action(a);
@@ -482,6 +504,9 @@ impl PageHost {
             s.content = lp.page.content_size();
             s.viewport = lp.page.viewport();
             s.text_focus = lp.page.has_text_focus();
+            s.selection = lp.page.has_selection();
+            s.key_inner = lp.page.keys_go_inside();
+            s.wheel_free = !lp.page.wheel_needs_page();
             s.wants_frame = lp.page.wants_frame();
             s.next_timer_ms = lp.page.next_timer_ms();
         }

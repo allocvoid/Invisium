@@ -4,7 +4,7 @@
 //! hoisted functions and `undefined` vars (run at link time), `body` runs the statements (an
 //! async function when the module awaits at top level).
 
-use crate::analyze::{analyze, var_names};
+use crate::analyze::{analyze_tree, var_names};
 use crate::ast::*;
 use crate::bytecode::*;
 use crate::compiler::*;
@@ -28,26 +28,29 @@ fn err(msg: String, pos: Pos) -> ParseError {
     ParseError { message: msg, line: pos.line, column: pos.col }
 }
 
-pub fn compile_module(prog: &Program, info: ModuleInfo, source: Arc<[char]>, url: &str) -> CResult<ModuleCode> {
+pub fn compile_module(prog: &Program, info: ModuleInfo, source: Arc<str>, url: &str) -> CResult<ModuleCode> {
     // the module scope: import.meta, imports, vars and functions, lexical declarations
     let mut bindings: Vec<Binding> = Vec::new();
-    let add = |bindings: &mut Vec<Binding>, name: &str, kind: BKind| {
+    // name -> index in `bindings` (first occurrence; names are never repeated)
+    let mut at: HashMap<String, usize> = HashMap::new();
+    let add = |bindings: &mut Vec<Binding>, at: &mut HashMap<String, usize>, name: &str, kind: BKind| {
         let slot = bindings.len() as u32;
+        at.entry(name.to_string()).or_insert(bindings.len());
         bindings.push(Binding { name: name.to_string(), loc: Loc::Env(slot), kind });
     };
-    add(&mut bindings, "*meta*", BKind::Const);
+    add(&mut bindings, &mut at, "*meta*", BKind::Const);
     for im in &info.imports {
-        if bindings.iter().any(|b| b.name == im.local) {
+        if at.contains_key(&im.local) {
             return Err(err(format!("Identifier '{}' has already been declared", im.local), im.pos));
         }
-        add(&mut bindings, &im.local, if im.import_name.is_some() { BKind::Import } else { BKind::Const });
+        add(&mut bindings, &mut at, &im.local, if im.import_name.is_some() { BKind::Import } else { BKind::Const });
     }
     let n_imports = bindings.len();
     let mut vars = Vec::new();
     var_names(&prog.body, &mut vars);
     let lex = Compiler::lexical_names(&prog.body);
     for (name, kind) in vars.iter().map(|v| (v.clone(), BKind::Var)).chain(lex.iter().cloned()) {
-        if let Some(i) = bindings.iter().position(|b| b.name == name) {
+        if let Some(&i) = at.get(&name) {
             let clash = i < n_imports || kind != BKind::Var || bindings[i].kind != BKind::Var;
             if clash {
                 let pos = prog.body.first().map(|s| s.pos).unwrap_or_default();
@@ -55,7 +58,7 @@ pub fn compile_module(prog: &Program, info: ModuleInfo, source: Arc<[char]>, url
             }
             continue;
         }
-        add(&mut bindings, &name, kind);
+        add(&mut bindings, &mut at, &name, kind);
     }
     let slots: HashMap<String, u32> = bindings.iter().filter_map(|b| match b.loc {
         Loc::Env(s) => Some((b.name.clone(), s)),
@@ -79,14 +82,16 @@ pub fn compile_module(prog: &Program, info: ModuleInfo, source: Arc<[char]>, url
         }
     }
     let nslots = bindings.len() as u32;
-    let mut c = Compiler { fns: Vec::new(), names: Vec::new(), name_map: HashMap::new(), source, script: url.into(), depth: 0, dyn_count: 0, dynamic: false };
-    c.new_fn(FuncKind::Normal, true, HashSet::new(), false);
+    let mut c = Compiler { fns: Vec::new(), names: Vec::new(), name_map: HashMap::new(), source, script: url.into(), depth: 0, dyn_count: 0, dynamic: false, refs_memo: Default::default(), source_charge: 0, lazy: Default::default() };
+    let (refs, memo) = analyze_tree(&[], None, &prog.body);
+    c.refs_memo = memo;
+    c.new_fn(FuncKind::Normal, true, Default::default(), false);
     c.f().capture_all = true;
     c.f().scopes.push(Scope { bindings, env: true, env_slots: nslots, ..Default::default() });
     let len = c.source.len();
 
     // init: `var`s start as undefined, function declarations are created
-    c.new_fn(FuncKind::Arrow, true, HashSet::new(), false);
+    c.new_fn(FuncKind::Arrow, true, Default::default(), false);
     c.f().scopes.push(Scope::default());
     for v in &vars {
         c.emit(Op::Undef);
@@ -98,7 +103,6 @@ pub fn compile_module(prog: &Program, info: ModuleInfo, source: Arc<[char]>, url
     let init = Arc::new(c.finish_fn(Vec::new(), 0, (0, len)));
 
     // body: everything else, in order
-    let refs = analyze(&[], None, &prog.body);
     c.new_fn(FuncKind::Arrow, true, refs.inner, false);
     c.f().capture_all = refs.has_eval;
     c.f().is_async = info.has_tla;
@@ -111,5 +115,6 @@ pub fn compile_module(prog: &Program, info: ModuleInfo, source: Arc<[char]>, url
     c.emit(Op::Undef);
     c.emit(Op::Return);
     let body = Arc::new(c.finish_fn(Vec::new(), 0, (0, len)));
+    c.freeze_lazy();
     Ok(ModuleCode { names: c.names, init, body, nslots, slots, meta_slot: 0, info })
 }

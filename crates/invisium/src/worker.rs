@@ -26,6 +26,38 @@ pub fn track_activity(on: bool) {
     crate::script::activity::set_tracking(on);
 }
 
+/// Bytes of pixels the `ImageBitmap`s of one tab hold: its documents and its workers (on
+/// their own threads) count against one budget. A page hands its counter to every worker it
+/// starts (`WorkerRequest::start`).
+#[derive(Clone, Default, Debug)]
+pub struct BitmapShare(std::sync::Arc<std::sync::atomic::AtomicUsize>);
+
+impl BitmapShare {
+    pub(crate) fn get(&self) -> usize {
+        self.0.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// Count `n` more bytes if the total stays within `budget`.
+    // (`fetch_update`: stable since Rust 1.45; newer compilers call it `try_update` and mark
+    // the old name deprecated, which the project's minimum, 1.92, does not have)
+    #[allow(deprecated)]
+    pub(crate) fn try_add(&self, n: usize, budget: usize) -> bool {
+        use std::sync::atomic::Ordering::Relaxed;
+        self.0.fetch_update(Relaxed, Relaxed, |v| v.checked_add(n).filter(|&t| t <= budget)).is_ok()
+    }
+
+    /// Count `n` more bytes whatever the total (a document joining its tab with what it has).
+    pub(crate) fn add(&self, n: usize) {
+        self.0.fetch_add(n, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    #[allow(deprecated)]
+    pub(crate) fn sub(&self, n: usize) {
+        use std::sync::atomic::Ordering::Relaxed;
+        let _ = self.0.fetch_update(Relaxed, Relaxed, |v| Some(v.saturating_sub(n)));
+    }
+}
+
 /// The most modules a module worker's graph (or one dynamic `import()`) may load.
 const MAX_MODULES: usize = 2000;
 /// What one `pump` hands out at most (posts, and their bytes; the first always goes) and
@@ -49,6 +81,8 @@ pub struct WorkerStart {
     /// The owner document's origin ("null" if opaque): `location.origin` of a `blob:` or
     /// `data:` worker.
     pub origin: String,
+    /// The owner tab's `ImageBitmap` budget (the worker's bitmaps count against it).
+    pub bitmaps: BitmapShare,
 }
 
 /// An error nobody in the worker handled, for the owner's `error` event (an `ErrorEvent`).
@@ -118,6 +152,7 @@ impl WorkerScope {
             let mut st = eng.state().borrow_mut();
             st.page.url.clone_from(&start.url);
             st.page.base_url.clone_from(&start.url);
+            st.page.img.join_bitmaps(&start.bitmaps);
             st.worker = Some(Box::new(WorkerSide::new(env, start.id, start.name.clone(), start.origin.clone(), start.module)));
             // a worker hears only from its owner: only modules posted to it are its own
             st.clone.receiving = Some(Channel { worker: start.id, to_worker: true });

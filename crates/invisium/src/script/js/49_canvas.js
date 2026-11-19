@@ -32,24 +32,31 @@ var CanvasPattern = noNew('CanvasPattern');
 Object.defineProperty(CanvasGradient.prototype, Symbol.toStringTag, { value: 'CanvasGradient', configurable: true });
 Object.defineProperty(CanvasPattern.prototype, Symbol.toStringTag, { value: 'CanvasPattern', configurable: true });
 
+// Pixels as ImageData has them (one class for pages and workers).
 class ImageData {
-  constructor(a, b, c) {
+  constructor(a, b, c, settings) {
     var data, width, height;
-    if (typeof a === 'number') {
+    if (arguments.length < 2) throw new TypeError("Failed to construct 'ImageData': 2 arguments required, but only " + arguments.length + ' present.');
+    if (typeof a === 'number' || !(a instanceof Uint8ClampedArray)) {
+      if (typeof a === 'object' && a !== null) throw new TypeError("Failed to construct 'ImageData': parameter 1 is not of type 'Uint8ClampedArray'");
       width = a >>> 0; height = b >>> 0;
       if (!width || !height) throw new DOMException('The source width or height is zero.', 'IndexSizeError');
+      if (width * height * 4 > 0x7fffffff) throw new RangeError('The requested image size exceeds the supported range.');
       data = new Uint8ClampedArray(width * height * 4);
     } else {
       data = a; width = b >>> 0;
-      if (!(data instanceof Uint8ClampedArray)) throw new TypeError("Failed to construct 'ImageData': parameter 1 is not of type 'Uint8ClampedArray'");
-      if (!width || data.length % 4 || (data.length / 4) % width) throw new DOMException('The input data length is not a multiple of (4 * width).', 'InvalidStateError');
+      if (!data.length) throw new DOMException('The input data has zero elements.', 'InvalidStateError');
+      if (data.length % 4) throw new DOMException('The input data length is not a multiple of 4.', 'InvalidStateError');
+      if (!width) throw new DOMException('The source width is zero or not a number.', 'IndexSizeError');
+      if ((data.length / 4) % width) throw new DOMException('The input data length is not a multiple of (4 * width).', 'IndexSizeError');
       height = c === undefined ? data.length / 4 / width : c >>> 0;
       if (height * width * 4 !== data.length) throw new DOMException('The input data length is not equal to (4 * width * height).', 'IndexSizeError');
     }
+    var space = settings && settings.colorSpace === 'display-p3' ? 'display-p3' : 'srgb';
     Object.defineProperty(this, 'data', { value: data, enumerable: true });
     Object.defineProperty(this, 'width', { value: width, enumerable: true });
     Object.defineProperty(this, 'height', { value: height, enumerable: true });
-    Object.defineProperty(this, 'colorSpace', { value: 'srgb', enumerable: true });
+    Object.defineProperty(this, 'colorSpace', { value: space, enumerable: true });
   }
 }
 
@@ -68,10 +75,10 @@ n.canvasSetup([Float32Array, Int32Array, Uint32Array, Uint8Array, Uint8ClampedAr
 
 var canvasBuilt = {};
 
-// A DOMMatrix-like argument ({a..f} or {m11..m42}) as six numbers.
+// A DOMMatrix2DInit argument (a DOMMatrix, or {a..f} / {m11..m42}) as six numbers; members
+// that disagree throw TypeError (49_geometry.js).
 function matrixArgs(m) {
-  var pick = function (x, y, d) { return m[x] !== undefined ? +m[x] : m[y] !== undefined ? +m[y] : d; };
-  return [pick('a', 'm11', 1), pick('b', 'm12', 0), pick('c', 'm21', 0), pick('d', 'm22', 1), pick('e', 'm41', 0), pick('f', 'm42', 0)];
+  return matrix2D(m);
 }
 
 function build2d() {
@@ -93,6 +100,16 @@ function build2d() {
   if (setTransform) proto.setTransform = function (a) {
     if (arguments.length === 1 && a && typeof a === 'object') return setTransform.apply(this, matrixArgs(a));
     return setTransform.apply(this, arguments);
+  };
+  // getTransform gives a DOMMatrix; a pattern's setTransform takes one
+  var getTransform = proto.getTransform;
+  if (getTransform) proto.getTransform = function () {
+    var m = getTransform.apply(this, arguments);
+    return new DOMMatrix([m.a, m.b, m.c, m.d, m.e, m.f]);
+  };
+  var patternTransform = CanvasPattern.prototype.setTransform;
+  if (patternTransform) CanvasPattern.prototype.setTransform = function (a) {
+    return patternTransform.apply(this, a === undefined ? [] : matrixArgs(a));
   };
 }
 
@@ -129,6 +146,8 @@ function buildGl(Class, kind) {
   proto.makeXRCompatible = function () { return Promise.resolve(); };
 }
 
+// (the element parts are skipped where there is no document, so a worker can share this file)
+if (typeof HTMLCanvasElement === 'function') {
 HTMLCanvasElement.prototype.getContext = function (type, attrs) {
   var a = attrs !== null && typeof attrs === 'object' ? attrs : {};
   var kind = n.canvasContext(this, String(type), a.alpha, a.depth, a.stencil, a.antialias, a.premultipliedAlpha, a.preserveDrawingBuffer);
@@ -160,6 +179,7 @@ HTMLCanvasElement.prototype.toBlob = function (callback) {
   var bytes = n.canvasEncode(this, true);
   setTimeout(function () { callback(bytes === null ? null : new Blob([bytes], { type: 'image/png' })); }, 0);
 };
+}
 
 // ImageBitmap: the engine holds the pixels under an id (`_bmp`); close() or collection gives
 // them back.
@@ -178,7 +198,10 @@ Object.defineProperty(ImageBitmap.prototype, Symbol.toStringTag, { value: 'Image
 var bitmapRegistry = new FinalizationRegistry(function (id) { n.bitmapClose(id); });
 
 function makeBitmap(source, crop, sx, sy, sw, sh) {
-  var r = n.bitmapCreate(source, crop, sx, sy, sw, sh);
+  return bitmapOf(n.bitmapCreate(source, crop, sx, sy, sw, sh));
+}
+// An ImageBitmap object for the engine's [id, width, height].
+function bitmapOf(r) {
   var b = Object.create(ImageBitmap.prototype);
   Object.defineProperty(b, '_bmp', { value: r[0], writable: true });
   Object.defineProperty(b, '_w', { value: r[1] });
@@ -192,6 +215,17 @@ function createImageBitmap(source, sx, sy, sw, sh) {
   if (arguments.length === 0) return Promise.reject(new TypeError("Failed to execute 'createImageBitmap': 1 argument required, but only 0 present."));
   if (arguments.length > 1 && arguments.length < 5 && !(arguments.length === 2 && (sx === undefined || typeof sx === 'object'))) {
     return Promise.reject(new TypeError("Failed to execute 'createImageBitmap': invalid number of arguments."));
+  }
+  if (source instanceof Blob && geoNoDocument()) {
+    // no document to load a picture with (a worker): decoded here (PNG)
+    return new Promise(function (resolve, reject) {
+      setTimeout(function () {
+        try {
+          var r = n.bitmapDecode(blobBuffer(source), crop, sx, sy, sw, sh);
+          resolve(bitmapOf(r));
+        } catch (e) { reject(e); }
+      }, 0);
+    });
   }
   if (source instanceof Blob) {
     // a Blob is decoded like any picture: through an image of its own address
@@ -211,7 +245,7 @@ function createImageBitmap(source, sx, sy, sw, sh) {
 }
 
 // Assigning the size clears the bitmap and resets the context, also to the same value.
-['width', 'height'].forEach(function (key) {
+if (typeof HTMLCanvasElement === 'function') ['width', 'height'].forEach(function (key) {
   var d = Object.getOwnPropertyDescriptor(HTMLCanvasElement.prototype, key);
   Object.defineProperty(HTMLCanvasElement.prototype, key, {
     get: d.get,

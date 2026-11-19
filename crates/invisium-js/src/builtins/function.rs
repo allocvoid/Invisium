@@ -75,8 +75,8 @@ fn to_string(rt: &mut Runtime, this: Value, _: &[Value]) -> JsResult<Value> {
         ObjKind::Function(f) => match &**f {
             FuncData::Closure(c) => {
                 let (s, e) = c.code.source_range;
-                if e > s && e <= c.code.source.len() {
-                    Some(c.code.source[s..e].iter().collect::<String>())
+                if e > s {
+                    c.code.source.get(s..e).map(str::to_string)
                 } else {
                     None
                 }

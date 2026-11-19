@@ -263,14 +263,17 @@ fn build_children(l: &mut Layout, pbox: BoxId, node: NodeId) {
 
 fn build_element(l: &mut Layout, pbox: BoxId, node: NodeId) {
     let sid = l.styles.id_of(node);
-    if sid == NO_STYLE {
+    if sid == NO_STYLE || l.depth >= MAX_BOX_DEPTH {
+        // (content nested deeper than the limit gets no boxes: see `MAX_BOX_DEPTH`)
         return;
     }
     let st = l.styles.rc(sid);
     match st.display {
         Display::None => return,
         Display::Contents => {
+            l.depth += 1;
             build_children(l, pbox, node);
+            l.depth -= 1;
             return;
         }
         _ => {}
@@ -338,7 +341,11 @@ fn build_element(l: &mut Layout, pbox: BoxId, node: NodeId) {
             append(l, b, m);
         }
     }
+    // a table part may get an anonymous table and row around it: it counts for three levels
+    let levels = if matches!(kind, BoxKind::Table | BoxKind::TableRowGroup | BoxKind::TableRow | BoxKind::TableCell | BoxKind::TableCaption) { 3 } else { 1 };
+    l.depth += levels;
     build_children(l, b, node);
+    l.depth -= levels;
     finish_container(l, b);
 }
 

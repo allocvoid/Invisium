@@ -17,11 +17,13 @@ pub struct Code {
     ics: OnceCell<Box<[Cell<u32>]>>,
     /// The function's name as an atom of this runtime, once interned.
     pub name_atom: Cell<Option<crate::value::Atom>>,
+    /// A lazily compiled function (`f.lazy`): its compiled code, made on the first call.
+    pub compiled: OnceCell<Rc<Code>>,
 }
 
 impl Code {
     pub fn new(f: Arc<FuncCode>, atoms: Rc<[crate::value::Atom]>) -> Rc<Code> {
-        Rc::new(Code { f, atoms, kids: RefCell::new(Vec::new()), ics: OnceCell::new(), name_atom: Cell::new(None) })
+        Rc::new(Code { f, atoms, kids: RefCell::new(Vec::new()), ics: OnceCell::new(), name_atom: Cell::new(None), compiled: OnceCell::new() })
     }
 
     /// The inline-cache slots, indexed by pc.

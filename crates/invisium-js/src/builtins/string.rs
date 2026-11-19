@@ -108,10 +108,26 @@ pub(crate) fn find_units(h: &[u16], n: &[u16], from: usize) -> Option<usize> {
     if n.is_empty() {
         return if from <= h.len() { Some(from) } else { None };
     }
-    if n.len() > h.len() {
+    if n.len() > h.len() || from > h.len() - n.len() {
         return None;
     }
-    (from..=h.len() - n.len()).find(|&i| &h[i..i + n.len()] == n)
+    // candidates are the places the first unit occurs; only those are compared in full
+    let (first, rest) = (n[0], &n[1..]);
+    let last = h.len() - n.len();
+    let mut i = from;
+    while i <= last {
+        match h[i..=last].iter().position(|&c| c == first) {
+            None => return None,
+            Some(p) => {
+                let at = i + p;
+                if &h[at + 1..at + n.len()] == rest {
+                    return Some(at);
+                }
+                i = at + 1;
+            }
+        }
+    }
+    None
 }
 
 fn index_of(rt: &mut Runtime, this: Value, a: &[Value]) -> JsResult<Value> {

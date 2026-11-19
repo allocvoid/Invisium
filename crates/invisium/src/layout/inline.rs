@@ -88,6 +88,13 @@ impl Collector<'_, '_> {
         } else {
             Cow::Borrowed(doc.text(b.node).unwrap_or(""))
         };
+        // where each character of the shown text comes from in the node's own text (selections)
+        let generated = b.flags & F_GEN_TEXT != 0;
+        let raw_offs: Option<Vec<u32>> = match st.text_transform {
+            TextTransform::None => None,
+            _ if generated => None,
+            _ => Some(raw.char_indices().map(|(o, _)| o as u32).collect()),
+        };
         let text: Cow<str> = match st.text_transform {
             TextTransform::None => raw,
             TextTransform::Uppercase => Cow::Owned(raw.to_uppercase()),
@@ -129,12 +136,15 @@ impl Collector<'_, '_> {
         let space_flags = if wraps { 0 } else { I_NOBREAK };
 
         let mut word = String::new();
+        let mut word_src: Vec<u32> = Vec::new();
         macro_rules! flush {
             () => {
                 if !word.is_empty() {
                     let g0 = self.l.tree.glyphs.len() as u32;
                     let w = self.l.fonts.shape(font, size, &word, ls, &mut self.l.tree.glyphs);
                     let g1 = self.l.tree.glyphs.len() as u32;
+                    note_src(&mut self.l.tree, g0, &word_src);
+                    word_src.clear();
                     let flags = if self.break_next && wraps { I_BREAK_BEFORE } else { 0 };
                     self.items.push(Item { kind: ItemKind::Word, flags, box_id: id, g0, g1, w, aux: 0.0, run });
                     self.break_next = false;
@@ -143,7 +153,12 @@ impl Collector<'_, '_> {
                 }
             };
         }
-        for ch in text.chars() {
+        for (ci, (bi, ch)) in text.char_indices().enumerate() {
+            let src = match (&raw_offs, generated) {
+                (_, true) => NO_SRC,
+                (None, false) => bi as u32,
+                (Some(m), false) => m.get(ci).or(m.last()).copied().unwrap_or(0),
+            };
             if ch == '\n' && preserve_nl {
                 flush!();
                 self.items.push(Item { kind: ItemKind::Break, flags: 0, box_id: id, g0: 0, g1: 0, w: 0.0, aux: 0.0, run });
@@ -162,6 +177,7 @@ impl Collector<'_, '_> {
                         w += self.l.fonts.shape(font, size, " ", ls, &mut self.l.tree.glyphs) + ws;
                     }
                     let g1 = self.l.tree.glyphs.len() as u32;
+                    note_src(&mut self.l.tree, g0, &vec![src; (g1 - g0) as usize]);
                     self.items.push(Item { kind: ItemKind::Space, flags: I_PRESERVED | space_flags, box_id: id, g0, g1, w, aux: 0.0, run });
                     self.col += n;
                     self.prev_space = false;
@@ -169,6 +185,7 @@ impl Collector<'_, '_> {
                     let g0 = self.l.tree.glyphs.len() as u32;
                     let w = self.l.fonts.shape(font, size, " ", ls, &mut self.l.tree.glyphs) + ws;
                     let g1 = self.l.tree.glyphs.len() as u32;
+                    note_src(&mut self.l.tree, g0, &[src]);
                     self.items.push(Item { kind: ItemKind::Space, flags: space_flags, box_id: id, g0, g1, w, aux: 0.0, run });
                     self.prev_space = true;
                     self.col += 1;
@@ -181,6 +198,7 @@ impl Collector<'_, '_> {
                 flush!();
                 self.break_next = true;
                 word.push(ch);
+                word_src.push(src);
                 flush!();
                 self.break_next = true;
                 continue;
@@ -191,6 +209,7 @@ impl Collector<'_, '_> {
                 continue;
             }
             word.push(ch);
+            word_src.push(src);
             if (ch == '-' && word.chars().count() > 1) || ch == '\u{ad}' {
                 flush!();
                 self.break_next = true;
@@ -870,4 +889,11 @@ pub(crate) fn layout_inline(l: &mut Layout, root: BoxId, content_w: f32, e: &Edg
     bx.r1 = frag_end;
     bx.baseline = first_baseline;
     height.max(0.0)
+}
+
+/// Record where the glyphs from `g0` on come from (see `LayoutTree::glyph_src`).
+fn note_src(tree: &mut LayoutTree, g0: u32, src: &[u32]) {
+    tree.glyph_src.resize(g0 as usize, NO_SRC);
+    tree.glyph_src.extend_from_slice(src);
+    tree.glyph_src.resize(tree.glyphs.len(), NO_SRC);
 }

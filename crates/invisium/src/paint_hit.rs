@@ -44,11 +44,13 @@ pub struct HitList {
     /// per record, never cleared).
     memo: RefCell<Vec<Memo>>,
     stamp: Cell<u32>,
+    /// Per box: the space of its last entry (`box_space`), made on first use.
+    spaces: RefCell<Option<std::collections::HashMap<BoxId, (u32, bool, f32, f32)>>>,
 }
 
 impl HitList {
     pub(super) fn new(entries: Vec<HitEntry>, env: Vec<(u32, Env)>, modal: Option<(usize, usize, BoxId)>) -> HitList {
-        HitList { entries, env, modal, memo: RefCell::new(Vec::new()), stamp: Cell::new(0) }
+        HitList { entries, env, modal, memo: RefCell::new(Vec::new()), stamp: Cell::new(0), spaces: RefCell::new(None) }
     }
 
     pub fn is_empty(&self) -> bool {
@@ -96,6 +98,51 @@ impl HitList {
             }
         }
         fallback
+    }
+
+    // ── read-only accessors for text selection (`page_select.rs`, added by FIXES) ──
+
+    /// Where box `b`'s last entry was recorded: (env node, fixed, the entry's left and top,
+    /// which include the translations the painter folded into positions). The first call
+    /// indexes the record (one pass); later ones are lookups.
+    pub fn box_space(&self, b: BoxId) -> Option<(u32, bool, f32, f32)> {
+        let mut s = self.spaces.borrow_mut();
+        s.get_or_insert_with(|| self.entries.iter().map(|e| (e.id, (e.env, e.fixed, e.rect.x, e.rect.y))).collect()).get(&b).copied()
+    }
+
+    /// A point in the space of `(env, fixed)` (layout coordinates under the transforms and
+    /// inner scrolling around it) as it is painted, in document coordinates.
+    pub fn space_to_doc(&self, (env, fixed): (u32, bool), scroll: (f32, f32), x: f32, y: f32) -> (f32, f32) {
+        let (mut x, mut y) = (x, y);
+        let mut n = env;
+        let mut steps = 0;
+        while n != NO_ENV && (n as usize) < self.env.len() && steps < self.env.len() {
+            if let Env::Xf(m) = &self.env[n as usize].1 {
+                (x, y) = affine_point(m, x, y);
+            }
+            n = self.env[n as usize].0;
+            steps += 1;
+        }
+        if fixed { (x + scroll.0, y + scroll.1) } else { (x, y) }
+    }
+
+    /// A document point in the space of `(env, fixed)`; `None` if a transform cannot be
+    /// undone, or (with `clip`) a clip on the way cuts it off.
+    pub fn doc_to_space(&self, (env, fixed): (u32, bool), scroll: (f32, f32), px: f32, py: f32, clip: bool) -> Option<(f32, f32)> {
+        let mut chain = Vec::new();
+        let mut n = env;
+        while n != NO_ENV && (n as usize) < self.env.len() && chain.len() < self.env.len() {
+            chain.push(n);
+            n = self.env[n as usize].0;
+        }
+        let mut p = if fixed { (px - scroll.0, py - scroll.1) } else { (px, py) };
+        for &c in chain.iter().rev() {
+            p = match &self.env[c as usize].1 {
+                Env::Xf(m) => affine_inverse(m).map(|inv| affine_point(&inv, p.0, p.1))?,
+                Env::Clip(r, _) => (!clip || (p.0 >= r.x && p.0 < r.x + r.w && p.1 >= r.y && p.1 < r.y + r.h)).then_some(p)?,
+            };
+        }
+        Some(p)
     }
 
     /// The point in the space of env node `node`, or `None` if a clip on the way cuts it off.

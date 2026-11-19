@@ -80,7 +80,7 @@ keywords! {
     Content = "content", MinContent = "min-content", MaxContent = "max-content", FitContent = "fit-content",
     Safe = "safe", Unsafe = "unsafe", First = "first", Last = "last",
     // misc
-    Separate = "separate", Cover = "cover", Contain = "contain", Fill = "fill", ScaleDown = "scale-down",
+    Separate = "separate", Cover = "cover", Contain = "contain", Smooth = "smooth", Fill = "fill", ScaleDown = "scale-down",
     Repeat = "repeat", NoRepeat = "no-repeat", RepeatX = "repeat-x", RepeatY = "repeat-y",
     Space = "space", Round = "round", Local = "local", Transparent = "transparent",
     CurrentColor = "currentcolor", Wavy = "wavy", WebkitCenter = "-webkit-center",
@@ -159,6 +159,9 @@ props! {
         BackgroundClip = "background-clip", TextFillColor = "-webkit-text-fill-color",
         OutlineWidth = "outline-width", OutlineStyle = "outline-style", OutlineColor = "outline-color",
         OutlineOffset = "outline-offset",
+        UserSelect = "user-select",
+        ScrollBehavior = "scroll-behavior", OverscrollBehaviorX = "overscroll-behavior-x",
+        OverscrollBehaviorY = "overscroll-behavior-y", ScrollbarWidth = "scrollbar-width",
     }
     shorthands: {
         Margin = "margin", Padding = "padding", Inset = "inset",
@@ -175,6 +178,7 @@ props! {
         InsetInline = "inset-inline", InsetBlock = "inset-block",
         BorderInline = "border-inline", BorderBlock = "border-block",
         Transition = "transition", Animation = "animation",
+        OverscrollBehavior = "overscroll-behavior",
     }
 }
 
@@ -251,7 +255,7 @@ pub fn prop_from_name(name: &str) -> Option<PropId> {
                 | "transition-delay" | "animation" | "animation-name" | "animation-duration"
                 | "animation-timing-function" | "animation-delay" | "animation-iteration-count"
                 | "animation-direction" | "animation-fill-mode" | "animation-play-state" | "filter"
-                | "backdrop-filter" => prop_lookup(stripped),
+                | "backdrop-filter" | "user-select" => prop_lookup(stripped),
                 _ => None,
             };
         }
@@ -353,6 +357,7 @@ pub fn longhands(sh: PropId) -> &'static [PropId] {
         FlexFlow => &[FlexDirection, FlexWrap],
         Gap => &[RowGap, ColumnGap],
         Overflow => &[OverflowX, OverflowY],
+        OverscrollBehavior => &[OverscrollBehaviorX, OverscrollBehaviorY],
         ListStyle => &[ListStyleType],
         TextDecoration => &[TextDecorationLine, TextDecorationColor],
         Outline => &[OutlineWidth, OutlineStyle, OutlineColor],
@@ -1290,6 +1295,9 @@ pub fn parse_longhand(prop: PropId, toks: &[Tok], resolve: UrlResolver) -> Optio
         WordBreak => kw_in(toks, &[Kw::Normal, Kw::BreakAll, Kw::KeepAll, Kw::BreakWord]),
         OverflowWrap => kw_in(toks, &[Kw::Normal, Kw::BreakWord, Kw::Anywhere]),
         TextOverflow => kw_in(toks, &[Kw::Clip, Kw::Ellipsis]),
+        ScrollBehavior => kw_in(toks, &[Kw::Auto, Kw::Smooth]),
+        OverscrollBehaviorX | OverscrollBehaviorY => kw_in(toks, &[Kw::Auto, Kw::Contain, Kw::None]),
+        ScrollbarWidth => kw_in(toks, &[Kw::Auto, Kw::Thin, Kw::None]),
         ListStyleType => {
             if let [Tok::Str(_)] = toks {
                 return Some(Value::Kw(Kw::Disc));
@@ -1314,6 +1322,7 @@ pub fn parse_longhand(prop: PropId, toks: &[Tok], resolve: UrlResolver) -> Optio
                 None => None,
             }
         }
+        UserSelect => kw_in(toks, &[Kw::Auto, Kw::None, Kw::Text, Kw::All, Kw::Contain]),
         PointerEvents => match single_kw(toks)? {
             Kw::None => Some(Value::Kw(Kw::None)),
             _ => Some(Value::Kw(Kw::Auto)),
@@ -1811,7 +1820,7 @@ fn expand_shorthand(prop: PropId, toks: &[Tok], resolve: UrlResolver, out: &mut 
             expand_four(toks, longhands(prop), resolve, out)
         }
         MarginInline | MarginBlock | PaddingInline | PaddingBlock | InsetInline | InsetBlock | Gap | Overflow
-        | PlaceItems | PlaceContent | PlaceSelf => expand_two(toks, longhands(prop), resolve, out),
+        | OverscrollBehavior | PlaceItems | PlaceContent | PlaceSelf => expand_two(toks, longhands(prop), resolve, out),
         BorderRadius => {
             // horizontal radii only (elliptical corners are approximated as circular)
             let h: Vec<Tok> = toks.iter().take_while(|t| !matches!(t, Tok::Delim('/'))).cloned().collect();

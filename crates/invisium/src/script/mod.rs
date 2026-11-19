@@ -5,6 +5,10 @@
 //! and this file, which owns the runtime and is the only thing the page talks to.
 
 pub(crate) mod activity;
+mod cssom;
+mod cssom_lists;
+mod cssom_shorthand;
+mod cssom_values;
 mod host;
 pub(crate) mod importmap;
 mod importmap_json;
@@ -15,10 +19,14 @@ mod natives_frames;
 mod natives_sockets;
 mod natives_blob;
 mod natives_clone;
+mod natives_cssom;
 mod natives_edit;
+mod natives_select;
+mod natives_scroll;
 mod natives_env;
 mod natives_owner;
 mod natives_shadow;
+mod natives_ns;
 pub(crate) mod natives_worker;
 mod natives_text;
 mod natives_wasm;
@@ -32,6 +40,10 @@ mod tests;
 mod tests_comp;
 #[cfg(test)]
 mod tests_comp2;
+#[cfg(test)]
+mod tests_comments;
+#[cfg(test)]
+mod tests_foreign;
 #[cfg(test)]
 mod tests_stop;
 #[cfg(test)]
@@ -69,7 +81,19 @@ mod tests_ports;
 #[cfg(test)]
 mod tests_scroll;
 #[cfg(test)]
+mod tests_depth;
+#[cfg(test)]
+mod tests_inner_scroll;
+#[cfg(test)]
+mod tests_inner_scroll2;
+#[cfg(test)]
+mod tests_inner_scroll3;
+#[cfg(test)]
 mod tests_ports2;
+#[cfg(test)]
+mod tests_cssom;
+#[cfg(test)]
+mod tests_cssom2;
 
 pub use host::{ConsoleLevel, ConsoleMessage};
 pub use stop::StopHandle;
@@ -89,12 +113,14 @@ use std::sync::{Arc, OnceLock};
 pub(crate) const INLINE_MODULE: &str = "inline-module:";
 
 // The bootstrap is one function body made of these files. The ones a worker shares with the
-// page need no document: events, URL, fetch, streams, encoding, sockets, WebAssembly, the
-// clone helpers and the globals in `50_globals.js`. The rest is the DOM and the window.
+// page need no document: events, URL, fetch, streams, encoding, geometry, canvas (its element
+// parts are skipped), Path2D and OffscreenCanvas, sockets, WebAssembly, the clone helpers and
+// the globals in `50_globals.js`. The rest is the DOM and the window.
 const BOOTSTRAP: &str = concat!(
     include_str!("js/00_events.js"),
     include_str!("js/10_nodes.js"),
     include_str!("js/20_element.js"),
+    include_str!("js/21_style.js"),
     include_str!("js/30_html.js"),
     include_str!("js/35_mutation.js"),
     include_str!("js/40_document.js"),
@@ -102,11 +128,14 @@ const BOOTSTRAP: &str = concat!(
     include_str!("js/41_url.js"),
     include_str!("js/42_location.js"),
     include_str!("js/44_edit.js"),
+    include_str!("js/45_select.js"),
     include_str!("js/45_fetch.js"),
     include_str!("js/46_streams.js"),
     include_str!("js/47_misc.js"),
     include_str!("js/48_animation.js"),
+    include_str!("js/49_geometry.js"),
     include_str!("js/49_canvas.js"),
+    include_str!("js/49_offscreen.js"),
     include_str!("js/49_frames.js"),
     include_str!("js/49_sockets.js"),
     include_str!("js/49_wasm.js"),
@@ -123,6 +152,9 @@ const WORKER_BOOTSTRAP: &str = concat!(
     include_str!("js/45_fetch.js"),
     include_str!("js/46_streams.js"),
     include_str!("js/47_misc.js"),
+    include_str!("js/49_geometry.js"),
+    include_str!("js/49_canvas.js"),
+    include_str!("js/49_offscreen.js"),
     include_str!("js/49_sockets.js"),
     include_str!("js/49_wasm.js"),
     include_str!("js/49_clone.js"),
@@ -296,14 +328,19 @@ impl ScriptEngine {
         // `natives` holds the console too; its tree primitives are never called in a worker
         natives::install(&mut rt, n, &cx);
         natives_env::install(&mut rt, n, &cx);
+        natives_cssom::install(&mut rt, n, &cx);
         natives_text::install(&mut rt, n, &cx);
+        // (canvas: Path2D, OffscreenCanvas, ImageBitmap need no document)
+        natives_canvas::install(&mut rt, n, &cx);
         if !worker {
             natives_anim::install(&mut rt, n, &cx);
-            natives_canvas::install(&mut rt, n, &cx);
             natives_frames::install(&mut rt, n, &cx);
             natives_owner::install(&mut rt, n, &cx);
             natives_edit::install(&mut rt, n, &cx);
+            natives_select::install(&mut rt, n, &cx);
+            natives_scroll::install(&mut rt, n, &cx);
             natives_shadow::install(&mut rt, n, &cx);
+            natives_ns::install(&mut rt, n, &cx);
         }
         natives_sockets::install(&mut rt, n, &cx);
         natives_blob::install(&mut rt, n, &cx);

@@ -443,6 +443,7 @@ impl Compiler {
                     simple_params: !derived,
                     pos: c.pos,
                     source: c.source,
+                    reparse: Default::default(),
                 };
                 &default_ctor
             }

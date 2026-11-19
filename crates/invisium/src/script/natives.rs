@@ -98,6 +98,18 @@ fn proto_for(st: &HostState, id: NodeId) -> Option<Value> {
                 } else {
                     "#fragment"
                 }
+            } else if e.ns != crate::dom::NS_HTML {
+                // SVG / MathML elements never take an HTML element's class (`<svg><title>`)
+                // (no or an unknown namespace: the plain Element class)
+                let k = match e.ns {
+                    crate::dom::NS_SVG => "#svg",
+                    crate::dom::NS_MATHML => "#mathml",
+                    _ => "#other",
+                };
+                if let Some(p) = st.protos.get(&Atom::new(k)) {
+                    return Some(*p);
+                }
+                "#element"
             } else if let Some(p) = st.protos.get(&e.tag) {
                 return Some(*p);
             } else if e.tag.as_str().contains('-') {
@@ -442,9 +454,15 @@ fn n_clone(rt: &mut Runtime, cx: &Cx, args: &[Value]) -> NRes {
             NO_NODE
         } else {
             let copy = if deep { st.page.doc.clone_subtree(n) } else { st.page.doc.clone_node(n) };
-            // cloned scripts never run a second time
-            let scripts: Vec<NodeId> = std::iter::once(copy).chain(st.page.doc.descendants(copy)).filter(|&d| st.page.doc.tag(d) == a::SCRIPT).collect();
-            st.inert_scripts.extend(scripts);
+            // cloned scripts never run a second time; scripts from template contents never ran,
+            // so their clones run when inserted (unless they came from innerHTML)
+            let doc = &st.page.doc;
+            let in_template = doc.is_template_content(doc.tree_root(n));
+            let scripts_of = |r: NodeId| -> Vec<NodeId> { std::iter::once(r).chain(doc.descendants(r)).filter(|&d| doc.tag(d) == a::SCRIPT).collect() };
+            let (from, to) = (scripts_of(n), scripts_of(copy));
+            let inert: Vec<NodeId> =
+                from.iter().zip(&to).filter(|(s, _)| !in_template || st.inert_scripts.contains(s)).map(|(_, &c)| c).collect();
+            st.inert_scripts.extend(inert);
             copy
         }
     };
@@ -467,20 +485,33 @@ fn n_text(rt: &mut Runtime, cx: &Cx, args: &[Value]) -> NRes {
     })
 }
 
-/// setText(node, string): `textContent` setter, also `data` for character-data nodes.
+/// setText(node, string[, offset, count, added]): `textContent` setter, also `data` for
+/// character-data nodes; with the last three, the standard's "replace data" (live ranges
+/// move by those numbers).
 fn n_set_text(rt: &mut Runtime, cx: &Cx, args: &[Value]) -> NRes {
     let n = node(rt, cx, arg(args, 0))?;
     let text = match arg(args, 1) {
         Value::Null | Value::Undefined => String::new(),
         v => rt.to_string_lossy(v),
     };
+    let replace = (args.len() >= 5 && !matches!(arg(args, 4), Value::Undefined)).then(|| {
+        let mut u = |i: usize| rt.to_number(arg(args, i)).clamp(0.0, u32::MAX as f64) as u32;
+        (u(2), u(3), u(4))
+    });
     {
     let mut st = cx.st.borrow_mut();
     let st = &mut *st;
     let connected = st.page.doc.is_connected(n);
-    if st.page.doc.set_char_data(n, &text) {
-        if connected {
+    let set = match replace {
+        Some((at, count, added)) => st.page.doc.set_char_data_replacing(n, &text, at, count, added),
+        None => st.page.doc.set_char_data(n, &text),
+    };
+    if set {
+        // a comment's data is never rendered
+        if connected && st.page.doc.text(n).is_some() {
             st.fx.dirty_layout = true;
+            // `:empty` and `:dir()` of `dir=auto` read text (an incremental pass restyles only that)
+            st.fx.dirty_style = true;
             let p = st.page.doc.parent(n);
             if matches!(st.page.doc.tag(p), a::STYLE | a::TITLE | a::SCRIPT | a::TEXTAREA | a::OPTION) {
                 st.fx.text_changed.push(p);
@@ -629,7 +660,7 @@ fn n_has_attr(rt: &mut Runtime, cx: &Cx, args: &[Value]) -> NRes {
 
 fn n_attr_names(rt: &mut Runtime, cx: &Cx, args: &[Value]) -> NRes {
     let n = node(rt, cx, arg(args, 0))?;
-    let names: Vec<&'static str> = cx.st.borrow().page.doc.element(n).map(|e| e.attrs.iter().map(|x| x.name.as_str()).collect()).unwrap_or_default();
+    let names: Vec<&'static str> = cx.st.borrow().page.doc.element(n).map(|e| e.attrs.iter().map(|x| crate::html::foreign::attr_name(e.ns, x.name.as_str())).collect()).unwrap_or_default();
     let vals: Vec<Value> = names.iter().map(|s| rt.string(s)).collect();
     Ok(rt.array(&vals))
 }
@@ -765,7 +796,9 @@ fn n_parse(rt: &mut Runtime, cx: &Cx, args: &[Value]) -> NRes {
             t if t.is_none() || t == st.fragment_tag => a::DIV,
             t => t,
         };
-        let nodes = crate::html::parse_fragment(&mut st.page.doc, ctx_tag, &markup, st.scripting);
+        let ctx_ns = st.page.doc.ns(ctx_node);
+        let ctx_uri = if ctx_ns == crate::dom::NS_OTHER { st.page.doc.ns_uri(ctx_node).map(str::to_owned) } else { None };
+        let nodes = crate::html::parse_fragment_uri(&mut st.page.doc, ctx_tag, ctx_ns, ctx_uri.as_deref(), &markup, st.scripting);
         let frag = st.page.doc.create_element(st.fragment_tag, Vec::new());
         for n in nodes {
             st.page.doc.append_child(frag, n);
@@ -775,6 +808,38 @@ fn n_parse(rt: &mut Runtime, cx: &Cx, args: &[Value]) -> NRes {
         frag
     };
     Ok(wrap(rt, cx, frag))
+}
+
+/// parseDoc(markup): a fragment holding what parsing `markup` as a whole document gives (doctype,
+/// comments before `<html>`, the `<html>` element) - `DOMParser`. Scripts in it never run.
+fn n_parse_doc(rt: &mut Runtime, cx: &Cx, args: &[Value]) -> NRes {
+    let markup = rt.to_string_lossy(arg(args, 0));
+    let frag = {
+        let mut st = cx.st.borrow_mut();
+        let st = &mut *st;
+        let nodes = crate::html::parse_document_nodes(&mut st.page.doc, &markup);
+        let frag = st.page.doc.create_element(st.fragment_tag, Vec::new());
+        for n in nodes {
+            st.page.doc.append_child(frag, n);
+        }
+        let scripts: Vec<NodeId> = st.page.doc.descendants(frag).filter(|&d| st.page.doc.tag(d) == a::SCRIPT).collect();
+        st.inert_scripts.extend(scripts);
+        frag
+    };
+    Ok(wrap(rt, cx, frag))
+}
+
+/// templateContent(template): its content fragment (created empty for script-made templates).
+fn n_template_content(rt: &mut Runtime, cx: &Cx, args: &[Value]) -> NRes {
+    let t = node(rt, cx, arg(args, 0))?;
+    let c = cx.st.borrow_mut().page.doc.ensure_template_content(t);
+    Ok(wrap(rt, cx, c))
+}
+
+/// isTemplateContent(node): true for a template's content fragment.
+fn n_is_template_content(rt: &mut Runtime, cx: &Cx, args: &[Value]) -> NRes {
+    let n = node(rt, cx, arg(args, 0))?;
+    Ok(Value::Bool(cx.st.borrow().page.doc.is_template_content(n)))
 }
 
 /// setProto(key, prototype): the bootstrap registers the prototype for a tag or a `#kind`.
@@ -832,6 +897,9 @@ pub(crate) fn install(rt: &mut Runtime, n: Value, cx: &Rc<Cx>) {
         ("byClass", 2, n_by_class),
         ("html", 2, n_html),
         ("parse", 2, n_parse),
+        ("parseDoc", 1, n_parse_doc),
+        ("templateContent", 1, n_template_content),
+        ("isTemplateContent", 1, n_is_template_content),
         ("setProto", 2, n_set_proto),
         ("ceEnable", 1, n_ce_enable),
         ("log", 2, n_log),

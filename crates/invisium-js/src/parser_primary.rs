@@ -141,7 +141,7 @@ impl<'a> Parser<'a> {
 
     /// Parenthesised expression or arrow function. With `after_async` the caller consumed an
     /// `async` identifier: the result is an async arrow, or a call `async(...)`.
-    fn paren_or_arrow(&mut self, start: usize, pos: Pos, after_async: bool) -> PResult<Expr> {
+    pub(crate) fn paren_or_arrow(&mut self, start: usize, pos: Pos, after_async: bool) -> PResult<Expr> {
         self.expect("(")?;
         let mut items: Vec<Expr> = Vec::new();
         let mut rest: Option<Pattern> = None;
@@ -182,6 +182,7 @@ impl<'a> Parser<'a> {
 
     pub fn arrow_body(&mut self, params: Vec<Pattern>, rest: Option<Pattern>, start: usize, pos: Pos, is_async: bool) -> PResult<Expr> {
         let saved = self.ctx;
+        let ctx = self.ctx_bits();
         let saved_loop = (self.in_loop, self.in_switch, std::mem::take(&mut self.labels));
         self.in_loop = 0;
         self.in_switch = 0;
@@ -216,6 +217,7 @@ impl<'a> Parser<'a> {
             simple_params: simple,
             pos,
             source: (start, self.prev_end),
+            reparse: Reparse { entry: start as u32, end: self.prev_end as u32, line: pos.line, col: pos.col, ctx, skipped: false },
         })))
     }
 

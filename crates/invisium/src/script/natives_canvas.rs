@@ -19,6 +19,64 @@ use std::rc::Rc;
 
 #[path = "natives_bitmap.rs"]
 mod bitmap;
+#[path = "natives_offscreen.rs"]
+pub(crate) mod offscreen;
+#[path = "natives_path2d.rs"]
+pub(crate) mod path2d;
+#[path = "png_decode.rs"]
+mod png_decode;
+#[cfg(test)]
+#[path = "tests_canvas2.rs"]
+mod tests_canvas2;
+#[cfg(test)]
+#[path = "tests_canvas2b.rs"]
+mod tests_canvas2b;
+#[cfg(test)]
+#[path = "tests_canvas2c.rs"]
+mod tests_canvas2c;
+#[cfg(test)]
+#[path = "tests_canvas2w.rs"]
+mod tests_canvas2w;
+
+/// Canvas state of a script host that belongs to no document (so a worker can have it too):
+/// `Path2D` objects and offscreen canvases.
+#[derive(Default)]
+pub(crate) struct CanvasExtra {
+    pub paths: path2d::Paths,
+    pub off: offscreen::Offscreen,
+}
+
+/// The slot of canvas `id`: an element's, or an offscreen canvas's.
+fn slot_mut(st: &mut super::HostState, id: NodeId) -> Option<&mut CanvasSlot> {
+    if offscreen::is_offscreen(id) {
+        st.canvas_extra.off.slot_mut(id)
+    } else {
+        st.page.canvases.get_mut(&id)
+    }
+}
+
+fn slot_ref(st: &super::HostState, id: NodeId) -> Option<&CanvasSlot> {
+    if offscreen::is_offscreen(id) {
+        st.canvas_extra.off.slot(id)
+    } else {
+        st.page.canvases.get(&id)
+    }
+}
+
+/// Fonts for a host without a font system (a worker): text measures 0 and draws nothing.
+struct NoFonts;
+
+impl c2d::Fonts for NoFonts {
+    fn metrics(&mut self, _font: invisium_draw::FontId, _size: f32) -> invisium_draw::FontMetrics {
+        invisium_draw::FontMetrics::default()
+    }
+    fn shape(&mut self, _font: invisium_draw::FontId, _size: f32, _text: &str, _out: &mut Vec<invisium_draw::Glyph>) -> f32 {
+        0.0
+    }
+    fn rasterize(&mut self, _face: u16, _glyph: u16, _px_size: f32, _subpx: u8) -> Option<invisium_draw::GlyphBitmap> {
+        None
+    }
+}
 #[path = "canvas_png.rs"]
 pub(crate) mod png;
 #[cfg(test)]
@@ -88,6 +146,8 @@ enum A {
     Broken(&'static str),
     Color([u8; 4]),
     Font(invisium_draw::FontId, f32, String),
+    /// A `Path2D` by id (see `natives_path2d`).
+    Path(u32),
 }
 
 /// Pixels of a picture source (straight-alpha RGBA8, top row first).
@@ -118,12 +178,17 @@ impl Px {
     /// the natural size is not huge).
     pub fn at_natural_size(self) -> Px {
         let Some((nw, nh)) = self.natural else { return self };
-        if (nw as u64) * (nh as u64) * 4 > MAX_RESAMPLE_BYTES || nw == 0 || nh == 0 {
+        if px_bytes(nw, nh) > MAX_RESAMPLE_BYTES || nw == 0 || nh == 0 {
             return Px { natural: None, ..self };
         }
         let px = resample(self.bytes(), self.w, self.h, nw, nh);
         Px::own(nw, nh, px, self.clean)
     }
+}
+
+/// Bytes of a `w` x `h` RGBA picture, saturating (sides up to `u32::MAX` do not overflow).
+pub(super) fn px_bytes(w: u32, h: u32) -> u64 {
+    (w as u64).saturating_mul(h as u64).saturating_mul(4)
 }
 
 /// Largest picture resampled to its natural size (larger ones keep their decoded size).
@@ -223,7 +288,7 @@ pub(super) fn canvas_pixels(cx: &Cx, node: NodeId) -> Option<(u32, u32, Vec<u8>,
     let dev = st.page.gl_device.clone();
     let Some(slot) = st.page.canvases.get_mut(&node) else {
         let (w, h) = st.page.canvas_attr_size(node);
-        if w as u64 * h as u64 * 4 > MAX_BLANK_BYTES {
+        if px_bytes(w, h) > MAX_BLANK_BYTES {
             return None;
         }
         return Some((w, h, vec![0; w as usize * h as usize * 4], true));
@@ -290,6 +355,13 @@ fn take(rt: &mut Runtime, cx: &Cx, canvas: NodeId, v: Value) -> A {
             // an ImageBitmap: its pixels are the engine's (see `natives_bitmap`)
             if let Ok(Value::Number(id)) = rt.get(v, "_bmp") {
                 return bitmap::source(cx, id);
+            }
+            // a Path2D, or an OffscreenCanvas as a picture
+            if let Ok(Value::Number(id)) = rt.get(v, "_path") {
+                return if id.fract() == 0.0 && id >= 1.0 && id <= u32::MAX as f64 { A::Path(id as u32) } else { A::Undef };
+            }
+            if let Some(id) = offscreen::id_of(rt, v) {
+                return offscreen::source(cx, id);
             }
             let len = rt.get(v, "length").unwrap_or(Value::Undefined);
             if let Value::Number(n) = len {
@@ -406,7 +478,7 @@ fn picture_rules(rt: &mut Runtime, cx: &Cx, canvas: NodeId, op: u16, owned: &mut
         }
     }
     let mut st = cx.st.borrow_mut();
-    let Some(slot) = st.page.canvases.get_mut(&canvas) else { return Ok(None) };
+    let Some(slot) = slot_mut(&mut st, canvas) else { return Ok(None) };
     if ops.styles.contains(&op) {
         if let Some(A::C2dObj(c2d::Kind::Pattern, h)) = owned.first() {
             taint |= slot.tainted_patterns.contains(h);
@@ -451,6 +523,8 @@ fn css_color(cx: &Cx, canvas: NodeId, text: &str) -> Option<[u8; 4]> {
     }
     Some(match c {
         CssColor::Rgba(c) => [c.r, c.g, c.b, c.a],
+        // an offscreen canvas has no element whose colour it could take
+        CssColor::Current if offscreen::is_offscreen(canvas) => [0, 0, 0, 255],
         CssColor::Current => {
             // the canvas element's own colour: its style has to be up to date for that
             let mut st = cx.st.borrow_mut();
@@ -479,13 +553,15 @@ fn css_font(cx: &Cx, canvas: NodeId, text: &str) -> Option<(invisium_draw::FontI
         }
     }
     // lengths relative to the element's font need its style
-    if matches!(size, Some(Len::Em(_)) | Some(Len::Pct(_))) {
+    // (an offscreen canvas has no element: its em is the default 16px)
+    let off = offscreen::is_offscreen(canvas);
+    if matches!(size, Some(Len::Em(_)) | Some(Len::Pct(_))) && !off {
         let mut st = cx.st.borrow_mut();
         let st = &mut *st;
         st.page.force_layout(&mut st.fx);
     }
     let st = cx.st.borrow();
-    let em = st.page.styles.get(canvas).map_or(16.0, |s| s.font_size);
+    let em = if off { 16.0 } else { st.page.styles.get(canvas).map_or(16.0, |s| s.font_size) };
     let px = match size? {
         Len::Px(v) => v,
         Len::Em(v) => v * em,
@@ -727,15 +803,17 @@ fn n_canvas_context(rt: &mut Runtime, cx: &Cx, args: &[Value]) -> NRes {
         preserve_drawing_buffer: flag(rt, 7, d.preserve_drawing_buffer),
     };
     let mut st = cx.st.borrow_mut();
+    let offscreen_contexts = st.canvas_extra.off.contexts();
     let page = &mut st.page;
-    if page.doc.tag(canvas) != crate::atom::a::CANVAS {
+    // (ids in the offscreen range name offscreen canvases; no element there gets a context)
+    if page.doc.tag(canvas) != crate::atom::a::CANVAS || offscreen::is_offscreen(canvas) {
         return Ok(Value::Null);
     }
     let have = context_kind(page.canvases.get(&canvas));
     if have != 0 {
         return Ok(if have == want { Value::Number(have as f64) } else { Value::Null });
     }
-    if page.canvases.len() >= MAX_CANVASES {
+    if page.canvases.len() + offscreen_contexts >= MAX_CANVASES {
         return Ok(Value::Null);
     }
     let size = page.canvas_attr_size(canvas);
@@ -782,7 +860,7 @@ fn n_canvas_context(rt: &mut Runtime, cx: &Cx, args: &[Value]) -> NRes {
 /// Run `op` with `first` (an object argument, for methods of gradients and paths) followed by
 /// the items of the array-like `list`.
 fn run_call(rt: &mut Runtime, cx: &Cx, canvas: NodeId, op: u16, first: Option<A>, list: Value) -> NRes {
-    let kind = context_kind(cx.st.borrow().page.canvases.get(&canvas));
+    let kind = context_kind(slot_ref(&cx.st.borrow(), canvas));
     if kind == 0 {
         return Ok(Value::Undefined);
     }
@@ -842,31 +920,61 @@ fn run_call(rt: &mut Runtime, cx: &Cx, canvas: NodeId, op: u16, first: Option<A>
                 A::Pixels(p) => c2d::Arg::Pixels { width: p.w, height: p.h, rgba: p.bytes() },
                 A::Color(c) => c2d::Arg::Color(*c),
                 A::Font(f, size, css) => c2d::Arg::Font { font: *f, size: *size, css },
+                // a Path2D is lent to the context for the call (see below)
+                A::Path(_) => c2d::LENT_PATH,
             })
             .collect();
         let pattern_of_unclean = op == img_ops().create_pattern && matches!(owned.first(), Some(A::Pixels(p)) if !p.clean);
+        let path_id = owned.iter().find_map(|a| if let A::Path(id) = a { Some(*id) } else { None });
         let ret = {
             let mut st = cx.st.borrow_mut();
-            let Some(fonts) = st.page.fonts.clone() else { return Ok(Value::Undefined) };
-            let Ok(mut fonts) = fonts.try_borrow_mut() else { return Ok(Value::Undefined) };
-            fonts.set_scope(st.page.font_scope);
-            match st.page.canvases.get_mut(&canvas) {
+            // (a host without fonts, a worker, still draws everything but text)
+            let fonts = st.page.fonts.clone();
+            let mut font_guard = match &fonts {
+                Some(f) => match f.try_borrow_mut() {
+                    Ok(g) => Some(g),
+                    Err(_) => return Ok(Value::Undefined),
+                },
+                None => None,
+            };
+            if let Some(g) = font_guard.as_mut() {
+                g.set_scope(st.page.font_scope);
+            }
+            let mut bridge;
+            let mut none = NoFonts;
+            let fonts: &mut dyn c2d::Fonts = match font_guard.as_mut() {
+                Some(g) => {
+                    bridge = FontBridge(&mut **g);
+                    &mut bridge
+                }
+                None => &mut none,
+            };
+            let mut lent = path_id.and_then(|id| st.canvas_extra.paths.lend(id));
+            let ret = match slot_mut(&mut st, canvas) {
                 Some(CanvasSlot { ctx: CanvasCtx::D2(c), tainted_patterns, .. }) => {
-                    let ret = c.call(&mut FontBridge(&mut fonts), op, &args);
+                    // (a path that no longer exists draws nothing and contains no point)
+                    let ret = match &mut lent {
+                        Some(p) => c.call_with_path(fonts, op, &args, p),
+                        None => c.call(fonts, op, &args),
+                    };
                     if let (true, c2d::Ret::Object(c2d::Kind::Pattern, h)) = (pattern_of_unclean, &ret) {
                         tainted_patterns.insert(*h);
                     }
                     ret
                 }
                 _ => c2d::Ret::Undefined,
+            };
+            if let (Some(id), Some(p)) = (path_id, lent) {
+                st.canvas_extra.paths.put_back(id, p);
             }
+            ret
         };
         return c2d_ret(rt, cx, canvas, ret);
     }
     let args: Vec<gl::Arg> = owned
         .iter()
         .map(|a| match a {
-            A::Undef | A::C2dObj(..) | A::Color(_) | A::Font(..) => gl::Arg::Undefined,
+            A::Undef | A::C2dObj(..) | A::Color(_) | A::Font(..) | A::Path(_) => gl::Arg::Undefined,
             A::Null => gl::Arg::Null,
             A::Bool(b) => gl::Arg::Bool(*b),
             A::Num(n) => gl::Arg::Num(*n),
@@ -916,9 +1024,17 @@ fn dump_shader(kind: u8, op: u16, args: &[gl::Arg]) {
     }
 }
 
-/// `canvasCall(canvas, op, args)`: one method or property access of the canvas's context.
+/// `canvasCall(canvas, op, args)`: one method or property access of the context of `canvas`
+/// (an element, or an `OffscreenCanvas`).
 fn n_canvas_call(rt: &mut Runtime, cx: &Cx, args: &[Value]) -> NRes {
-    let canvas = node(rt, cx, arg(args, 0))?;
+    let target = arg(args, 0);
+    let canvas = match rt.host_id(target) {
+        Some(_) => node(rt, cx, target)?,
+        None => match offscreen::id_of(rt, target) {
+            Some(id) => id,
+            None => node(rt, cx, target)?,
+        },
+    };
     let op = rt.to_number(arg(args, 1)) as u16;
     run_call(rt, cx, canvas, op, None, arg(args, 2))
 }
@@ -1059,7 +1175,7 @@ fn n_canvas_encode(rt: &mut Runtime, cx: &Cx, args: &[Value]) -> NRes {
     if !clean {
         return Err(dom_error(rt, cx, "SecurityError", "Tainted canvases may not be exported."));
     }
-    if size.0 == 0 || size.1 == 0 || size.0 as u64 * size.1 as u64 * 4 > MAX_ENCODE_BYTES {
+    if size.0 == 0 || size.1 == 0 || px_bytes(size.0, size.1) > MAX_ENCODE_BYTES {
         return Ok(Value::Null);
     }
     let Some((w, h, px, _)) = canvas_pixels(cx, canvas) else { return Ok(Value::Null) };
@@ -1109,4 +1225,6 @@ pub(crate) fn install(rt: &mut Runtime, n: Value, cx: &Rc<Cx>) {
         def(rt, n, cx, name, arity, f);
     }
     bitmap::install(rt, n, cx);
+    path2d::install(rt, n, cx);
+    offscreen::install(rt, n, cx);
 }

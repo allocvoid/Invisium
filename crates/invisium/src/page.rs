@@ -13,7 +13,7 @@ use crate::dom::{Document, NodeId, DOCUMENT_NODE, NO_NODE};
 use crate::draw::{DrawList, Glyph, Rgba};
 use crate::html;
 use crate::layout::{layout_document, BoxId, LayoutInput, LayoutTree, NO_BOX};
-use crate::paint::{paint, record_hits, HitList, PaintImage, PaintInput};
+use crate::paint::{record_hits, HitList, PaintImage, PaintInput};
 use crate::script::{ConsoleMessage, EventInit, PointerInput, ScriptEngine};
 use crate::style::{Cursor, SheetEntry, StyleInput, StyleStore, Stylist};
 use crate::text::FontSystem;
@@ -56,6 +56,13 @@ pub use edit_input::EditKey;
 #[cfg(test)]
 #[path = "page_edit_tests.rs"]
 mod edit_tests;
+#[path = "page_select.rs"]
+pub(crate) mod select;
+#[path = "page_scroll.rs"]
+pub(crate) mod scroll_inner;
+#[path = "page_scroll_into.rs"]
+pub(crate) mod scroll_into;
+pub use scroll_into::ScrollKey;
 
 /// Resolves a reference against a base URL: `(base, reference) -> absolute`.
 pub type UrlJoin = Rc<dyn Fn(&str, &str) -> Option<String>>;
@@ -442,6 +449,10 @@ pub struct Page {
     pub(crate) workers: workers::PageWorkers,
     /// Caret, selection and undo history of the text fields (see `page_edit.rs`).
     pub(crate) edit: edit::EditState,
+    /// The document's selection (see `page_select.rs`).
+    pub(crate) sel: select::SelState,
+    /// Scroll positions of the scroll containers inside the page (see `page_scroll.rs`).
+    pub(crate) inner: scroll_inner::InnerScroll,
 }
 
 /// Decode a document's bytes to text. `charset` is the HTTP `Content-Type` charset, if any;
@@ -712,6 +723,8 @@ impl Page {
             img: images::ImgState::default(),
             workers: workers::PageWorkers::default(),
             edit: edit::EditState::default(),
+            sel: select::SelState::default(),
+            inner: scroll_inner::InnerScroll::default(),
         };
         // one set of budgets for this document and the documents framed in it
         let share = p.blob.share.clone();
@@ -722,7 +735,7 @@ impl Page {
     /// A page with nothing in it: what stays behind while the real page is with the script
     /// host. Cheap to make (no parsing, no allocation worth mentioning).
     pub(crate) fn hollow(join: UrlJoin) -> Page {
-        Page::blank("", join, (0.0, 0.0), PageConfig::default(), Document { nodes: Vec::new(), quirks: false, shadow: Default::default(), top_layer: Vec::new() })
+        Page::blank("", join, (0.0, 0.0), PageConfig::default(), Document { nodes: Vec::new(), quirks: false, shadow: Default::default(), top_layer: Vec::new(), live: Default::default(), templates: Default::default(), names: Default::default(), changes: crate::dom::ChangeLog::everything() })
     }
 
     /// Share the font system with the page so that scripts get up-to-date geometry: when a
@@ -1155,7 +1168,9 @@ impl Page {
         if self.dirty_paint {
             let _t = crate::draw::prof::span("paint");
             let t0 = std::time::Instant::now();
-            let out = paint(
+            self.prepare_selection_paint();
+            let sel = self.sel.view();
+            let out = crate::paint::paint_with(
                 &mut self.tree,
                 PaintInput {
                     doc: &self.doc,
@@ -1170,6 +1185,7 @@ impl Page {
                     viewport_w: self.viewport.0,
                     viewport_h: self.viewport.1,
                 },
+                sel.as_ref(),
             );
             self.list = out.list;
             self.canvas = out.canvas;
@@ -1193,6 +1209,7 @@ impl Page {
     /// Mark styles stale so that the next `update` redoes everything (diagnostics).
     pub fn invalidate(&mut self) {
         self.dirty_style = true;
+        self.stylist.drop_incremental();
     }
 
     /// The style and layout part of `update` (no painting).
@@ -1217,6 +1234,8 @@ impl Page {
             let base = self.base_url.clone();
             let resolve = move |u: &str| join(&base, u);
             let env = MediaEnv { width: self.viewport.0, height: self.viewport.1, dark: self.cfg.dark };
+            // what changed in the document since the last pass: only that is restyled
+            let changes = self.doc.take_changes();
             let input = StyleInput {
                 doc: &self.doc,
                 env,
@@ -1228,7 +1247,7 @@ impl Page {
                 scripting: self.cfg.scripting,
                 animated: if self.anim_over.is_empty() { None } else { Some(&self.anim_over) },
             };
-            let fresh = self.stylist.compute(&input);
+            let fresh = self.stylist.restyle(&input, &self.styles, changes);
             let old = std::mem::replace(&mut self.styles, fresh);
             self.dirty_style = false;
             // Values that changed may start transitions, which begin at the old value: lay
@@ -1236,6 +1255,7 @@ impl Page {
             if self.sync_animations(&old) {
                 self.refresh_overrides(self.clock_ms);
                 if self.dirty_style {
+                    let changes = self.doc.take_changes();
                     let input = StyleInput {
                         doc: &self.doc,
                         env,
@@ -1247,7 +1267,7 @@ impl Page {
                         scripting: self.cfg.scripting,
                         animated: if self.anim_over.is_empty() { None } else { Some(&self.anim_over) },
                     };
-                    self.styles = self.stylist.compute(&input);
+                    self.styles = self.stylist.restyle(&input, &self.styles, changes);
                     self.dirty_style = false;
                 }
             }
@@ -1279,6 +1299,7 @@ impl Page {
                 }
             }
             self.clamp_scroll();
+            self.sync_inner();
             self.tree.place_sticky(&self.styles, self.scroll, self.viewport);
             self.geom_changed = true;
             self.pass_ms[1] = t0.elapsed().as_secs_f32() * 1000.0;
@@ -1377,7 +1398,10 @@ impl Page {
     /// tab comes back with one `update` call. Used for background tabs.
     pub fn hibernate(&mut self) {
         self.styles = StyleStore::empty();
+        self.stylist.drop_incremental();
         self.tree = LayoutTree::empty();
+        // scroll positions stay, by element; their boxes go (page_scroll.rs)
+        self.inner.drop_boxes();
         *self.hits.get_mut() = HitList::default();
         self.hits_valid.set(false);
         self.list = DrawList::new();
@@ -1490,8 +1514,12 @@ impl Page {
         if b == NO_BOX {
             return false;
         }
-        let (_, y) = self.tree.abs_pos(b);
-        self.set_scroll(self.scroll.0, y)
+        // through the scroll containers around it (page_scroll_into.rs)
+        let painted = std::mem::replace(&mut self.dirty_paint, false);
+        let to = self.scroll_into_view(b, scroll_into::ALIGN_START, scroll_into::ALIGN_NEAREST, 1);
+        let inner = self.dirty_paint;
+        self.dirty_paint |= painted;
+        to.map_or(false, |(x, y)| self.set_scroll(x, y)) || inner
     }
 
     // ───────────── input ─────────────
@@ -1606,6 +1634,7 @@ impl Page {
     /// Pointer moved to viewport coordinates `(x, y)`.
     fn mouse_move_own(&mut self, x: f32, y: f32) -> Hover {
         let b = self.hit(x, y);
+        self.inner_hover(b);
         let mut out = Hover::default();
         let mut chain: Vec<NodeId> = Vec::new();
         if b != NO_BOX {
@@ -1642,11 +1671,13 @@ impl Page {
             self.pointer.moved = true;
         }
         out.changed |= self.edit_drag(x, y);
+        out.changed |= self.select_drag(x, y);
         out
     }
 
     /// The pointer is no longer over the page.
     pub fn mouse_leave(&mut self) -> bool {
+        self.inner_hover(NO_BOX);
         let mut changed = false;
         if self.hover_frame != NO_NODE {
             let n = std::mem::replace(&mut self.hover_frame, NO_NODE);
@@ -1699,6 +1730,8 @@ impl Page {
     /// A button of the pointer went down at a point of the viewport.
     pub(crate) fn press_own(&mut self, x: f32, y: f32, button: PointerButton) {
         let node = self.node_at(x, y);
+        // keys scroll the container clicked in (page_scroll.rs)
+        self.inner.last = self.container_of(self.hit(x, y)).0;
         // a move that is still waiting happened before the button went down
         self.flush_pointer();
         // a new physical input: it may start one download (see `page_downloads.rs`)
@@ -1722,6 +1755,7 @@ impl Page {
             } else if self.doc.attr(control, a::DISABLED).is_none() && (self.is_text_control(control) || self.doc.tag(control) == a::SELECT) {
                 self.set_focus(control);
             }
+            self.select_press(control, node, x, y);
             self.edit_press(control, x, y);
         }
     }
@@ -1752,6 +1786,7 @@ impl Page {
         self.flush_pointer();
         self.pointer.buttons &= !button.mask();
         self.edit_release();
+        self.select_release();
         if self.script.is_some() {
             self.pointer.pos = (x, y);
             self.pointer.inside = true;
@@ -1804,6 +1839,7 @@ impl Page {
         self.flush_pointer();
         self.pointer.buttons &= !button.mask();
         self.edit_release();
+        self.select_release();
         let down = self.pointer.pressed[button.index() as usize].take();
         if self.script.is_none() {
             return false;

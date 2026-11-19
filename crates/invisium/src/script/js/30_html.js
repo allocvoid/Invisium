@@ -33,13 +33,21 @@ var EVENT_PROPS = ('abort blur change click close contextmenu dblclick error foc
   'keypress keyup load mousedown mouseenter mouseleave mousemove mouseout mouseover mouseup pointerdown pointermove ' +
   'pointerup reset resize scroll select submit touchend touchmove touchstart transitionend animationend wheel ' +
   'readystatechange').split(' ');
+// True for nodes of a document without a browsing context (DOMParser, createHTMLDocument,
+// template contents): their event-handler attributes never compile and their links never
+// navigate.
+function inertNode(node) {
+  var t = node, p;
+  while ((p = n.parent(t))) t = p;
+  return t !== node && typeof InertDocument === 'function' && t instanceof InertDocument || n.isTemplateContent(t);
+}
 function handlerProps(proto) {
   function install(name) {
     getter(proto, 'on' + name, function () {
       var h = this[H];
       if (h && name in h) return h[name];
       var src = n.kind(this) === 1 ? n.getAttr(this, 'on' + name) : null;
-      if (src === null) return null;
+      if (src === null || inertNode(this)) return null;
       var f = null;
       try { f = new Function('event', src); } catch (e) { reportError(e); }
       if (!h) { h = Object.create(null); hide(this, H, h); }
@@ -49,6 +57,7 @@ function handlerProps(proto) {
       var h = this[H];
       if (!h) { h = Object.create(null); hide(this, H, h); }
       h[name] = typeof v === 'function' ? v : null;
+      if (name === 'wheel' && h[name] && n.wheelListen) n.wheelListen(false);
     });
   }
   for (var i = 0; i < EVENT_PROPS.length; i++) install(EVENT_PROPS[i]);
@@ -58,7 +67,7 @@ function handlerProps(proto) {
 // real pointer clicks itself).
 function activate(el) {
   var tag = n.tag(el), type = (n.getAttr(el, 'type') || '').toLowerCase();
-  if (n.hasAttr(el, 'disabled')) return;
+  if (n.hasAttr(el, 'disabled') || inertNode(el)) return;
   if (tag === 'a' || tag === 'area') {
     var href = n.getAttr(el, 'href');
     if (href === null) return;
@@ -246,7 +255,11 @@ class HTMLElement extends Element {
     var ev = new MouseEvent('click', { bubbles: true, cancelable: true, composed: true });
     if (dispatch(this, ev)) activate(this);
   }
-  focus() { setFocus(this); }
+  focus(o) {
+    setFocus(this);
+    // brought into view through the scroll containers around it, unless asked not to
+    if (n.active() === this && !(o && o.preventScroll)) n.scrollInto(this, 3, 3, 0);
+  }
   blur() { if (n.active() === this) setFocus(null); }
   attachInternals() { return {}; }
 }
@@ -631,17 +644,9 @@ reflectNum(HTMLVideoElement.prototype, 'width', 'width', 0);
 reflectNum(HTMLVideoElement.prototype, 'height', 'height', 0);
 class HTMLAudioElement extends HTMLMediaElement {}
 
-var CONTENT = Symbol('content');
 class HTMLTemplateElement extends HTMLElement {
-  // the parser leaves template children in place; they move into the content fragment on first use
-  get content() {
-    if (!this[CONTENT]) {
-      var f = n.createFragment(), c;
-      while ((c = n.first(this))) n.insert(f, c, null);
-      hide(this, CONTENT, f);
-    }
-    return this[CONTENT];
-  }
+  // the parser puts template contents into this detached fragment (never the template's children)
+  get content() { return n.templateContent(this); }
   get innerHTML() { return n.html(this.content, false); }
   set innerHTML(v) {
     var f = this.content, c;
@@ -723,6 +728,9 @@ var HTML_CLASSES = {};
   for (var j = 0; j < plain.length; j++) TAG_CLASSES[plain[j]] = HTMLElement;
   for (var svg in SVG_TAGS) TAG_CLASSES[svg] = SVGElement;
   for (var tag in TAG_CLASSES) n.setProto(tag, TAG_CLASSES[tag].prototype);
+  n.setProto('#svg', SVGElement.prototype);
+  n.setProto('#mathml', Element.prototype);
+  n.setProto('#other', Element.prototype);
   bools(HTML_CLASSES.HTMLDetailsElement.prototype, 'open');
   bools(HTML_CLASSES.HTMLDialogElement.prototype, 'open');
   methods(HTML_CLASSES.HTMLDialogElement.prototype, {

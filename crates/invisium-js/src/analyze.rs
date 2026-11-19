@@ -2,12 +2,14 @@
 //! heap environments), pseudo-variable usage, and var/lexical declaration collection.
 
 use crate::ast::*;
-use std::collections::HashSet;
+pub use crate::analyze_tree::{Captured, Memo};
+use crate::analyze_tree::TreeBuild;
+use std::borrow::Cow;
 
 #[derive(Default)]
 pub struct Refs {
     /// Every identifier mentioned inside a nested function or class.
-    pub inner: HashSet<String>,
+    pub inner: Captured,
     /// `arguments` / `this` / `super()` used directly or through arrow functions only.
     pub uses_arguments: bool,
     pub arrow_uses_this: bool,
@@ -20,17 +22,30 @@ pub struct Refs {
     pub eval_uses_args: bool,
 }
 
-struct Walker<'r> {
+struct Walker<'r, 'a> {
     refs: &'r mut Refs,
     /// 0 = the function being analysed; >0 inside nested functions.
     depth: u32,
     /// Depth counting only non-arrow function boundaries.
     fn_depth: u32,
+    /// One-pass mode (`analyze_tree`): the analysis of every function. `refs`, `depth` and
+    /// `fn_depth` are then unused.
+    tree: Option<TreeBuild<'a>>,
+    /// Every function met (tests compare each one's result with `analyze`).
+    #[cfg(test)]
+    seen: Vec<&'a Function>,
 }
 
 pub fn analyze(params: &[Pattern], rest: Option<&Pattern>, body: &[Stmt]) -> Refs {
     let mut refs = Refs::default();
-    let mut w = Walker { refs: &mut refs, depth: 0, fn_depth: 0 };
+    let mut w = Walker {
+        refs: &mut refs,
+        depth: 0,
+        fn_depth: 0,
+        tree: None,
+        #[cfg(test)]
+        seen: Vec::new(),
+    };
     for p in params {
         w.pattern(p);
     }
@@ -43,8 +58,52 @@ pub fn analyze(params: &[Pattern], rest: Option<&Pattern>, body: &[Stmt]) -> Ref
     refs
 }
 
-impl<'r> Walker<'r> {
-    fn name(&mut self, n: &str) {
+/// `analyze` of the given code and, in the same single pass, of every function nested in it:
+/// the memo gives, for each nested `Function`'s address, what `analyze` of its parameters and
+/// body gives (see `analyze_tree.rs`).
+pub fn analyze_tree<'a>(params: &'a [Pattern], rest: Option<&'a Pattern>, body: &'a [Stmt]) -> (Refs, Memo) {
+    let (r, m, _) = analyze_tree_seen(params, rest, body);
+    (r, m)
+}
+
+pub(crate) fn analyze_tree_seen<'a>(params: &'a [Pattern], rest: Option<&'a Pattern>, body: &'a [Stmt]) -> (Refs, Memo, Vec<&'a Function>) {
+    let mut unused = Refs::default();
+    let mut w = Walker {
+        refs: &mut unused,
+        depth: 0,
+        fn_depth: 0,
+        tree: Some(TreeBuild::new()),
+        #[cfg(test)]
+        seen: Vec::new(),
+    };
+    for p in params {
+        w.pattern(p);
+    }
+    if let Some(r) = rest {
+        w.pattern(r);
+    }
+    for s in body {
+        w.stmt(s);
+    }
+    let t = w.tree.take().expect("tree");
+    #[cfg(test)]
+    let seen = std::mem::take(&mut w.seen);
+    #[cfg(not(test))]
+    let seen = Vec::new();
+    let (r, m) = t.finish();
+    (r, m, seen)
+}
+
+impl<'r, 'a> Walker<'r, 'a> {
+    fn name(&mut self, n: &'a str) {
+        self.name_cow(Cow::Borrowed(n));
+    }
+
+    fn name_cow(&mut self, n: Cow<'a, str>) {
+        if let Some(t) = &mut self.tree {
+            t.name(n);
+            return;
+        }
         if self.depth > 0 {
             self.refs.inner.insert(n.to_string());
         }
@@ -53,13 +112,44 @@ impl<'r> Walker<'r> {
         }
     }
 
-    fn func(&mut self, f: &Function) {
+    /// `this`, `super.x`, `super[x]` or `super()`.
+    fn uses_this(&mut self) {
+        if let Some(t) = &mut self.tree {
+            t.uses_this();
+        } else if self.fn_depth == 0 && self.depth > 0 {
+            self.refs.arrow_uses_this = true;
+        }
+    }
+
+    fn direct_eval_call(&mut self) {
+        if let Some(t) = &mut self.tree {
+            t.direct_eval();
+            return;
+        }
+        self.refs.has_eval = true;
+        if self.depth == 0 {
+            self.refs.direct_eval = true;
+        }
+        if self.fn_depth == 0 {
+            self.refs.eval_uses_args = true;
+        }
+    }
+
+    fn func(&mut self, f: &'a Function) {
         let arrow = f.kind == FuncKind::Arrow;
         self.depth += 1;
         if !arrow {
             self.fn_depth += 1;
         }
-        if let Some(n) = &f.name {
+        if let Some(t) = &mut self.tree {
+            t.open(f as *const Function as usize, arrow);
+            // the function's own name counts for the enclosing functions only
+            if let Some(n) = &f.name {
+                t.mention(Cow::Borrowed(n.as_str()));
+            }
+            #[cfg(test)]
+            self.seen.push(f);
+        } else if let Some(n) = &f.name {
             self.name(n);
         }
         for p in &f.params {
@@ -71,13 +161,16 @@ impl<'r> Walker<'r> {
         for s in &f.body {
             self.stmt(s);
         }
+        if let Some(t) = &mut self.tree {
+            t.close();
+        }
         if !arrow {
             self.fn_depth -= 1;
         }
         self.depth -= 1;
     }
 
-    fn class(&mut self, c: &Class) {
+    fn class(&mut self, c: &'a Class) {
         if let Some(n) = &c.name {
             self.name(n);
         }
@@ -86,6 +179,9 @@ impl<'r> Walker<'r> {
         }
         self.depth += 1;
         self.fn_depth += 1;
+        if let Some(t) = &mut self.tree {
+            t.open(0, false);
+        }
         if let Some(f) = &c.ctor {
             self.func(f);
         }
@@ -93,7 +189,7 @@ impl<'r> Walker<'r> {
             if let PropName::Private(n) = &m.key {
                 // the hidden class-scope bindings of a private member (see `class_named`)
                 for suffix in ["", ":m", ":g", ":s"] {
-                    self.name(&format!("#{}{}", n, suffix));
+                    self.name_cow(Cow::Owned(format!("#{}{}", n, suffix)));
                 }
             }
             self.prop_name(&m.key);
@@ -104,17 +200,20 @@ impl<'r> Walker<'r> {
                 MemberKind::StaticBlock(b) => b.iter().for_each(|s| self.stmt(s)),
             }
         }
+        if let Some(t) = &mut self.tree {
+            t.close();
+        }
         self.fn_depth -= 1;
         self.depth -= 1;
     }
 
-    fn prop_name(&mut self, k: &PropName) {
+    fn prop_name(&mut self, k: &'a PropName) {
         if let PropName::Computed(e) = k {
             self.expr(e);
         }
     }
 
-    fn pattern(&mut self, p: &Pattern) {
+    fn pattern(&mut self, p: &'a Pattern) {
         match p {
             Pattern::Ident(n, _) => self.name(n),
             Pattern::Expr(e) => self.expr(e),
@@ -142,7 +241,7 @@ impl<'r> Walker<'r> {
         }
     }
 
-    fn items(&mut self, items: &[ArrayItem]) {
+    fn items(&mut self, items: &'a [ArrayItem]) {
         for it in items {
             match it {
                 ArrayItem::Hole => {}
@@ -151,22 +250,16 @@ impl<'r> Walker<'r> {
         }
     }
 
-    fn template(&mut self, t: &TemplateParts) {
+    fn template(&mut self, t: &'a TemplateParts) {
         t.exprs.iter().for_each(|e| self.expr(e));
     }
 
-    fn expr(&mut self, e: &Expr) {
+    fn expr(&mut self, e: &'a Expr) {
         match e {
             Expr::Num(_) | Expr::BigInt(_) | Expr::Str(_) | Expr::Bool(_) | Expr::Null | Expr::Regex(..) | Expr::NewTarget => {}
-            Expr::This => {
-                if self.fn_depth == 0 && self.depth > 0 {
-                    self.refs.arrow_uses_this = true;
-                }
-            }
+            Expr::This => self.uses_this(),
             Expr::SuperCall(args, _) => {
-                if self.fn_depth == 0 && self.depth > 0 {
-                    self.refs.arrow_uses_this = true;
-                }
+                self.uses_this();
                 self.items(args);
             }
             Expr::Template(t) => self.template(t),
@@ -215,13 +308,7 @@ impl<'r> Walker<'r> {
             }
             Expr::Call { callee, args, .. } => {
                 if matches!(&**callee, Expr::Ident(n, _) if n == "eval") {
-                    self.refs.has_eval = true;
-                    if self.depth == 0 {
-                        self.refs.direct_eval = true;
-                    }
-                    if self.fn_depth == 0 {
-                        self.refs.eval_uses_args = true;
-                    }
+                    self.direct_eval_call();
                 }
                 self.expr(callee);
                 self.items(args);
@@ -233,29 +320,23 @@ impl<'r> Walker<'r> {
             Expr::Member { obj, .. } => self.expr(obj),
             Expr::PrivateMember { obj, name, .. } => {
                 self.expr(obj);
-                self.name(&format!("#{}", name));
+                self.name_cow(Cow::Owned(format!("#{}", name)));
             }
             Expr::PrivateIn(name, e, _) => {
-                self.name(&format!("#{}", name));
+                self.name_cow(Cow::Owned(format!("#{}", name)));
                 self.expr(e);
             }
             Expr::PrivateDefine { name, value, .. } => {
-                self.name(&format!("#{}", name));
+                self.name_cow(Cow::Owned(format!("#{}", name)));
                 self.expr(value);
             }
             Expr::Index { obj, index, .. } => {
                 self.expr(obj);
                 self.expr(index);
             }
-            Expr::SuperMember(..) => {
-                if self.fn_depth == 0 && self.depth > 0 {
-                    self.refs.arrow_uses_this = true;
-                }
-            }
+            Expr::SuperMember(..) => self.uses_this(),
             Expr::SuperIndex(i, _) => {
-                if self.fn_depth == 0 && self.depth > 0 {
-                    self.refs.arrow_uses_this = true;
-                }
+                self.uses_this();
                 self.expr(i)
             }
             Expr::OptChain(e) | Expr::Paren(e) | Expr::Await(e) => self.expr(e),
@@ -268,7 +349,7 @@ impl<'r> Walker<'r> {
         }
     }
 
-    fn decls(&mut self, d: &[(Pattern, Option<Expr>)]) {
+    fn decls(&mut self, d: &'a [(Pattern, Option<Expr>)]) {
         for (p, i) in d {
             self.pattern(p);
             if let Some(i) = i {
@@ -277,13 +358,13 @@ impl<'r> Walker<'r> {
         }
     }
 
-    fn head(&mut self, h: &ForHead) {
+    fn head(&mut self, h: &'a ForHead) {
         match h {
             ForHead::Var(_, p) | ForHead::Pattern(p) => self.pattern(p),
         }
     }
 
-    fn stmt(&mut self, s: &Stmt) {
+    fn stmt(&mut self, s: &'a Stmt) {
         match &s.kind {
             StmtKind::Expr(e) | StmtKind::Throw(e) => self.expr(e),
             StmtKind::Var(_, d) => self.decls(d),
@@ -463,5 +544,44 @@ fn var_names_stmt(s: &Stmt, out: &mut Vec<String>) {
         }
         StmtKind::Switch(_, cases) => cases.iter().for_each(|c| var_names(&c.body, out)),
         _ => {}
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn same(a: &Refs, b: &Refs) -> bool {
+        a.inner.names() == b.inner.names()
+            && a.uses_arguments == b.uses_arguments
+            && a.arrow_uses_this == b.arrow_uses_this
+            && a.has_eval == b.has_eval
+            && a.direct_eval == b.direct_eval
+            && a.eval_uses_args == b.eval_uses_args
+    }
+
+    /// The one-pass analysis gives every function exactly what analysing it alone gives.
+    #[test]
+    fn tree_analysis_matches_per_function_analysis() {
+        let sources = [
+            "var a = 1; function f(x, y = a) { var z = () => arguments[0] + this.q + x; return function g() { return z + y + g; }; }",
+            "function outer() { const h = () => () => eval('x'); class K extends (function base() { return this; }) { #p = 1; static [arguments.length] = 2; m() { return this.#p + super.m(); } static { this.s = outer; } } return K; }",
+            "function arguments() {} (function arguments() { return arguments; }); var o = { m() { return () => this; }, get g() { return eval; }, [k]: () => arguments };",
+            "function d() { class C extends B { #q; constructor() { super(); () => super.x; } static t(o) { return #q in o; } } return C; } try { throw 1 } catch ({ e = () => e2 }) { for (const [a] of b) { with (o) { f(a); } } }",
+            "async function* ag(a, ...r) { for await (const x of a) { yield* r; } label: { break label; } switch (a) { case 1: function inner() { return ag; } } }",
+            "x => y => z => eval(x + y + z); (function() { return () => { return () => arguments; }; })",
+        ];
+        for src in sources {
+            let prog = crate::parser::parse_program(src).unwrap_or_else(|e| panic!("{}: {}", src, e.message));
+            let (root, memo, seen) = analyze_tree_seen(&[], None, &prog.body);
+            assert!(same(&root, &analyze(&[], None, &prog.body)), "root of {}", src);
+            assert!(!seen.is_empty());
+            assert!(seen.iter().all(|f| memo.get(*f as *const Function as usize).is_some()));
+            for f in seen {
+                let want = analyze(&f.params, f.rest.as_ref(), &f.body);
+                let got = &memo.get(f as *const Function as usize).expect("analysed");
+                assert!(same(got, &want), "function {:?} of {}: inner {:?} vs {:?}", f.name, src, got.inner.names(), want.inner.names());
+            }
+        }
     }
 }

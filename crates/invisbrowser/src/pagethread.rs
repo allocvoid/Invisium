@@ -73,7 +73,7 @@ pub(crate) fn net_bytes(ev: &NetEvent) -> usize {
 pub(crate) fn is_input(m: &ToPage) -> bool {
     matches!(
         m,
-        ToPage::Pointer(_) | ToPage::Wheel { .. } | ToPage::Text(_) | ToPage::Key(_) | ToPage::Caret(_) | ToPage::ScrollTo { .. } | ToPage::EditKey { .. } | ToPage::Paste(_) | ToPage::Clicks(_)
+        ToPage::Pointer(_) | ToPage::Wheel { .. } | ToPage::WheelSeen { .. } | ToPage::Text(_) | ToPage::Key(_) | ToPage::KeyScroll(_) | ToPage::Caret(_) | ToPage::ScrollTo { .. } | ToPage::EditKey { .. } | ToPage::Paste(_) | ToPage::Clicks(_)
     )
 }
 

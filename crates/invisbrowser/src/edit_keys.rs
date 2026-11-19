@@ -55,6 +55,16 @@ pub(crate) fn page_edit_for(key: &WKey, ctrl: bool, shift: bool, alt: bool) -> O
     }
 }
 
+/// The editing keys that act on the page's selection when no text field has the keyboard:
+/// Ctrl+A, Ctrl+C (Ctrl+Insert), and, while there is a selection, Shift with a movement key.
+pub(crate) fn selection_edit(e: PageEdit, has_selection: bool) -> Option<PageEdit> {
+    match e {
+        PageEdit::Key { key: EditKey::SelectAll | EditKey::Copy, .. } => Some(e),
+        PageEdit::Key { key: EditKey::Left | EditKey::Right | EditKey::Up | EditKey::Down | EditKey::Home | EditKey::End, shift: true, .. } if has_selection => Some(e),
+        _ => None,
+    }
+}
+
 /// Cut `text` to at most `max` bytes, at a character boundary.
 pub(crate) fn cut_to(text: &mut String, max: usize) {
     if text.len() > max {
@@ -130,7 +140,13 @@ pub(crate) fn play_on_page(page: &mut Page, spec: &str, clip: &mut Option<String
             KeyStep::Press { key: WKey::Named(NamedKey::Enter), .. } => {
                 page.enter();
             }
-            KeyStep::Press { key: WKey::Named(NamedKey::Escape), .. } => page.blur(),
+            KeyStep::Press { key: WKey::Named(NamedKey::Escape), .. } => {
+                if page.has_text_focus() {
+                    page.blur();
+                } else {
+                    page.clear_selection();
+                }
+            }
             KeyStep::Press { key, ctrl, shift } => match page_edit_for(&key, ctrl, shift, false) {
                 Some(PageEdit::Key { key, ctrl, shift }) => {
                     page.set_modifiers(ctrl, shift, false);

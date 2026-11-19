@@ -6,8 +6,22 @@
 
 pub mod computed;
 mod ua;
+mod bloom;
+mod invalidate;
+mod marks;
+mod restyle;
+mod walk;
+#[cfg(test)]
+mod bench;
+#[cfg(test)]
+mod incremental_tests;
+#[cfg(test)]
+mod incremental_tests2;
+#[cfg(test)]
+mod incremental_tests3;
 
 pub use computed::*;
+pub use restyle::{check_enabled, full_pass_reasons, pass_stats, unfollowable_selector};
 
 use crate::atom::{a, Atom};
 use crate::css::parser::{parse_stylesheet, KeyframeRule, MediaEnv, MediaQueryList, Origin, Rule, Stylesheet};
@@ -41,6 +55,8 @@ pub struct StyleStore {
     pub vh: f32,
     /// Slot assignment the styles were computed with (layout walks the same flattened tree).
     pub slotting: Option<Rc<Slotting>>,
+    /// `@property` registrations: name -> (inherits, initial value).
+    pub registered: HashMap<Atom, (bool, Option<Rc<str>>)>,
 }
 
 /// Values an animation lays over an element's style.
@@ -59,6 +75,7 @@ impl StyleStore {
             vw: 0.0,
             vh: 0.0,
             slotting: None,
+            registered: HashMap::new(),
         }
     }
 
@@ -180,6 +197,8 @@ struct IRule {
     ua: bool,
     /// What the rule's subject is, for rules of shadow trees: `KIND_*`.
     kind: u8,
+    /// Keys the ancestors must have (`bloom::ancestor_hashes`).
+    anc: [u32; 4],
 }
 
 /// An ordinary rule: its subject is in the sheet's own tree.
@@ -250,6 +269,8 @@ struct RuleIndex {
     registered: HashMap<Atom, Registered>,
     /// `@keyframes` by name; a later rule replaces an earlier one
     keyframes: HashMap<Atom, Rc<Vec<KeyframeRule>>>,
+    /// How far a change of each selector feature reaches (incremental restyle).
+    inval: invalidate::InvalMap,
 }
 
 /// A custom property registered with `@property`.
@@ -277,8 +298,10 @@ impl RuleIndex {
                             order: idx,
                             ua: origin == Origin::UserAgent,
                             kind: rule_kind(sel),
+                            anc: bloom::ancestor_hashes(sel),
                         });
                         self.dynamic |= sel.dynamic;
+                        self.inval.add_selector(sel);
                         let subject = &sel.compounds[0];
                         if let Some(id) = subject.id {
                             self.by_id.entry(id).or_default().push(idx);
@@ -404,6 +427,8 @@ pub struct StyleInput<'a> {
 pub struct Stylist {
     pub sheets: Vec<SheetEntry>,
     index: Option<(MediaEnv, bool, RuleIndex, Scoped)>,
+    /// What the last pass left for an incremental next one (`restyle.rs`).
+    inc: Option<restyle::IncState>,
 }
 
 struct Cx {
@@ -544,193 +569,15 @@ impl Stylist {
                 idx.registered.entry(k).or_insert(v);
             }
             idx.dynamic |= s.dynamic;
+            idx.inval.merge(std::mem::take(&mut s.inval));
         }
         self.index = Some((env, scripting, idx, sc));
+        self.inc = None;
     }
 
-    /// Compute styles for the whole document.
+    /// Compute styles for the whole document (a full pass; `restyle` is the incremental one).
     pub fn compute(&mut self, input: &StyleInput) -> StyleStore {
-        self.ensure_index(input.env, input.scripting);
-        let built = self.index.as_ref().unwrap();
-        let ix = Ix { doc: &built.2, sc: &built.3 };
-        let doc = input.doc;
-        // the flattened tree: hosts show their shadow trees, slots their assigned nodes
-        let slotting: Option<Rc<Slotting>> = if doc.has_shadow_trees() { Some(Rc::new(doc.slotting())) } else { None };
-        // shadow root -> the tree its host is in (`NO_NODE`: the document)
-        let mut host_tree: HashMap<NodeId, NodeId> = HashMap::new();
-        let mut kids: Vec<NodeId> = Vec::new();
-        let (elem_index, elem_count) = sibling_indices(doc);
-        let mctx = MatchCtx {
-            doc,
-            elem_index: &elem_index,
-            elem_count: &elem_count,
-            hover: input.hover,
-            active: input.active,
-            focus: input.focus,
-            target: input.target,
-        };
-        let mut store = StyleStore {
-            styles: Vec::with_capacity(256),
-            of_node: vec![NO_STYLE; doc.nodes.len()],
-            before: HashMap::new(),
-            after: HashMap::new(),
-            backdrop: HashMap::new(),
-            base: HashMap::new(),
-            root_font_size: 16.0,
-            vw: input.env.width,
-            vh: input.env.height,
-            slotting: slotting.clone(),
-        };
-        let root = doc.document_element();
-        if root == NO_NODE {
-            return store;
-        }
-        let mut cache: HashMap<u64, StyleId> = HashMap::with_capacity(512);
-        // (element, parent style, root of the tree the element is in: `NO_NODE` for the document)
-        let mut stack: Vec<(NodeId, StyleId, NodeId)> = vec![(root, NO_STYLE, NO_NODE)];
-        let mut matched: Vec<Match> = Vec::with_capacity(64);
-        let mut before: Vec<Match> = Vec::new();
-        let mut after: Vec<Match> = Vec::new();
-        let mut backdrop: Vec<Match> = Vec::new();
-        let initial = ComputedStyle::initial();
-
-        while let Some((node, parent_sid, tree)) = stack.pop() {
-            let Some(el) = doc.element(node) else { continue };
-            matched.clear();
-            before.clear();
-            after.clear();
-            backdrop.clear();
-            let shadow = Shadowing::of(&ix, doc, node, tree, slotting.as_deref(), &host_tree);
-            collect(&ix, el, node, &shadow, &mctx, &mut matched, &mut before, &mut after, &mut backdrop);
-            matched.sort_unstable();
-
-            let hints = presentational_hints(doc, node, el);
-            let inline = el.attr(a::STYLE).unwrap_or("");
-            let is_root = node == root;
-
-            let mut h = DefaultHasher::new();
-            parent_sid.hash(&mut h);
-            el.tag.0.hash(&mut h);
-            is_root.hash(&mut h);
-            for m in &matched {
-                (m.scope, ix.rule(m).block).hash(&mut h);
-            }
-            hints.hash(&mut h);
-            inline.hash(&mut h);
-            let key = h.finish();
-
-            let sid = match cache.get(&key) {
-                Some(&sid) => sid,
-                None => {
-                    let mut cx = Cx { root_fs: store.root_font_size, vw: input.env.width, vh: input.env.height };
-                    let parent: &ComputedStyle =
-                        if parent_sid == NO_STYLE { &initial } else { &store.styles[parent_sid as usize] };
-                    let st = cascade(&ix, parent, &matched, &hints, inline, is_root, false, &mut cx, input);
-                    let sid = store.push(st);
-                    cache.insert(key, sid);
-                    sid
-                }
-            };
-            // animated values go on top of the cascaded style; children inherit from the result
-            let sid = match input.animated.and_then(|m| m.get(&node)) {
-                Some(over) if !over.is_empty() => {
-                    let cx = Cx { root_fs: store.root_font_size, vw: input.env.width, vh: input.env.height };
-                    let parent: &ComputedStyle =
-                        if parent_sid == NO_STYLE { &initial } else { &store.styles[parent_sid as usize] };
-                    let mut st = (*store.styles[sid as usize]).clone();
-                    apply_overrides(&mut st, parent, over, &cx);
-                    store.base.insert(node, sid);
-                    store.push(st)
-                }
-                _ => sid,
-            };
-            store.of_node[node as usize] = sid;
-            if is_root {
-                store.root_font_size = store.styles[sid as usize].font_size;
-            }
-            if store.styles[sid as usize].display == Display::None {
-                continue;
-            }
-            // `::backdrop` exists only for an element in the top layer
-            if !backdrop.is_empty() && doc.is_modal(node) {
-                backdrop.sort_unstable();
-                let mut cx = Cx { root_fs: store.root_font_size, vw: input.env.width, vh: input.env.height };
-                let st = cascade(&ix, &store.styles[sid as usize], &backdrop[..], "", "", false, true, &mut cx, input);
-                let bsid = store.push(st);
-                store.backdrop.insert(node, bsid);
-            }
-
-            for (list, is_before) in [(&mut before, true), (&mut after, false)] {
-                if list.is_empty() {
-                    continue;
-                }
-                list.sort_unstable();
-                let mut h = DefaultHasher::new();
-                (0xBEF0u32, is_before, sid).hash(&mut h);
-                for m in list.iter() {
-                    (m.scope, ix.rule(m).block).hash(&mut h);
-                }
-                let key = h.finish();
-                let psid = match cache.get(&key) {
-                    Some(&p) => p,
-                    None => {
-                        let mut cx = Cx { root_fs: store.root_font_size, vw: input.env.width, vh: input.env.height };
-                        let st = cascade(&ix, &store.styles[sid as usize], &list[..], "", "", false, true, &mut cx, input);
-                        let p = store.push(st);
-                        cache.insert(key, p);
-                        p
-                    }
-                };
-                let ps = &store.styles[psid as usize];
-                if ps.content.is_some() && ps.display != Display::None {
-                    if is_before {
-                        store.before.insert(node, psid);
-                    } else {
-                        store.after.insert(node, psid);
-                    }
-                }
-            }
-
-            match &slotting {
-                None => {
-                    let mut c = doc.node(node).last_child;
-                    while c != NO_NODE {
-                        if doc.is_element(c) {
-                            stack.push((c, sid, tree));
-                        }
-                        c = doc.node(c).prev;
-                    }
-                }
-                Some(sl) => {
-                    // children in the flattened tree, and the tree each of them is in
-                    doc.flat_children(node, sl, &mut kids);
-                    let child_tree = if let Some(&r) = doc.shadow.root_of.get(&node) {
-                        host_tree.insert(r, tree);
-                        r
-                    } else if sl.assigned.contains_key(&node) && sl.slots.contains(&node) {
-                        host_tree.get(&tree).copied().unwrap_or(NO_NODE)
-                    } else {
-                        tree
-                    };
-                    for &c in kids.iter().rev() {
-                        if doc.is_element(c) {
-                            stack.push((c, sid, child_tree));
-                        }
-                    }
-                }
-            }
-        }
-        // Custom-property maps are only needed while cascading.
-        // (kept where an animation may still need them for `var()` in its keyframes)
-        for s in &mut store.styles {
-            if let Some(m) = Rc::get_mut(s) {
-                if m.animations.is_none() {
-                    m.vars = None;
-                }
-            }
-        }
-        store.styles.shrink_to_fit();
-        store
+        self.full_pass(input)
     }
 }
 
@@ -770,6 +617,7 @@ fn collect(
     node: NodeId,
     sh: &Shadowing,
     ctx: &MatchCtx,
+    filter: Option<&bloom::Bloom>,
     matched: &mut Vec<Match>,
     before: &mut Vec<Match>,
     after: &mut Vec<Match>,
@@ -783,6 +631,12 @@ fn collect(
             let r = &index.rules[ri as usize];
             if r.kind != kind || (ua_only && !r.ua) {
                 continue;
+            }
+            // fast reject: an ancestor the selector needs is certainly missing
+            if let Some(f) = filter {
+                if !f.may_match(&r.anc) {
+                    continue;
+                }
             }
             let sel = &r.selectors[r.sel as usize];
             if matches(sel, node, ctx) {
@@ -1216,8 +1070,20 @@ pub(crate) fn is_inherited(p: PropId) -> bool {
         p,
         Color | FontFamily | FontSize | FontWeight | FontStyle | LineHeight | TextAlign | TextTransform
             | TextIndent | LetterSpacing | WordSpacing | WhiteSpace | Visibility | Cursor | ListStyleType
-            | BorderCollapse | BorderSpacing | OverflowWrap | WordBreak | PointerEvents | TextFillColor
+            | BorderCollapse | BorderSpacing | OverflowWrap | WordBreak | PointerEvents | TextFillColor | UserSelect
     )
+}
+
+/// The `scroll_bits` a scrolling property owns.
+fn scroll_mask(p: PropId) -> u8 {
+    use computed::*;
+    match p {
+        PropId::ScrollBehavior => SCROLL_SMOOTH,
+        PropId::OverscrollBehaviorX => SCROLL_OSB_X_CONTAIN | SCROLL_OSB_X_NONE,
+        PropId::OverscrollBehaviorY => SCROLL_OSB_Y_CONTAIN | SCROLL_OSB_Y_NONE,
+        PropId::ScrollbarWidth => SCROLL_BAR_NONE | SCROLL_BAR_THIN,
+        _ => 0,
+    }
 }
 
 fn sc_bit(p: PropId) -> u8 {
@@ -1245,6 +1111,10 @@ fn copy_prop(d: &mut ComputedStyle, s: &ComputedStyle, p: PropId) {
         ZIndex => d.z_index = s.z_index,
         OverflowX => d.overflow_x = s.overflow_x,
         OverflowY => d.overflow_y = s.overflow_y,
+        ScrollBehavior | OverscrollBehaviorX | OverscrollBehaviorY | ScrollbarWidth => {
+            let m = scroll_mask(p);
+            d.scroll_bits = (d.scroll_bits & !m) | (s.scroll_bits & m);
+        }
         Width => d.width = s.width.clone(),
         Height => d.height = s.height.clone(),
         MinWidth => d.min_width = s.min_width.clone(),
@@ -1384,6 +1254,7 @@ fn copy_prop(d: &mut ComputedStyle, s: &ComputedStyle, p: PropId) {
             d.outline_color_set = s.outline_color_set;
         }
         OutlineOffset => d.outline_offset = s.outline_offset,
+        UserSelect => d.user_select = s.user_select,
         _ => {}
     }
 }
@@ -1535,6 +1406,20 @@ fn apply(st: &mut ComputedStyle, parent: &ComputedStyle, prop: PropId, v: &Value
                 Value::Int(i) => Some(*i),
                 _ => None,
             }
+        }
+        ScrollBehavior | OverscrollBehaviorX | OverscrollBehaviorY | ScrollbarWidth => {
+            use computed::*;
+            let bits = match (prop, kw) {
+                (ScrollBehavior, Some(Kw::Smooth)) => SCROLL_SMOOTH,
+                (OverscrollBehaviorX, Some(Kw::Contain)) => SCROLL_OSB_X_CONTAIN,
+                (OverscrollBehaviorX, Some(Kw::None)) => SCROLL_OSB_X_NONE,
+                (OverscrollBehaviorY, Some(Kw::Contain)) => SCROLL_OSB_Y_CONTAIN,
+                (OverscrollBehaviorY, Some(Kw::None)) => SCROLL_OSB_Y_NONE,
+                (ScrollbarWidth, Some(Kw::None)) => SCROLL_BAR_NONE,
+                (ScrollbarWidth, Some(Kw::Thin)) => SCROLL_BAR_THIN,
+                _ => 0,
+            };
+            st.scroll_bits = (st.scroll_bits & !scroll_mask(prop)) | bits;
         }
         OverflowX | OverflowY => {
             let o = match kw {
@@ -2048,6 +1933,12 @@ fn apply(st: &mut ComputedStyle, parent: &ComputedStyle, prop: PropId, v: &Value
             _ => st.outline_color_set = false,
         },
         OutlineOffset => st.outline_offset = px(v),
+        UserSelect => match kw {
+            Some(Kw::None) => st.user_select = computed::UserSelect::None,
+            Some(Kw::All) => st.user_select = computed::UserSelect::All,
+            Some(Kw::Text | Kw::Contain) => st.user_select = computed::UserSelect::Text,
+            _ => {}
+        },
         _ => {}
     }
 }
@@ -2143,11 +2034,13 @@ fn cascade(
             let scope = VarScope { chain, local: &local, registered: Some(registered) };
             let resolve = |list: &[(Atom, Rc<str>)]| -> Vec<(Atom, Rc<str>)> {
                 list.iter()
-                    .filter_map(|(n, t)| {
+                    .map(|(n, t)| {
                         if t.contains("var(") {
-                            substitute_vars(t, &scope, 0).map(|s| (*n, Rc::from(s.as_str())))
+                            // a cycle or a missing reference: guaranteed-invalid, read as unset
+                            let s = substitute_vars(t, &scope, 0);
+                            (*n, s.map_or_else(|| Rc::from("initial"), |s| Rc::from(s.as_str())))
                         } else {
-                            Some((*n, t.clone()))
+                            (*n, t.clone())
                         }
                     })
                     .collect()
@@ -2160,6 +2053,9 @@ fn cascade(
             local = resolved_local;
         } else if let Some(raw) = raw {
             st.vars = Some(raw);
+        }
+        if !local.is_empty() {
+            st.vars_local = Some(local.clone().into());
         }
     }
 

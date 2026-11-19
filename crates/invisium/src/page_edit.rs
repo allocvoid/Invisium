@@ -201,6 +201,9 @@ impl Page {
         let bx = &self.tree.boxes[b as usize];
         let st = self.styles.rc(bx.style);
         let (x, y) = self.tree.abs_pos(b);
+        // (where it is drawn: minus the scroll containers it moves with, page_scroll.rs)
+        let (sx, sy) = self.scroll_shift(b);
+        let (x, y) = (x - sx, y - sy);
         let bw = st.border_width;
         let content = Rect::new(
             x + bw[3] + bx.pad[3],

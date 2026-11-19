@@ -157,7 +157,10 @@ impl<'a> Painter<'a> {
         self.replay(&env);
         self.clips = env;
         self.env_ids = ids;
-        let saved_cb = std::mem::replace(&mut self.cb_clip_len, self.clips.len());
+        // (FIXES) an absolutely positioned descendant keeps its containing block's clips, as
+        // they were where this box was deferred (a positioned box makes itself the containing
+        // block in `paint_box_at`); not every clip this box sits in
+        let saved_cb = std::mem::replace(&mut self.cb_clip_len, d.cb.min(self.clips.len()));
         let saved_fixed = std::mem::replace(&mut self.in_fixed, d.fixed);
         let saved_deferred = std::mem::take(&mut self.deferred);
         let saved_root = std::mem::replace(&mut self.item_root, d.id);
@@ -336,7 +339,9 @@ impl<'a> Painter<'a> {
             } else {
                 self.cur_env()
             };
-            self.deferred.push(Deferred { id: child, ox: x, oy: y, alpha, z, env, fixed, sc });
+            // (FIXES) the containing block's clips as they are here
+            let cb = if b.flags & F_FIXED != 0 { 0 } else { self.cb_clip_len };
+            self.deferred.push(Deferred { id: child, ox: x, oy: y, alpha, z, env, fixed, sc, cb });
             return;
         }
         let atomic = !matches!(b.kind, BoxKind::Inline | BoxKind::Text | BoxKind::Break | BoxKind::Marker);
@@ -388,7 +393,7 @@ impl<'a> Painter<'a> {
                 self.list.push(Item::PopFixed);
             }
             let start = self.hits.len();
-            self.paint_context(Deferred { id, ox, oy, alpha: 1.0, z: 0, env: NO_ENV, fixed, sc: true });
+            self.paint_context(Deferred { id, ox, oy, alpha: 1.0, z: 0, env: NO_ENV, fixed, sc: true, cb: 0 });
             self.modal = Some((start, self.hits.len(), id));
         }
     }
@@ -467,6 +472,13 @@ impl<'a> Painter<'a> {
             let rr = inner_radii(radii_of(&st, b.w, b.h), bw);
             self.push_clip(inner, rr);
         }
+        // a scrolled scroll container draws its content shifted inside its clip (the hit
+        // record follows the same transform)
+        let scrolled = if clip { tree.inner_scroll.get(&id).copied() } else { None };
+        let shifted = matches!(scrolled, Some((sx, sy, _)) if sx != 0.0 || sy != 0.0);
+        if let (true, Some((sx, sy, _))) = (shifted, scrolled) {
+            self.env_push(Env::Xf([1.0, 0.0, 0.0, 1.0, -sx, -sy]));
+        }
         let saved_cb = self.cb_clip_len;
         if b.flags & (F_POSITIONED | F_OUT_OF_FLOW) != 0 {
             self.cb_clip_len = self.clips.len();
@@ -482,6 +494,12 @@ impl<'a> Painter<'a> {
             }
         }
         self.cb_clip_len = saved_cb;
+        if shifted {
+            self.env_pop();
+        }
+        if let Some((sx, sy, bars)) = scrolled.filter(|s| s.2 != 0 && !self.record_only) {
+            self.scrollbars(id, &st, Rect::new(x, y, b.w, b.h), (sx, sy), bars);
+        }
         if clip {
             self.pop_clip();
         }
@@ -503,7 +521,7 @@ pub fn record_hits(tree: &LayoutTree, input: PaintInput) -> HitList {
     }
     let (vw, vh) = (input.viewport_w, input.viewport_h);
     let mut p = Painter::new(tree, input, Vec::new(), NO_BOX, true);
-    p.paint_context(Deferred { id: tree.root, ox: 0.0, oy: 0.0, alpha: 1.0, z: 0, env: NO_ENV, fixed: false, sc: true });
+    p.paint_context(Deferred { id: tree.root, ox: 0.0, oy: 0.0, alpha: 1.0, z: 0, env: NO_ENV, fixed: false, sc: true, cb: 0 });
     p.top_layer(vw, vh);
     let Painter { hits, env_tree, modal, .. } = p;
     HitList::new(hits, env_tree, modal)

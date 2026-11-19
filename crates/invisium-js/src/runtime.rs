@@ -225,6 +225,10 @@ pub struct Runtime {
     pub(crate) gc_stress: u32,
     pub(crate) gc_stress_tick: u32,
     pub(crate) gc_count: u64,
+    /// Largest heap total seen when a collection started (the heap peaks just before one).
+    pub(crate) peak_heap: usize,
+    /// Sum of the heap totals collections started from (their work, for measurements).
+    pub(crate) gc_scanned: u64,
 
     pub(crate) roots: HashMap<u32, Value>,
     pub(crate) next_root: u32,
@@ -354,6 +358,8 @@ impl Runtime {
             gc_stress: 0,
             gc_stress_tick: 0,
             gc_count: 0,
+            peak_heap: 0,
+            gc_scanned: 0,
             roots: HashMap::new(),
             next_root: 1,
             scratch: Vec::new(),

@@ -154,6 +154,8 @@ impl Document {
             return root;
         }
         let root = self.create_element(fragment_tag(), Vec::new());
+        // the host's flattened children change completely (style treats it as newly inserted)
+        self.changes.note_inserted(host);
         self.shadow.root_of.insert(host, root);
         self.shadow.info.insert(root, ShadowInfo { host, closed, delegates_focus, declarative: false });
         root
@@ -351,8 +353,8 @@ impl Document {
     /// Attach the shadow roots of `<template shadowrootmode>` elements after a parse: each
     /// template's content becomes its parent's shadow root and the template goes away.
     pub fn attach_declarative_shadow_roots(&mut self) {
-        let templates: Vec<NodeId> = self
-            .descendants(DOCUMENT_NODE)
+        // templates inside other templates' contents count too (ids grow in document order)
+        let templates: Vec<NodeId> = (0..self.nodes.len() as NodeId)
             .filter(|&n| {
                 self.tag(n) == a::TEMPLATE
                     && self.attr(n, Atom::new("shadowrootmode")).map_or(false, |m| m.eq_ignore_ascii_case("open") || m.eq_ignore_ascii_case("closed"))
@@ -370,7 +372,7 @@ impl Document {
             if let Some(i) = self.shadow.info.get_mut(&root) {
                 i.declarative = true;
             }
-            let kids: Vec<NodeId> = self.children(t).collect();
+            let kids: Vec<NodeId> = self.children(self.content_or_self(t)).collect();
             for k in kids {
                 self.append_child(root, k);
             }

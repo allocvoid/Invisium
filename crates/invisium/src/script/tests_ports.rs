@@ -260,6 +260,6 @@ fn the_worker_global_has_what_tile_and_parse_workers_use() {
              });";
     let html = html.replace("new Worker('w.js')", "new Worker('w.js', { name: 'tiles' })");
     let mut app = App::new(&html, &[("w.js", w)]);
-    app.expect("log: function function blob: number mq hi 4 tiles https://example.test/w.js function undefined function function false");
+    app.expect("log: function function blob: number mq hi 4 tiles https://example.test/w.js function function function function false");
 }
 

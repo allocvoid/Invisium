@@ -299,7 +299,7 @@ pub struct FuncCode {
     pub is_async: bool,
     pub is_gen: bool,
     pub strict: bool,
-    pub source: Arc<[char]>,
+    pub source: Arc<str>,
     pub source_range: (usize, usize),
     /// Name of the script this function came from (the `filename` given to `eval`).
     pub script: Arc<str>,
@@ -311,6 +311,11 @@ pub struct FuncCode {
     /// Compiled by script (`eval`, `Function`): its source text counts toward the heap cap
     /// while a closure of it is alive.
     pub dynamic: bool,
+    /// For `dynamic` code: what its retained source text is charged to the heap (`source_charge`,
+    /// counted once at compile time instead of on every heap measure).
+    pub source_charge: usize,
+    /// Not compiled yet: compiled on its first call (`lazy.rs`).
+    pub lazy: Option<Box<crate::lazy::LazyStub>>,
 }
 
 impl FuncCode {

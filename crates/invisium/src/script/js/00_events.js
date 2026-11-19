@@ -205,6 +205,8 @@ class EventTarget {
     for (var i = 0; i < list.length; i++) if (list[i].cb === cb && list[i].capture === capture) return;
     var entry = { cb: cb, capture: capture, once: isObj && !!opts.once, passive: isObj && !!opts.passive, removed: false };
     list.push(entry);
+    // the window scrolls by itself unless a wheel listener might cancel it (page_scroll.rs)
+    if ((type === 'wheel' || type === 'mousewheel') && n.wheelListen) n.wheelListen(entry.passive);
     if (isObj && opts.signal && typeof opts.signal.addEventListener === 'function') {
       var self = this;
       opts.signal.addEventListener('abort', function () { self.removeEventListener(type, cb, capture); });

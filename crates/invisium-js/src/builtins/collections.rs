@@ -38,18 +38,28 @@ impl Runtime {
     }
 
     pub(crate) fn map_insert(&mut self, o: ObjId, k: Value, v: Value) {
+        self.map_insert_ex(o, k, v, true);
+    }
+
+    /// Inserts `k`; an existing entry gets `v` when `overwrite` (Map `set`) and is left as it
+    /// is otherwise (Set `add`). One key computation and one hash lookup either way.
+    fn map_insert_ex(&mut self, o: ObjId, k: Value, v: Value, overwrite: bool) {
         let key = self.map_key(k);
         let k = if k == Value::Number(0.0) { Value::Number(0.0) } else { k };
         let Some(d) = self.map_data_mut(o) else { return };
-        match d.index.get(&key).copied() {
-            Some(i) => {
-                if let Some(Some(e)) = d.entries.get_mut(i) {
-                    e.1 = v;
+        let next = d.entries.len();
+        match d.index.entry(key) {
+            std::collections::hash_map::Entry::Occupied(e) => {
+                let i = *e.get();
+                if overwrite {
+                    if let Some(Some(e)) = d.entries.get_mut(i) {
+                        e.1 = v;
+                    }
                 }
             }
-            None => {
+            std::collections::hash_map::Entry::Vacant(e) => {
+                e.insert(next);
                 d.entries.push(Some((k, v)));
-                d.index.insert(key, d.entries.len() - 1);
                 d.live += 1;
                 self.grow(96);
             }
@@ -186,9 +196,7 @@ fn map_set(rt: &mut Runtime, this: Value, a: &[Value]) -> JsResult<Value> {
 }
 fn set_add(rt: &mut Runtime, this: Value, a: &[Value]) -> JsResult<Value> {
     let m = this_coll(rt, this, true)?;
-    if rt.map_lookup(m, arg(a, 0)).is_none() {
-        rt.map_insert(m, arg(a, 0), arg(a, 0));
-    }
+    rt.map_insert_ex(m, arg(a, 0), arg(a, 0), false);
     rt.drain_pending_steps()?;
     Ok(this)
 }

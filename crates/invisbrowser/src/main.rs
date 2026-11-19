@@ -25,6 +25,9 @@ mod pages;
 mod pagethread;
 #[cfg(test)]
 mod pagethread_tests;
+mod scroll_plan;
+#[cfg(test)]
+mod scroll_tests;
 mod settings;
 mod watchdog;
 mod window;

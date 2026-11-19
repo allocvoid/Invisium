@@ -370,7 +370,9 @@ impl Page {
             return None;
         }
         let r = self.frame_rect(node)?;
-        let (px, py) = (x + self.scroll.0 - r.x, y + self.scroll.1 - r.y);
+        // (drawn moved by the scroll containers it is in, page_scroll.rs)
+        let (sx, sy) = self.scroll_shift(b);
+        let (px, py) = (x + self.scroll.0 + sx - r.x, y + self.scroll.1 + sy - r.y);
         (px >= 0.0 && py >= 0.0 && px < r.w && py < r.h).then_some((node, px, py))
     }
 
@@ -505,7 +507,10 @@ impl Page {
     pub fn scroll_frame_at(&mut self, x: f32, y: f32, dx: f32, dy: f32) -> bool {
         let Some((n, fx, fy)) = self.frame_at(x, y) else { return false };
         let Some(f) = self.frames.get_mut(&n) else { return false };
-        let moved = f.page.scroll_frame_at(fx, fy, dx, dy) || f.page.scroll_by(dx, dy);
+        // inside the frame: its own frames and scroll containers first, then its document
+        let (lx, ly) = f.page.wheel_at(fx, fy, dx, dy);
+        let took = (lx, ly) != (dx, dy);
+        let moved = f.page.scroll_by(lx, ly) || took;
         if moved {
             self.dirty_paint = true;
         }

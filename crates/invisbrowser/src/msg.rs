@@ -77,8 +77,6 @@ pub enum PageKey {
     /// Leaves the text control that has focus.
     Escape,
     Blur,
-    Home,
-    End,
 }
 
 pub enum ToPage {
@@ -102,7 +100,13 @@ pub enum ToPage {
     /// The wheel over page point (x, y), `dy` page pixels. A frame under it scrolls; else the
     /// host answers `FromPage::WheelLeft` and the window glides the document.
     Wheel { x: f32, y: f32, dy: f32 },
+    /// The window already scrolled the document for this wheel turn (`PageState::wheel_free`):
+    /// the page's listeners hear it and can no longer cancel it.
+    WheelSeen { x: f32, y: f32, dy: f32 },
     ScrollTo { x: f32, y: f32 },
+    /// A key that scrolls (no text field has the keyboard): the page's scroll containers take
+    /// it first; what is left comes back as `FromPage::WheelLeft`.
+    KeyScroll(invisium::page::ScrollKey),
     Text(String),
     Key(PageKey),
     /// An editing key for the text field that has the keyboard (Ctrl: by words, or to the
@@ -148,6 +152,16 @@ pub struct PageState {
     pub content: (f32, f32),
     pub viewport: (f32, f32),
     pub text_focus: bool,
+    /// The shown page has selected text (Shift with a movement key extends it).
+    pub selection: bool,
+    /// Scrolling keys go to a scroll container inside the page (`ToPage::KeyScroll`);
+    /// otherwise the window scrolls the document itself, even while the page is busy.
+    pub key_inner: bool,
+    /// The window may scroll the document for a wheel turn at once and tell the page
+    /// afterwards (`ToPage::WheelSeen`): no frames, no container the user can scroll, no
+    /// wheel listener that may cancel. False (the default, also when unsure): the wheel goes
+    /// to the page first (`ToPage::Wheel`).
+    pub wheel_free: bool,
     pub wants_frame: bool,
     /// Milliseconds (on the browser's clock) when the shown page's next timer is due.
     pub next_timer_ms: Option<f64>,

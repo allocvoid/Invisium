@@ -37,13 +37,22 @@ fn esc_attr(s: &str, out: &mut String) {
     }
 }
 
+/// An element's qualified name as scripts see it (`foreignObject`, `svg:rect`).
+fn push_name(doc: &Document, n: NodeId, out: &mut String) {
+    if let Some(p) = doc.prefix(n) {
+        out.push_str(p);
+        out.push(':');
+    }
+    out.push_str(doc.local_name(n));
+}
+
 fn open_tag(doc: &Document, n: NodeId, out: &mut String) {
     let Some(el) = doc.element(n) else { return };
     out.push('<');
-    out.push_str(el.tag.as_str());
+    push_name(doc, n, out);
     for at in &el.attrs {
         out.push(' ');
-        out.push_str(at.name.as_str());
+        out.push_str(crate::html::foreign::attr_name(el.ns, at.name.as_str()));
         out.push_str("=\"");
         esc_attr(&at.value, out);
         out.push('"');
@@ -57,7 +66,7 @@ pub fn serialize(doc: &Document, root: NodeId, inner: bool, scripting: bool) -> 
     // (node, entering)
     let mut stack: Vec<(NodeId, bool)> = Vec::new();
     if inner {
-        let mut kids: Vec<NodeId> = doc.children(root).collect();
+        let mut kids: Vec<NodeId> = doc.children(doc.content_or_self(root)).collect();
         kids.reverse();
         stack.extend(kids.into_iter().map(|k| (k, true)));
     } else {
@@ -66,14 +75,14 @@ pub fn serialize(doc: &Document, root: NodeId, inner: bool, scripting: bool) -> 
     while let Some((n, entering)) = stack.pop() {
         if !entering {
             out.push_str("</");
-            out.push_str(doc.tag(n).as_str());
+            push_name(doc, n, &mut out);
             out.push('>');
             continue;
         }
         match &doc.node(n).data {
             NodeData::Text(t) => {
                 let p = doc.parent(n);
-                let ptag = if p != NO_NODE { doc.tag(p) } else { Atom::NONE };
+                let ptag = if p != NO_NODE && doc.ns(p) == crate::dom::NS_HTML { doc.tag(p) } else { Atom::NONE };
                 if is_raw_text(ptag) || (ptag == a::NOSCRIPT && scripting) {
                     out.push_str(t);
                 } else {
@@ -93,11 +102,12 @@ pub fn serialize(doc: &Document, root: NodeId, inner: bool, scripting: bool) -> 
             }
             NodeData::Element(el) => {
                 open_tag(doc, n, &mut out);
-                if is_void(el.tag) {
+                if el.ns == crate::dom::NS_HTML && is_void(el.tag) {
                     continue;
                 }
                 stack.push((n, false));
-                let mut kids: Vec<NodeId> = doc.children(n).collect();
+                // a template serialises its content
+                let mut kids: Vec<NodeId> = doc.children(doc.content_or_self(n)).collect();
                 kids.reverse();
                 stack.extend(kids.into_iter().map(|k| (k, true)));
             }

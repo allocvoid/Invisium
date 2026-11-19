@@ -12,6 +12,10 @@ impl<'a> Parser<'a> {
 
     /// `flags` = (is_async, is_generator).
     pub fn function_rest_ex(&mut self, name: Option<String>, kind: FuncKind, flags: (bool, bool), start: usize, pos: Pos) -> PResult<Function> {
+        if let Some(r) = self.skippable(false) {
+            return self.skip_function(r, name, kind, start, pos);
+        }
+        let entry = self.reparse_entry();
         let saved = self.ctx;
         let saved_loop = (self.in_loop, self.in_switch, std::mem::take(&mut self.labels));
         self.in_loop = 0;
@@ -28,6 +32,8 @@ impl<'a> Parser<'a> {
         let r = self.function_inner(name, kind, start, pos).map(|mut f| {
             f.is_async = flags.0;
             f.is_gen = flags.1;
+            f.reparse = entry;
+            f.reparse.end = self.prev_end as u32;
             f
         });
         self.ctx = saved;
@@ -95,6 +101,7 @@ impl<'a> Parser<'a> {
             simple_params: simple,
             pos,
             source: (start, self.prev_end),
+            reparse: Default::default(),
         })
     }
 

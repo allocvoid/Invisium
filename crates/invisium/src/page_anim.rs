@@ -360,7 +360,7 @@ impl Page {
     /// True if the page needs frames without any input: an animation is running, or a script
     /// asked to be called before the next frame.
     pub fn wants_frame(&self) -> bool {
-        self.animations_need_frames() || self.script_frame_due() || self.frames_want_frame() || (self.pointer.moved && self.script.is_some())
+        self.animations_need_frames() || self.script_frame_due() || self.frames_want_frame() || (self.pointer.moved && self.script.is_some()) || self.inner.wants_frame()
     }
 
     /// True if a running animation needs frames: one on an element that is shown, or one that
@@ -388,6 +388,8 @@ impl Page {
         // where the pointer went since the last frame, before the frame callbacks use it
         // (what its listeners change shows up as an update that is needed, like any change)
         self.flush_pointer();
+        // scroll containers glide on and their `scroll` events go out (page_scroll.rs)
+        self.step_inner(now);
         let mut ran = false;
         if self.script_frame_due() {
             self.geom_changed = false;

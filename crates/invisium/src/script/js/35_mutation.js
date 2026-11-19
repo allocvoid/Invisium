@@ -167,12 +167,13 @@ class MutationObserver {
     moQueue('attributes', el, { name: String(name).toLowerCase(), old: old });
     return r;
   };
-  n.setText = function (node, v) {
-    if (!MO.active || !(node instanceof Node)) return setT(node, v);
+  // (at, count, added: a character-data replacement, see charReplace)
+  n.setText = function (node, v, at, count, added) {
+    if (!MO.active || !(node instanceof Node)) return setT(node, v, at, count, added);
     var k = n.kind(node);
     if (k === 3 || k === 8) {
       var old = n.text(node);
-      var r = setT(node, v);
+      var r = setT(node, v, at, count, added);
       moQueue('characterData', node, { old: old });
       return r;
     }

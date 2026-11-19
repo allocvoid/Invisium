@@ -6,7 +6,6 @@ use super::natives::{arg, def, node, opt_node, wrap, Cx, NRes, Native};
 use crate::atom::a;
 use crate::css::parser::{parse_media_query_list, MediaEnv};
 use crate::css::tokenizer::tokenize_value;
-use crate::css::values::Color;
 use crate::dom::{NodeId, DOCUMENT_NODE, NO_NODE};
 use crate::layout::{BoxKind, F_POSITIONED, NO_BOX};
 use invisium_js::{Runtime, Value};
@@ -51,8 +50,19 @@ fn n_rect(rt: &mut Runtime, cx: &Cx, args: &[Value]) -> NRes {
     let n = node(rt, cx, arg(args, 0))?;
     let r = {
         let mut st = cx.st.borrow_mut();
-        let scroll = st.page.scroll;
-        doc_rect(&mut st, n).map(|(x, y, w, h)| [x - scroll.0, y - scroll.1, w, h]).unwrap_or([0.0; 4])
+        let r = doc_rect(&mut st, n);
+        // (FIXES) where it is painted: through the scroll containers it is in, its transforms
+        // (the bounding box) and fixed positioning; from layout data unless a transform other
+        // than a translation is involved (`Page::rect_space`)
+        let sp = if r.is_some() { let b = st.box_of(n); Some(st.page.rect_space(b)) } else { None };
+        let (sx, sy) = st.page.scroll;
+        match (r, sp) {
+            (Some((x, y, w, h)), Some(sp)) => {
+                let [x, y, w, h] = st.page.rect_to_doc(sp, x, y, w, h);
+                [x - sx, y - sy, w, h]
+            }
+            _ => [0.0; 4],
+        }
     };
     Ok(nums(rt, &r))
 }
@@ -253,138 +263,6 @@ fn n_scroll_to(rt: &mut Runtime, cx: &Cx, args: &[Value]) -> NRes {
     Ok(Value::Undefined)
 }
 
-fn kebab(debug_name: &str) -> String {
-    let mut out = String::new();
-    for (i, ch) in debug_name.chars().enumerate() {
-        if ch.is_ascii_uppercase() && i > 0 {
-            out.push('-');
-        }
-        out.push(ch.to_ascii_lowercase());
-    }
-    out
-}
-
-fn css_color(c: Color) -> String {
-    if c.a == 255 {
-        format!("rgb({}, {}, {})", c.r, c.g, c.b)
-    } else {
-        format!("rgba({}, {}, {}, {})", c.r, c.g, c.b, (c.a as f32 / 255.0 * 1000.0).round() / 1000.0)
-    }
-}
-
-fn px(v: f32) -> String {
-    let r = (v * 1000.0).round() / 1000.0;
-    format!("{r}px")
-}
-
-/// A specified length as `getComputedStyle` writes it; `auto` (and intrinsic sizes) as `kw`.
-fn size_text(v: &crate::css::values::Size, kw: &str) -> String {
-    use crate::css::values::Size;
-    match v {
-        Size::Px(p) => px(*p),
-        Size::Pct(p) => format!("{}%", (p * 1000.0).round() / 1000.0),
-        Size::MinContent => "min-content".into(),
-        Size::MaxContent => "max-content".into(),
-        Size::FitContent => "fit-content".into(),
-        // (the percentage part of a calc() would need the containing block)
-        Size::Calc(c) => px(c.eval(0.0)),
-        Size::Auto => kw.into(),
-    }
-}
-
-/// computed(node, property): the resolved value of the properties scripts usually ask for.
-fn n_computed(rt: &mut Runtime, cx: &Cx, args: &[Value]) -> NRes {
-    let n = node(rt, cx, arg(args, 0))?;
-    let prop = rt.to_string_lossy(arg(args, 1)).to_ascii_lowercase();
-    let out = {
-        let mut st = cx.st.borrow_mut();
-        let st = &mut *st;
-        ensure_layout(st);
-        let b = if st.page.laid_out { st.box_of(n) } else { NO_BOX };
-        let bx = if b != NO_BOX { Some(st.page.tree.boxes[b as usize].clone()) } else { None };
-        match st.page.styles.get(n) {
-            None => String::new(),
-            Some(s) => match prop.as_str() {
-                "display" => kebab(&format!("{:?}", s.display)),
-                "position" => kebab(&format!("{:?}", s.position)),
-                "visibility" => kebab(&format!("{:?}", s.visibility)),
-                "float" => kebab(&format!("{:?}", s.float)),
-                "overflow" | "overflow-y" => kebab(&format!("{:?}", s.overflow_y)),
-                "overflow-x" => kebab(&format!("{:?}", s.overflow_x)),
-                "box-sizing" => kebab(&format!("{:?}", s.box_sizing)),
-                "text-align" => match s.text_align {
-                    crate::style::TextAlign::BlockCenter => "center".into(),
-                    other => kebab(&format!("{other:?}")),
-                },
-                "white-space" => kebab(&format!("{:?}", s.white_space)),
-                "flex-direction" => kebab(&format!("{:?}", s.flex_direction)),
-                "pointer-events" => if s.pointer_events { "auto".into() } else { "none".into() },
-                "opacity" => format!("{}", s.opacity),
-                "z-index" => s.z_index.map_or("auto".into(), |z| z.to_string()),
-                "color" => css_color(s.color),
-                "background-color" => css_color(s.background_color),
-                "font-size" => px(s.font_size),
-                "font-weight" => s.font_weight.to_string(),
-                "font-style" => if s.italic { "italic".into() } else { "normal".into() },
-                "font-family" => s.font_family.iter().map(|f| f.as_str()).collect::<Vec<_>>().join(", "),
-                // pages copy these into a canvas to redraw their own text
-                "letter-spacing" => if s.letter_spacing == 0.0 { "normal".into() } else { px(s.letter_spacing) },
-                "word-spacing" => px(s.word_spacing),
-                "text-transform" => kebab(&format!("{:?}", s.text_transform)),
-                "line-height" => match s.line_height {
-                    crate::style::LineHeight::Normal => "normal".into(),
-                    crate::style::LineHeight::Number(n) => px(n * s.font_size),
-                    crate::style::LineHeight::Px(v) => px(v),
-                },
-                "cursor" => kebab(&format!("{:?}", s.cursor)),
-                "width" => bx.as_ref().map_or("auto".into(), |b| px((b.w - b.pad[1] - b.pad[3] - s.border_width[1] - s.border_width[3]).max(0.0))),
-                "height" => bx.as_ref().map_or("auto".into(), |b| px((b.h - b.pad[0] - b.pad[2] - s.border_width[0] - s.border_width[2]).max(0.0))),
-                "margin-top" => px(bx.as_ref().map_or(0.0, |b| b.margin[0])),
-                "margin-right" => px(bx.as_ref().map_or(0.0, |b| b.margin[1])),
-                "margin-bottom" => px(bx.as_ref().map_or(0.0, |b| b.margin[2])),
-                "margin-left" => px(bx.as_ref().map_or(0.0, |b| b.margin[3])),
-                "padding-top" => px(bx.as_ref().map_or(0.0, |b| b.pad[0])),
-                "padding-right" => px(bx.as_ref().map_or(0.0, |b| b.pad[1])),
-                "padding-bottom" => px(bx.as_ref().map_or(0.0, |b| b.pad[2])),
-                "padding-left" => px(bx.as_ref().map_or(0.0, |b| b.pad[3])),
-                "border-top-width" => px(s.border_width[0]),
-                "border-right-width" => px(s.border_width[1]),
-                "border-bottom-width" => px(s.border_width[2]),
-                "border-left-width" => px(s.border_width[3]),
-                // keywords as browsers report them (iron-fit-behavior tells "not positioned"
-                // from `top: auto`, "no limit" from `max-height: none`)
-                "top" => size_text(&s.inset[0], "auto"),
-                "right" => size_text(&s.inset[1], "auto"),
-                "bottom" => size_text(&s.inset[2], "auto"),
-                "left" => size_text(&s.inset[3], "auto"),
-                "max-width" => size_text(&s.max_width, "none"),
-                "max-height" => size_text(&s.max_height, "none"),
-                "min-width" => size_text(&s.min_width, "auto"),
-                "min-height" => size_text(&s.min_height, "auto"),
-                _ => {
-                    // custom properties: `--name`
-                    let mut found = String::new();
-                    if prop.starts_with("--") {
-                        let key = crate::atom::Atom::new(&prop);
-                        let mut vars = s.vars.clone();
-                        'outer: while let Some(v) = vars {
-                            for (k, val) in &v.own {
-                                if *k == key {
-                                    found = val.to_string();
-                                    break 'outer;
-                                }
-                            }
-                            vars = v.parent.clone();
-                        }
-                    }
-                    found
-                }
-            },
-        }
-    };
-    Ok(rt.string(&out))
-}
-
 /// focus(node|null)
 fn n_focus(rt: &mut Runtime, cx: &Cx, args: &[Value]) -> NRes {
     let n = opt_node(rt, cx, arg(args, 0))?;
@@ -392,6 +270,10 @@ fn n_focus(rt: &mut Runtime, cx: &Cx, args: &[Value]) -> NRes {
     if st.page.focus != n {
         st.page.focus = n;
         st.fx.focus = Some(n);
+        // (the page sees no change of focus afterwards: `:focus` styles must follow now)
+        if st.page.stylist.has_dynamic_rules() {
+            st.fx.dirty_style = true;
+        }
     }
     Ok(Value::Undefined)
 }
@@ -852,7 +734,6 @@ pub(crate) fn install(rt: &mut Runtime, n: Value, cx: &Rc<Cx>) {
         ("viewport", 0, n_viewport),
         ("viewNow", 0, n_view_now),
         ("scrollTo", 2, n_scroll_to),
-        ("computed", 2, n_computed),
         ("focus", 1, n_focus),
         ("active", 0, n_active),
         ("value", 1, n_value),

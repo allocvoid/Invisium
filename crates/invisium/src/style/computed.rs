@@ -93,6 +93,7 @@ simple_enum!(TextTransform { None, Uppercase, Lowercase, Capitalize });
 simple_enum!(ListStyle {
     None, Disc, Circle, Square, Decimal, DecimalLeadingZero, LowerAlpha, UpperAlpha, LowerRoman, UpperRoman,
 });
+simple_enum!(UserSelect { Text, None, All });
 simple_enum!(Cursor { Auto, Default, Pointer, Text, Move, NotAllowed, Grab, Crosshair, Help, Wait, ResizeH, ResizeV });
 simple_enum!(FlexDirection { Row, RowReverse, Column, ColumnReverse });
 simple_enum!(FlexWrap { Nowrap, Wrap, WrapReverse });
@@ -190,6 +191,9 @@ impl VarMap {
     }
 }
 
+/// Custom properties as (name, value) pairs.
+pub type VarList = Rc<[(Atom, Rc<str>)]>;
+
 pub const DECO_UNDERLINE: u8 = 1;
 pub const DECO_OVERLINE: u8 = 2;
 pub const DECO_LINE_THROUGH: u8 = 4;
@@ -217,11 +221,19 @@ pub struct ComputedStyle {
     pub overflow_wrap: OverflowWrap,
     pub break_all: bool,
     pub pointer_events: bool,
+    /// `user-select` (`auto` keeps the parent's: none and all reach every descendant).
+    pub user_select: UserSelect,
+    /// `scroll-behavior`, `overscroll-behavior` and `scrollbar-width` (`SCROLL_*` bits; not
+    /// inherited).
+    pub scroll_bits: u8,
     /// Decoration lines in effect for text in this box (own lines plus propagated ones).
     pub text_decoration: u8,
     pub vars: Option<Rc<VarMap>>,
 
     // ── not inherited ──
+    /// This element's own values of `@property` properties registered with `inherits: false`
+    /// (after `var()` substitution).
+    pub vars_local: Option<VarList>,
     pub display: Display,
     pub position: Position,
     pub float: Float,
@@ -310,6 +322,16 @@ pub struct ComputedStyle {
     pub outline_color_set: bool,
 }
 
+/// `scroll_bits`: `scroll-behavior: smooth`; `overscroll-behavior-x` contain / none, the same
+/// for y; `scrollbar-width` none / thin.
+pub const SCROLL_SMOOTH: u8 = 1;
+pub const SCROLL_OSB_X_CONTAIN: u8 = 2;
+pub const SCROLL_OSB_X_NONE: u8 = 4;
+pub const SCROLL_OSB_Y_CONTAIN: u8 = 8;
+pub const SCROLL_OSB_Y_NONE: u8 = 16;
+pub const SCROLL_BAR_NONE: u8 = 32;
+pub const SCROLL_BAR_THIN: u8 = 64;
+
 pub const SC_FILTER: u8 = 1;
 pub const SC_BACKDROP: u8 = 2;
 pub const SC_ISOLATE: u8 = 4;
@@ -345,8 +367,11 @@ impl ComputedStyle {
             overflow_wrap: OverflowWrap::Normal,
             break_all: false,
             pointer_events: true,
+            user_select: UserSelect::Text,
+            scroll_bits: 0,
             text_decoration: 0,
             vars: None,
+            vars_local: None,
 
             display: Display::Inline,
             position: Position::Static,
@@ -453,6 +478,7 @@ impl ComputedStyle {
             overflow_wrap: parent.overflow_wrap,
             break_all: parent.break_all,
             pointer_events: parent.pointer_events,
+            user_select: parent.user_select,
             text_decoration: parent.text_decoration,
             vars: parent.vars.clone(),
             ..(*init).clone()

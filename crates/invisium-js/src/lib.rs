@@ -1,12 +1,13 @@
 //! Invisium JavaScript engine. Owned by the JS track — see `docs/agents/JS.md` for the contract.
 //!
-//! Architecture: source is parsed and compiled to bytecode on a short-lived helper thread with a
+//! Architecture: source is parsed and compiled to bytecode on a reused helper thread with a
 //! large stack (so deeply nested input cannot exhaust the caller's stack); bytecode runs on a
 //! register/stack VM whose JS-to-JS calls do not recurse natively. Objects, strings and
 //! environments live in index-addressed arenas collected by mark-and-sweep.
 #![forbid(unsafe_code)]
 
 mod analyze;
+mod analyze_tree;
 mod ast;
 mod bigint;
 mod bigint_bits;
@@ -16,7 +17,11 @@ mod bytecode;
 mod class_private;
 mod clone_data;
 mod clone_in;
+#[cfg(test)]
+mod compile_bench;
 mod compile_eval;
+mod compile_lazy;
+mod compile_thread;
 mod compile_expr;
 mod compile_module;
 mod compile_pattern;
@@ -24,6 +29,8 @@ mod compile_stmt;
 mod compiler;
 mod coroutine;
 mod embed;
+#[cfg(test)]
+mod gc_bench;
 mod heap;
 mod ic;
 mod interrupt;
@@ -31,6 +38,13 @@ mod ident_table;
 mod interp;
 mod interp_slow;
 mod iter;
+mod lazy;
+mod lazy_check;
+mod lazy_run;
+#[cfg(test)]
+mod lazy_tests;
+#[cfg(test)]
+mod lazy_bench;
 mod lexer;
 mod module;
 mod module_eval;
@@ -40,6 +54,7 @@ mod ops;
 mod parser;
 mod parser_expr;
 mod parser_func;
+mod parser_lazy;
 mod parser_module;
 mod parser_primary;
 mod parser_stmt;
@@ -67,8 +82,6 @@ use std::rc::Rc;
 use std::sync::Arc;
 use value::{Atom, ObjKind, Object, PropKey};
 
-const COMPILE_STACK: usize = 256 << 20;
-
 /// An immutable compiled program: compile it once with [`Runtime::compile`] and run it in any
 /// number of runtimes with [`Runtime::run`]. Cloning shares the program.
 #[derive(Clone)]
@@ -92,9 +105,15 @@ pub(crate) fn syntax_error(e: parser::ParseError, filename: &str) -> JsError {
 
 type Compiled = Result<bytecode::CompiledScript, parser::ParseError>;
 
+/// What retained source text of script-made code is charged to the heap: 4 bytes per
+/// character, as when the text was kept as a `char` array (it is UTF-8 now, never more).
+pub(crate) fn source_charge(text: &str) -> usize {
+    text.chars().count() * 4
+}
+
 /// `dynamic`: the source comes from a running script (indirect `eval`, `Function`).
 fn compile_source(src: &str, filename: &str, dynamic: bool) -> Compiled {
-    let chars: Arc<[char]> = src.chars().collect::<Vec<char>>().into();
+    let chars: Arc<str> = Arc::from(src);
     let filename = filename.to_string();
     on_compile_thread(move || {
         let prog = parser::parse_program(&chars)?;
@@ -104,7 +123,7 @@ fn compile_source(src: &str, filename: &str, dynamic: bool) -> Compiled {
 
 /// Compiles direct-eval code against the scope chain of its call site.
 pub(crate) fn compile_eval_source(src: &str, scope: Arc<bytecode::EvalScope>) -> Compiled {
-    let chars: Arc<[char]> = src.chars().collect::<Vec<char>>().into();
+    let chars: Arc<str> = Arc::from(src);
     on_compile_thread(move || {
         let opts = parser::ParseOpts { strict: scope.strict, new_target: scope.new_target, super_prop: scope.super_prop, super_call: scope.super_call };
         let prog = parser::parse_eval(&chars, opts)?;
@@ -114,7 +133,7 @@ pub(crate) fn compile_eval_source(src: &str, scope: Arc<bytecode::EvalScope>) ->
 
 /// Parses and compiles module code.
 pub(crate) fn compile_module_source(src: &str, url: &str) -> Result<compile_module::ModuleCode, parser::ParseError> {
-    let chars: Arc<[char]> = src.chars().collect::<Vec<char>>().into();
+    let chars: Arc<str> = Arc::from(src);
     let url = url.to_string();
     on_compile_thread(move || {
         let (prog, info) = parser::parse_module(&chars)?;
@@ -122,12 +141,21 @@ pub(crate) fn compile_module_source(src: &str, url: &str) -> Result<compile_modu
     })
 }
 
-fn on_compile_thread<T: Send + 'static>(job: impl FnOnce() -> Result<T, parser::ParseError> + Send + 'static) -> Result<T, parser::ParseError> {
-    let internal = || parser::ParseError { message: "internal compiler error".into(), line: 0, column: 0 };
-    match std::thread::Builder::new().name("invisium-js-compile".into()).stack_size(COMPILE_STACK).spawn(job) {
-        Ok(h) => h.join().unwrap_or_else(|_| Err(internal())),
-        Err(_) => Err(internal()),
+/// Compiles a lazily compiled function on its first call. A shallow one is compiled on the
+/// calling thread when `room` bytes of native stack budget are left; a deeper one on the
+/// compile helper with its large stack, as every load-time compile is.
+pub(crate) fn compile_lazy_code(stub: &Arc<bytecode::FuncCode>, room: usize) -> Compiled {
+    let shallow = compile_lazy::stub_depth(stub).is_some_and(|d| d <= lazy::INLINE_DEPTH);
+    if shallow && room >= lazy::INLINE_STACK {
+        let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| compile_lazy::compile_stub(stub)));
+        return r.unwrap_or_else(|_| Err(parser::ParseError { message: "internal compiler error".into(), line: 0, column: 0 }));
     }
+    let stub = stub.clone();
+    on_compile_thread(move || compile_lazy::compile_stub(&stub))
+}
+
+fn on_compile_thread<T: Send + 'static>(job: impl FnOnce() -> Result<T, parser::ParseError> + Send + 'static) -> Result<T, parser::ParseError> {
+    compile_thread::run(job)
 }
 
 impl Runtime {
@@ -287,7 +315,7 @@ impl Runtime {
         match compile_source(source, filename, true) {
             Ok(s) => {
                 // the retained source text is heap the script is responsible for
-                self.grow(s.top.source.len() * 4);
+                self.grow(s.top.source_charge);
                 self.run_script(&s)
             }
             Err(e) => Err(Exc::Throw(self.make_error("SyntaxError", &e.message))),

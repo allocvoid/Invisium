@@ -88,6 +88,8 @@ pub(crate) struct HostState {
     pub scripting: bool,
     /// Script-side constructors and prototypes the canvas natives build results with.
     pub canvas_refs: Vec<invisium_js::Value>,
+    /// `Path2D` objects and offscreen canvases (no document needed).
+    pub canvas_extra: super::natives_canvas::CanvasExtra,
     pub fragment_tag: Atom,
     // ── script-side state ──
     pub fx: Effects,
@@ -153,6 +155,7 @@ impl HostState {
         HostState {
             page: crate::page::Page::hollow(join),
             canvas_refs: Vec::new(),
+            canvas_extra: Default::default(),
             scripting,
             fragment_tag: Atom::new("#document-fragment"),
             fx: Effects::default(),
