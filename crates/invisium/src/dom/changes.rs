@@ -147,6 +147,19 @@ impl Document {
         log.attrs.push((id, old));
     }
 
+    /// Append to a text node's data (the parser merging adjacent text). Returns false, and
+    /// changes nothing, if `id` is not a text node.
+    pub fn append_to_text(&mut self, id: NodeId, s: &str) -> bool {
+        let parent = self.nodes[id as usize].parent;
+        match &mut self.nodes[id as usize].data {
+            NodeData::Text(t) => t.push_str(s),
+            _ => return false,
+        }
+        // `:empty` and `:dir()` of a `dir=auto` ancestor read text
+        self.changes.note_children(parent);
+        true
+    }
+
     /// The changes since the last call (the style pass takes them).
     pub fn take_changes(&mut self) -> ChangeLog {
         std::mem::take(&mut self.changes)

@@ -5,8 +5,8 @@
 //! parser context, what its capture analysis found and how deep it nests. The records of one
 //! compile share one `LazySet`. Compiler side: `compile_lazy.rs`; check: `lazy_check.rs`.
 //!
-//! Switch: OFF unless `INVISIUM_JS_LAZY=1` is in the environment (everything is compiled
-//! eagerly, as before), until the review's fix list is done and a real page was measured.
+//! Switch: lazy compilation is OFF unless `INVISIUM_JS_LAZY=1` is set in the environment;
+//! otherwise everything is compiled eagerly, as before.
 
 use crate::ast::{FuncKind, Pos};
 use crate::bytecode::FnInfo;
@@ -143,8 +143,6 @@ impl LazySet {
 pub struct ScopeChain {
     pub up: Option<Arc<ScopeChain>>,
     pub fns: Vec<FnInfo>,
-    /// `fns` in the compiler's form, made on the first compile under this node.
-    pub frozen: OnceLock<Vec<Vec<Arc<Frozen>>>>,
 }
 
 /// What an uncompiled function's `FuncCode` carries.
@@ -153,8 +151,6 @@ pub struct LazyStub {
     pub set: Arc<OnceLock<LazySet>>,
     pub entry: u32,
     pub chain: Arc<ScopeChain>,
-    /// Bytes kept for it (charged to the heap while a closure of it is alive).
-    pub kept: u32,
 }
 
 /// One scope of a `ScopeChain` in the compiler's own form, built once and shared by every
@@ -186,9 +182,51 @@ impl Frozen {
     }
 }
 
-impl ScopeChain {
-    /// The chain node's scopes in the compiler's form, per function.
-    pub fn frozen(&self) -> &[Vec<Arc<Frozen>>] {
-        self.frozen.get_or_init(|| self.fns.iter().map(|f| f.scopes.iter().map(|s| Arc::new(Frozen::new(s))).collect()).collect())
+
+/// Counts what uncompiled functions keep, each thing once however many closures share it:
+/// a stub's own data, a compile's record set, a scope-chain node, a scope snapshot.
+#[derive(Default)]
+pub struct KeptCount {
+    seen: std::collections::HashSet<usize>,
+}
+
+impl KeptCount {
+    fn first<T>(&mut self, p: *const T) -> bool {
+        self.seen.insert(p as usize)
+    }
+
+    /// The bytes not counted yet that the stub `code` (a `FuncCode` with `lazy`) keeps.
+    pub fn charge(&mut self, code: &crate::bytecode::FuncCode) -> usize {
+        let Some(lz) = &code.lazy else { return 0 };
+        if !self.first(code) {
+            return 0;
+        }
+        let mut n = std::mem::size_of::<LazyStub>();
+        if self.first(Arc::as_ptr(&lz.set)) {
+            if let Some(s) = lz.set.get() {
+                n += s.recs.capacity() * std::mem::size_of::<Rec>() + s.pool.capacity() * 4 + s.names.iter().map(|x| 16 + x.len()).sum::<usize>();
+            }
+        }
+        let mut at = Some(&lz.chain);
+        while let Some(c) = at {
+            if !self.first(Arc::as_ptr(c)) {
+                break;
+            }
+            n += std::mem::size_of::<ScopeChain>() + c.fns.len() * std::mem::size_of::<FnInfo>();
+            for f in &c.fns {
+                n += f.scopes.len() * 8;
+                for s in &f.scopes {
+                    if self.first(Arc::as_ptr(s)) {
+                        n += std::mem::size_of::<crate::bytecode::ScopeInfo>() + s.bindings.iter().map(|b| 32 + b.0.len()).sum::<usize>();
+                        // the compiler's form, once made, holds the bindings again plus an index
+                        if let Some(fz) = s.frozen.get() {
+                            n += fz.bindings.len() * 48 + if fz.bindings.len() > 12 { fz.bindings.len() * 40 } else { 0 };
+                        }
+                    }
+                }
+            }
+            at = c.up.as_ref();
+        }
+        n
     }
 }

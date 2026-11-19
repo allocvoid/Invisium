@@ -516,7 +516,7 @@ fn compound_specificity(c: &Compound) -> u32 {
 
 fn compound_dynamic(c: &Compound) -> bool {
     c.pseudos.iter().any(|p| match p {
-        Pseudo::Hover | Pseudo::Active | Pseudo::Focus | Pseudo::FocusWithin => true,
+        Pseudo::Hover | Pseudo::Active | Pseudo::Focus | Pseudo::FocusWithin | Pseudo::Target => true,
         Pseudo::Not(l) | Pseudo::Is(l) | Pseudo::Where(l) | Pseudo::Host(Some(l)) | Pseudo::HostContext(l) => l.iter().any(|s| s.dynamic),
         Pseudo::Has(l) => l.iter().any(|s| s.1.dynamic),
         _ => false,

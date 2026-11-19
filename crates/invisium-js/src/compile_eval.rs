@@ -53,18 +53,21 @@ impl Compiler {
                 scopes: f
                     .scopes
                     .iter()
-                    .map(|s| ScopeInfo {
-                        bindings: s
-                            .all_bindings()
-                            .iter()
-                            .filter_map(|b| match b.loc {
-                                Loc::Env(slot) => Some((b.name.clone(), slot, kind_code(b.kind))),
-                                Loc::Local(_) => None,
-                            })
-                            .collect(),
-                        env: s.env,
-                        obj_slot: s.obj_slot,
-                        is_with: s.is_with,
+                    .map(|s| {
+                        Arc::new(ScopeInfo {
+                            bindings: s
+                                .all_bindings()
+                                .iter()
+                                .filter_map(|b| match b.loc {
+                                    Loc::Env(slot) => Some((b.name.clone(), slot, kind_code(b.kind))),
+                                    Loc::Local(_) => None,
+                                })
+                                .collect(),
+                            env: s.env,
+                            obj_slot: s.obj_slot,
+                            is_with: s.is_with,
+                            frozen: Default::default(),
+                        })
                     })
                     .collect(),
             })

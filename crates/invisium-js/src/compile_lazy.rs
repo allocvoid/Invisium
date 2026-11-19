@@ -27,6 +27,8 @@ pub struct LazyState {
     cache: Option<([usize; 4], Arc<ScopeChain>)>,
     /// Bumped on every change to the compiler's scopes (snapshot sharing).
     pub ver: usize,
+    /// Check verdicts by function entry offset (see `walk`): Some(kept bytes) = may be lazy.
+    walked: HashMap<u32, Option<u32>>,
     /// The next function compiled is called on the spot: compile it now.
     pub eager_next: bool,
 }
@@ -46,6 +48,7 @@ impl Default for LazyState {
             cache: None,
             ver: 0,
             eager_next: false,
+            walked: HashMap::new(),
         }
     }
 }
@@ -69,24 +72,36 @@ fn fn_info(f: &FnState) -> FnInfo {
         strict: f.strict,
         is_script: f.is_script,
         is_eval: f.is_eval,
-        scopes: f
-            .scopes
+        scopes: f.scopes.iter().map(scope_info).collect(),
+    }
+}
+
+/// The snapshot of one scope: shared by every stub made while the scope has the same
+/// bindings (they are only ever appended), remade when it gains one. (Before: every stub
+/// whose surroundings had changed anywhere copied every enclosing scope, names included.)
+fn scope_info(s: &Scope) -> Arc<ScopeInfo> {
+    let n = s.all_bindings().len();
+    if let Some((at, snap)) = &*s.snap.borrow() {
+        if *at == n && snap.env == s.env && snap.obj_slot == s.obj_slot && snap.is_with == s.is_with {
+            return snap.clone();
+        }
+    }
+    let snap = Arc::new(ScopeInfo {
+        bindings: s
+            .all_bindings()
             .iter()
-            .map(|s| ScopeInfo {
-                bindings: s
-                    .all_bindings()
-                    .iter()
-                    .filter_map(|b| match b.loc {
-                        Loc::Env(slot) => Some((b.name.clone(), slot, crate::compile_eval::kind_code(b.kind))),
-                        Loc::Local(_) => None,
-                    })
-                    .collect(),
-                env: s.env,
-                obj_slot: s.obj_slot,
-                is_with: s.is_with,
+            .filter_map(|b| match b.loc {
+                Loc::Env(slot) => Some((b.name.clone(), slot, crate::compile_eval::kind_code(b.kind))),
+                Loc::Local(_) => None,
             })
             .collect(),
-    }
+        env: s.env,
+        obj_slot: s.obj_slot,
+        is_with: s.is_with,
+        frozen: Default::default(),
+    });
+    *s.snap.borrow_mut() = Some((n, snap.clone()));
+    snap
 }
 
 impl Compiler {
@@ -100,11 +115,33 @@ impl Compiler {
         if !self.lazy.on || eager || f.reparse.end == 0 || is_small(f) {
             return Ok(None);
         }
+        // read again in full on a first-call compile (never skipped): compiled with the code
+        // around it, from its record's analysis (see `lazy_refs`)
+        if self.lazy.src.as_ref().and_then(|s| s.get()).is_some_and(|s| s.find(f.reparse.entry).is_some()) {
+            return Ok(None);
+        }
+        let verdict = match self.lazy.walked.get(&f.reparse.entry) {
+            Some(&v) => v,
+            None => self.walk(f),
+        };
+        match verdict {
+            Some(_) => {
+                let cell = self.lazy.cell.get_or_insert_with(Default::default).clone();
+                let length = Self::param_length(f);
+                Ok(Some(self.make_stub(f, name_hint, length, cell)))
+            }
+            None => Ok(None),
+        }
+    }
+
+    /// One check walk of `f`'s subtree: every function in it gets its verdict (Some(bytes its
+    /// stub keeps) or None: compiled at load), and the records of the subtrees that may be
+    /// lazy are made. Returns `f`'s verdict.
+    fn walk(&mut self, f: &Function) -> Option<u32> {
         let seen = {
             let me = &*self;
             crate::lazy_check::check(f, me.depth, DEPTH_LIMIT, &|n| !matches!(me.resolve(n), Ref::Global))
         };
-        let Some(seen) = seen else { return Ok(None) };
         // the capture analysis of every function of the subtree
         let memo = std::mem::take(&mut self.refs_memo);
         let mut local: Option<(Refs, Memo)> = None;
@@ -113,28 +150,34 @@ impl Compiler {
         }
         let mut refs = Vec::with_capacity(seen.len());
         for (i, s) in seen.iter().enumerate() {
-            let r = match &mut local {
+            refs.push(match &mut local {
                 Some((root, _)) if i == 0 => Some(std::mem::take(root)),
                 Some((_, m)) => m.get(addr(s.f)),
                 None => memo.get(addr(s.f)),
-            };
-            match r {
-                Some(r) => refs.push(r),
-                None => {
-                    self.refs_memo = memo;
-                    return Ok(None);
-                }
-            }
+            });
         }
         self.refs_memo = memo;
-        // (the stub `FuncCode` itself is not charged: compiled code is not charged either)
-        let mut kept = std::mem::size_of::<LazyStub>() as u32;
-        for (s, r) in seen.iter().zip(&refs) {
-            kept += self.push_rec(s.f, r, s.depth, s.pife);
+        let mut i = 0;
+        while i < seen.len() {
+            let s = &seen[i];
+            let ok = !s.bad && refs[i..=s.last].iter().all(|r| r.is_some());
+            if !ok {
+                self.lazy.walked.insert(s.f.reparse.entry, None);
+                i += 1;
+                continue;
+            }
+            // a subtree that may be lazy: its records, once; its inner functions are never
+            // compiled at load (they are inside the stub)
+            let mut kept = std::mem::size_of::<LazyStub>() as u32;
+            for j in i..=s.last {
+                let g = &seen[j];
+                kept += self.push_rec(g.f, refs[j].as_ref().expect("checked"), g.depth, g.pife);
+                self.lazy.walked.insert(g.f.reparse.entry, None);
+            }
+            self.lazy.walked.insert(s.f.reparse.entry, Some(kept));
+            i = s.last + 1;
         }
-        let cell = self.lazy.cell.get_or_insert_with(Default::default).clone();
-        let length = Self::param_length(f);
-        Ok(Some(self.make_stub(f, name_hint, length, cell, kept)))
+        self.lazy.walked.get(&f.reparse.entry).copied().flatten()
     }
 
     fn param_length(f: &Function) -> u32 {
@@ -199,8 +242,7 @@ impl Compiler {
         let internal = || ParseError { message: "internal error: lost lazy record".into(), line: f.pos.line, column: f.pos.col };
         let set = self.lazy.src.clone().ok_or_else(internal)?;
         let rec = *set.get().and_then(|s| s.find(f.reparse.entry)).ok_or_else(internal)?;
-        let kept = (std::mem::size_of::<LazyStub>() + std::mem::size_of::<Rec>()) as u32 + 4 * rec.inner_len;
-        Ok(self.make_stub(f, name_hint, rec.length, set, kept))
+        Ok(self.make_stub(f, name_hint, rec.length, set))
     }
 
     /// The capture analysis of a function read again in full on a re-read (one called on the
@@ -220,7 +262,7 @@ impl Compiler {
         })
     }
 
-    fn make_stub(&mut self, f: &Function, name_hint: &Option<Str16>, length: u32, set: Arc<OnceLock<LazySet>>, kept: u32) -> u32 {
+    fn make_stub(&mut self, f: &Function, name_hint: &Option<Str16>, length: u32, set: Arc<OnceLock<LazySet>>) -> u32 {
         let chain = self.chain();
         let name = match (&f.name, name_hint) {
             (Some(n), _) => s16(n),
@@ -247,7 +289,7 @@ impl Compiler {
             eval_scopes: Vec::new(),
             dynamic: self.dynamic,
             source_charge: self.source_charge,
-            lazy: Some(Box::new(LazyStub { set, entry: f.reparse.entry, chain, kept })),
+            lazy: Some(Box::new(LazyStub { set, entry: f.reparse.entry, chain })),
         };
         let parent = self.f();
         parent.children.push(Arc::new(code));
@@ -268,19 +310,20 @@ impl Compiler {
             }
         }
         let fns = self.fns[self.lazy.nstubs.min(self.fns.len())..].iter().map(fn_info).collect();
-        let c = Arc::new(ScopeChain { up: self.lazy.base.clone(), fns, frozen: OnceLock::new() });
+        let c = Arc::new(ScopeChain { up: self.lazy.base.clone(), fns });
         self.lazy.cache = Some((key, c.clone()));
         c
     }
 
     /// An enclosing function of a lazily compiled one, for name resolution only (as
     /// `push_stub` for direct eval, with the scopes shared instead of copied).
-    fn push_frozen(&mut self, info: &FnInfo, scopes: &[Arc<Frozen>]) {
+    fn push_frozen(&mut self, info: &FnInfo) {
         self.new_fn(info.kind, info.strict, Default::default(), info.is_script);
         let f = self.f();
         f.capture_all = true;
         f.is_eval = info.is_eval;
-        for (s, fz) in info.scopes.iter().zip(scopes) {
+        for s in &info.scopes {
+            let fz = s.frozen.get_or_init(|| Arc::new(Frozen::new(s)));
             f.scopes.push(Scope { env: s.env, obj_slot: s.obj_slot, is_with: s.is_with, frozen: Some(fz.clone()), ..Default::default() });
         }
         self.dyn_count += info.scopes.iter().filter(|s| s.obj_slot.is_some()).count() as u32;
@@ -340,8 +383,8 @@ pub fn compile_stub(stub: &FuncCode) -> Result<CompiledScript, ParseError> {
         at = ch.up.as_ref();
     }
     for ch in chain.iter().rev() {
-        for (info, scopes) in ch.fns.iter().zip(ch.frozen()) {
-            c.push_frozen(info, scopes);
+        for info in &ch.fns {
+            c.push_frozen(info);
         }
     }
     if c.fns.is_empty() {

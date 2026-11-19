@@ -26,6 +26,14 @@ pub(super) fn pass(stylist: &mut Stylist, doc: &mut Document, prev: &StyleStore,
     let mut store = stylist.restyle(&inp, prev, changes);
     let full = stylist.detached_full(&inp);
     compare(doc, &store, &full);
+    super::slots::compare_slotting(store.slotting.as_deref(), full.slotting.as_deref());
+    // animations lay values on between passes (`page_anim.rs`), giving ids past the cascade's
+    for (&n, over) in &st.animated {
+        if !over.is_empty() {
+            let half: Vec<(PropId, Value)> = over.iter().map(|(p, _)| (*p, Value::Num(0.25))).collect();
+            store.reanimate(doc, n, &half);
+        }
+    }
     // layout appends anonymous-box styles after every pass
     for _ in 0..3 {
         store.push(ComputedStyle::inherit_from(&ComputedStyle::initial()));

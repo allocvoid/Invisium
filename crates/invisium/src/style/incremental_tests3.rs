@@ -177,7 +177,7 @@ fn dir_and_lang_inside_has_reach_subjects_below_the_change() {
 }
 
 /// Compare a page's styles with a full pass over its document as it is now.
-fn check(p: &crate::page::Page) {
+pub(super) fn check(p: &crate::page::Page) {
     let join = p.join.clone();
     let base = p.base_url.clone();
     let resolve = move |u: &str| join(&base, u);

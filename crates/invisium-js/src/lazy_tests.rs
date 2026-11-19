@@ -90,6 +90,15 @@ const PROGRAMS: &[&str] = &[
     "function om() { const o = { m() { return 1; }, get g() { return 2; }, async am() {}, *gm() { yield 3; } }; class P { constructor(v) { this.v = v; } } class Q extends P { constructor() { super(3); } } return [o.m(), o.g, [...o.gm()][0], new Q().v]; } om().join()",
     // functions called on the spot inside lazily compiled code
     "function host() { var v = (function () { return 41; })() + 1; var w = (() => 1)(); var u = (function () { return this.k; }).call({ k: 2 }); return [v, w, u]; } host().join()",
+    // toString of Function-made code; names with and without a name hint in stack traces
+    "var nf = new Function('a', 'b', 'return a + b'); var s1 = String(nf); nf(1, 2); [s1, String(nf), nf.name].join('|')",
+    "var named = function () { return new Error('x').stack; }; var o = { k: function () { return new Error('y').stack; } }; var arr = [function () { return new Error('z').stack; }]; [named(), o.k(), arr[0](), arr[0].name, named.name].join('|')",
+    // class static blocks and field initialisers inside a lazily compiled function (the
+    // compiler compiles those from a copy): closures over their block bindings
+    "function outer() { class C { static { let secret = 42; C.get = function () { var pad0 = 0, pad1 = 0, pad2 = 0, pad3 = 0; return secret + pad0 + pad1 + pad2 + pad3; }; } } return C.get(); } outer()",
+    "function outer() { class C { static { let s = 7; C.get = function () { return function () { var p0 = 0, p1 = 0, p2 = 0; return s + p0 + p1 + p2; }; }; } } return C.get()(); } outer()",
+    "function outer() { class C { static { let s = 5; C.get = function () { var p0 = 0, p1 = 0, p2 = 0; return eval('s + 1') + p0 + p1 + p2; }; } } return C.get(); } outer()",
+    "function outer() { let base = 3; class C { f = (() => { let k = 4; return function () { var p0 = 0, p1 = 0, p2 = 0; return k + base + p0 + p1 + p2; }; })(); [(() => 'key')()] = 1; } return new C().f(); } outer()",
     // early errors the compiler raises: still reported at load
     "function f() { return 1; } function g() { this.#nope; }",
     "function f() { return { __proto__: 1, __proto__: 2 }; }",
@@ -144,11 +153,11 @@ fn functions_are_lazy_and_every_stub_compiles() {
 #[test]
 fn hostile_sources() {
     // many tiny functions: all stubs, a few called
-    // (100 000 at the default 64 MB heap: eager ends just under the limit and lazy, charged its
-    // records, just over it)
-    let mut src: String = (0..40_000).map(|i| format!("function f{}(a){{return a+{};}}", i, i)).collect();
-    src.push_str("f0(1) + f39999(1)");
-    assert_eq!(same(&src), "40001 || undefined");
+    // (90 000: at 100 000 eager measures 57.8 MB of the 64 MB default heap and lazy 66.0 MB:
+    // its records, about 80 bytes per uncompiled function, are charged; bytecode is not)
+    let mut src: String = (0..90_000).map(|i| format!("function f{}(a){{return a+{};}}", i, i)).collect();
+    src.push_str("f0(1) + f89999(1)");
+    assert_eq!(same(&src), "90001 || undefined");
     // nesting the parser refuses: the same error at load either way
     let deep = format!("{}1{}", "function a(){ return ".repeat(100_000), "}".repeat(100_000));
     let mut rt = Runtime::new(Default::default());
@@ -173,5 +182,95 @@ fn uncompiled_functions_are_charged_to_the_heap() {
         rt.measure_heap()
     };
     let (eager, lazy) = (heap(false), heap(true));
-    assert!(lazy >= eager + 2000 * 64, "eager {} lazy {}", eager, lazy);
+    assert!(lazy > eager + 2000 * 24, "eager {} lazy {}", eager, lazy);
+}
+
+#[test]
+fn static_block_closure_sees_its_block_binding() {
+    assert_eq!(same(PROGRAMS.iter().find(|p| p.contains("secret")).expect("program")), "42 || undefined");
+}
+
+/// A refused construct deep inside nested functions: one check walk for the whole subtree,
+/// not one per nesting level.
+#[test]
+fn nested_refused_functions_are_checked_in_one_walk() {
+    std::thread::Builder::new()
+        .stack_size(256 << 20)
+        .spawn(|| {
+            let visits = |n: usize| {
+                let src = format!("{}return {{ __proto__: 1, __proto__: 2 }};{}", "function f() { var p = 1; ".repeat(n), " }".repeat(n));
+                crate::lazy_check::VISITS.with(|v| v.set(0));
+                let e = compile(&src, true).err().expect("refused at load");
+                assert!(e.starts_with("SyntaxError"), "{}", e);
+                crate::lazy_check::VISITS.with(|v| v.get())
+            };
+            let (a, b) = (visits(150), visits(300));
+            assert!(b < a * 3, "visits grow faster than the size: {} then {}", a, b);
+        })
+        .expect("thread")
+        .join()
+        .expect("test ran");
+}
+
+/// Many closures of one uncompiled function: what it keeps is charged once, not per closure.
+#[test]
+fn kept_bytes_are_charged_once_per_stub() {
+    let inner: String = (0..200).map(|i| format!("function g{}(a) {{ var x = a + {}; return x * 2 + a - 1 + {}; }}", i, i, i)).collect();
+    let src = format!("function mk() {{ return function big() {{ {} return 1; }}; }} var a = []; for (var i = 0; i < 20000; i++) a.push(mk()); a.length", inner);
+    let heap = |lazy: bool| {
+        let mut rt = Runtime::new(Default::default());
+        let v = rt.run(&Script(compile(&src, lazy).expect("compiles"))).expect("stays under the heap limit");
+        assert!(matches!(v, Value::Number(n) if n == 20000.0));
+        rt.measure_heap()
+    };
+    let (eager, lazy) = (heap(false), heap(true));
+    assert!(lazy < eager + (1 << 20), "eager {} lazy {}", eager, lazy);
+}
+
+/// Prints the heap of N tiny functions eager and lazy (diagnostic).
+#[test]
+#[ignore]
+fn tiny_functions_heap() {
+    let src: String = (0..100_000).map(|i| format!("function f{}(a){{return a+{};}}", i, i)).collect();
+    for lazy in [false, true] {
+        let mut rt = Runtime::new(crate::Limits { max_heap_bytes: 1 << 30, max_call_depth: 400, step_budget: u64::MAX / 4 });
+        rt.run(&Script(compile(&src, lazy).expect("compiles"))).expect("runs");
+        println!("lazy {} heap {}", lazy, rt.measure_heap());
+    }
+}
+
+/// A first-call compile on the calling thread at the recorded depth limit, with only a little
+/// more real stack than the 256 KB the engine asks for (this is a debug build in tests).
+#[test]
+fn calling_thread_compile_at_the_depth_limit_fits_its_stack() {
+    let src = |k: usize| format!("var f = function () {{ return {}1{}; }}; f()", "(".repeat(k), ")".repeat(k));
+    let mut k = 80;
+    let script = loop {
+        let s = compile(&src(k), true).expect("compiles");
+        let d = crate::compile_lazy::stub_depth(&s.top.children[0]).expect("a stub");
+        if d <= crate::lazy::INLINE_DEPTH {
+            assert!(d + 2 >= crate::lazy::INLINE_DEPTH, "depth {} not at the limit", d);
+            break s;
+        }
+        k -= 1;
+    };
+    let budget = crate::lazy::INLINE_STACK + (32 << 10);
+    let v = std::thread::Builder::new()
+        .stack_size(budget + (16 << 10))
+        .spawn(move || {
+            let mut rt = Runtime::new(Default::default());
+            rt.set_native_stack_budget(budget);
+            let v = rt.run(&Script(script)).expect("runs");
+            assert_eq!(INLINE.with(|n| n.get()), 1, "compiled on the calling thread");
+            rt.to_string_lossy(v)
+        })
+        .expect("thread")
+        .join()
+        .expect("no stack overflow");
+    assert_eq!(v, "1");
+}
+
+thread_local! {
+    /// First-call compiles done on the calling thread (`compile_lazy_code`).
+    pub static INLINE: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }

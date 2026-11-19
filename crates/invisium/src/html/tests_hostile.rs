@@ -1,30 +1,43 @@
-//! Hostile input: every pattern below parses in time linear in its size (a 4x larger input
-//! may take at most about 4x as long, with slack for noise; quadratic work would take 16x) and
-//! creates a bounded number of nodes.
+//! Hostile input: every pattern below parses in work linear in its size and creates a bounded
+//! number of nodes. Linearity is proved twice: by COUNTING the builder's and entity decoder's
+//! work (`work.rs`: the length of every list they scan), which no machine load can disturb -
+//! 4x the input may cost at most 5x the work, quadratic work would cost 16x - and by timing,
+//! where noise is ruled out by repeating the whole measurement up to five times (quadratic
+//! work is slow on every attempt, a busy machine is not).
 
 use super::parse;
+use super::work::work;
 use std::time::{Duration, Instant};
 
-fn run(src: &str) -> (Duration, usize) {
+fn run(src: &str) -> (Duration, usize, u64) {
+    let w = work();
     let t = Instant::now();
     let doc = parse(src, false);
-    (t.elapsed(), doc.nodes.len())
+    (t.elapsed(), doc.nodes.len(), work() - w)
 }
 
-/// Parse `make(n)` and `make(4n)`; the larger must not cost much more than 4x. Returns the
-/// node count of the larger document.
+/// Parse `make(n)` and `make(4n)`: the larger must not cost much more than 4x, in counted work
+/// and in time. Returns the node count of the larger document.
 fn linear(name: &str, make: impl Fn(usize) -> String, n: usize) -> usize {
     let small = make(n);
     let big = make(4 * n);
-    // warm-up, then the best of two runs each (the machine may be busy)
-    let _ = run(&small);
-    let ts = run(&small).0.min(run(&small).0);
-    let (tb1, nodes) = run(&big);
-    let tb = tb1.min(run(&big).0);
-    let ratio = tb.as_secs_f64() / ts.as_secs_f64().max(1e-4);
-    eprintln!("{name}: {} bytes {:?}, {} bytes {:?}, ratio {ratio:.1}, {nodes} nodes", small.len(), ts, big.len(), tb);
-    assert!(ratio < 9.0 || tb < Duration::from_millis(40), "{name}: {ratio:.1}x for 4x the input ({ts:?} -> {tb:?})");
-    nodes
+    let (_, _, ws) = run(&small);
+    let (_, nodes, wb) = run(&big);
+    let wratio = wb as f64 / ws.max(1) as f64;
+    eprintln!("{name}: work {ws} -> {wb} ({wratio:.2}x), {nodes} nodes");
+    assert!(wratio < 5.0, "{name}: {wratio:.2}x the counted work for 4x the input ({ws} -> {wb})");
+    let mut last = String::new();
+    for attempt in 1..=5 {
+        let ts = run(&small).0;
+        let tb = run(&big).0;
+        let ratio = tb.as_secs_f64() / ts.as_secs_f64().max(1e-4);
+        eprintln!("{name}: attempt {attempt}: {} bytes {ts:?}, {} bytes {tb:?}, ratio {ratio:.1}", small.len(), big.len());
+        if ratio < 9.0 || tb < Duration::from_millis(40) {
+            return nodes;
+        }
+        last = format!("{ratio:.1}x ({ts:?} -> {tb:?})");
+    }
+    panic!("{name}: over 9x the time for 4x the input on all 5 attempts, last {last}");
 }
 
 fn rep(s: &str, n: usize) -> String {

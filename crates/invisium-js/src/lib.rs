@@ -147,6 +147,8 @@ pub(crate) fn compile_module_source(src: &str, url: &str) -> Result<compile_modu
 pub(crate) fn compile_lazy_code(stub: &Arc<bytecode::FuncCode>, room: usize) -> Compiled {
     let shallow = compile_lazy::stub_depth(stub).is_some_and(|d| d <= lazy::INLINE_DEPTH);
     if shallow && room >= lazy::INLINE_STACK {
+        #[cfg(test)]
+        lazy_tests::INLINE.with(|n| n.set(n.get() + 1));
         let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| compile_lazy::compile_stub(stub)));
         return r.unwrap_or_else(|_| Err(parser::ParseError { message: "internal compiler error".into(), line: 0, column: 0 }));
     }

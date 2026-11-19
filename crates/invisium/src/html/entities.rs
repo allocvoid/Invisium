@@ -43,6 +43,7 @@ fn numeric(code: u32) -> char {
 /// Decode character references in `s`. `in_attr` enables the attribute-value rule that leaves
 /// `&name` alone when it is followed by `=` or an alphanumeric (so `?a=1&copy=2` survives).
 pub fn decode(s: &str, in_attr: bool) -> String {
+    super::work::tick(s.len());
     let bytes = s.as_bytes();
     let mut out = String::with_capacity(s.len());
     let mut i = 0;
@@ -81,6 +82,7 @@ pub fn decode(s: &str, in_attr: bool) -> String {
             while j < rest.len() && j <= MAX_NAME && rest[j].is_ascii_alphanumeric() {
                 j += 1;
             }
+            super::work::tick(j * 8);
             if j > 0 {
                 let name = &s[i + 1..i + 1 + j];
                 if rest.get(j) == Some(&b';') {

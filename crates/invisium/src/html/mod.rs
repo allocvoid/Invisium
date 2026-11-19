@@ -9,6 +9,7 @@ mod entities_table;
 pub mod foreign;
 mod tok_comment;
 mod tok_script;
+pub(crate) mod work;
 pub mod tokenizer;
 mod tree;
 

@@ -158,6 +158,7 @@ pub(super) fn mark_changes(
     input: &StyleInput,
     log: &ChangeLog,
     sl: Option<&Slotting>,
+    reslot_hosts: &[NodeId],
 ) -> Option<Pending> {
     let doc = input.doc;
     if log.overflow || map.unknown {
@@ -258,18 +259,9 @@ pub(super) fn mark_changes(
             return None;
         }
     }
-    // slot assignment that changed without a change to the host's children
-    let empty = Slotting::default();
-    let (old_sl, new_sl) = (prev.slotting.as_deref().unwrap_or(&empty), sl.unwrap_or(&empty));
-    for (&k, &s) in old_sl.slot_of.iter() {
-        if new_sl.slot_of.get(&k) != Some(&s) && doc.is_valid(k) && is_host(doc.parent(k)) {
-            reslot(doc, &mut marks, &mut below, doc.parent(k));
-        }
-    }
-    for (&k, &s) in new_sl.slot_of.iter() {
-        if old_sl.slot_of.get(&k) != Some(&s) && is_host(doc.parent(k)) {
-            reslot(doc, &mut marks, &mut below, doc.parent(k));
-        }
+    // hosts whose slot assignment changed (`slots.rs`)
+    for &h in reslot_hosts {
+        reslot(doc, &mut marks, &mut below, h);
     }
     // the top layer (`:modal`, and `::backdrop` exists only there)
     let modal = map.get(Feat::Modal);

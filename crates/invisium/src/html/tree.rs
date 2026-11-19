@@ -15,7 +15,7 @@ use super::foreign;
 use super::tokenizer::{Token, Tokenizer};
 use super::{MAX_DEPTH, MAX_OVERFLOW};
 use crate::atom::{a, Atom};
-use crate::dom::{Document, NodeData, NodeId, DOCUMENT_NODE, NO_NODE, NS_HTML, NS_MATHML, NS_OTHER};
+use crate::dom::{Document, NodeId, DOCUMENT_NODE, NO_NODE, NS_HTML, NS_MATHML, NS_OTHER};
 use std::collections::HashMap;
 
 /// Most active formatting elements kept after the last marker (the oldest is dropped). Every
@@ -260,6 +260,7 @@ impl<'a> TreeBuilder<'a> {
                 Token::End { name } => T::End(name),
             };
             let mut t = t;
+            super::work::tick(1);
             if self.skip_newline {
                 self.skip_newline = false;
                 if let T::Chars(s) = &mut t {
@@ -369,6 +370,7 @@ impl<'a> TreeBuilder<'a> {
     /// Pop the current node. The root (`<html>`, `open[0]`) is never popped: every insertion
     /// needs a parent, whatever hostile markup did to the stack.
     fn pop(&mut self) -> NodeId {
+        super::work::tick(1);
         if self.open.len() <= 1 {
             return NO_NODE;
         }
@@ -399,6 +401,7 @@ impl<'a> TreeBuilder<'a> {
         if self.overflow_tags.get(&name).map_or(true, |&c| c == 0) {
             return false;
         }
+        super::work::tick(self.overflow.len());
         let Some(i) = self.overflow.iter().rposition(|&(n, _)| n == name) else { return false };
         while self.overflow.len() > i {
             self.overflow_pop();
@@ -407,6 +410,7 @@ impl<'a> TreeBuilder<'a> {
     }
 
     fn remove_open(&mut self, n: NodeId) {
+        super::work::tick(self.open.len());
         if let Some(i) = self.open.iter().rposition(|&x| x == n) {
             if i + 1 == self.open.len() {
                 self.pop();
@@ -452,6 +456,7 @@ impl<'a> TreeBuilder<'a> {
         if !targets.iter().any(|&t| self.tag_open(t)) {
             return false;
         }
+        super::work::tick(self.open.len());
         for &n in self.open.iter().rev() {
             let Some(e) = self.doc.element(n) else { continue };
             if e.ns == NS_HTML && targets.contains(&e.tag) {
@@ -493,6 +498,7 @@ impl<'a> TreeBuilder<'a> {
         if !self.is_open(node) {
             return false;
         }
+        super::work::tick(self.open.len());
         for &n in self.open.iter().rev() {
             if n == node {
                 return true;
@@ -559,6 +565,7 @@ impl<'a> TreeBuilder<'a> {
         let (parent, before) = if self.foster
             && self.doc.element(target).map_or(false, |e| e.ns == NS_HTML && matches!(e.tag, a::TABLE | a::TBODY | a::TFOOT | a::THEAD | a::TR))
         {
+            super::work::tick(2 * self.open.len());
             let last_template = self.open.iter().rposition(|&n| self.is(n, a::TEMPLATE));
             let last_table = self.open.iter().rposition(|&n| self.is(n, a::TABLE));
             match (last_template, last_table) {
@@ -586,6 +593,7 @@ impl<'a> TreeBuilder<'a> {
     }
 
     fn create(&mut self, name: Atom, attrs: Vec<(Atom, String)>, ns: u8) -> NodeId {
+        super::work::tick(1 + attrs.len());
         if ns == NS_OTHER {
             // a foreign element in the context's no / unknown namespace (a fragment parsed for
             // `createElementNS(null, ..)`): inert, like the context (`dom/names.rs`)
@@ -661,11 +669,8 @@ impl<'a> TreeBuilder<'a> {
             return;
         }
         let prev = if before == NO_NODE { self.doc.node(parent).last_child } else { self.doc.node(before).prev };
-        if prev != NO_NODE {
-            if let NodeData::Text(t) = &mut self.doc.nodes[prev as usize].data {
-                t.push_str(s);
-                return;
-            }
+        if prev != NO_NODE && self.doc.append_to_text(prev, s) {
+            return;
         }
         let n = self.doc.create_text(s.to_owned());
         self.doc.insert_before(parent, n, before);
@@ -776,6 +781,7 @@ impl<'a> TreeBuilder<'a> {
         let mut same = 0;
         let mut earliest = None;
         let mut since_marker = 0;
+        super::work::tick(self.fmt.len());
         for (i, e) in self.fmt.iter().enumerate().rev() {
             if e.node == NO_NODE {
                 break;
@@ -800,6 +806,7 @@ impl<'a> TreeBuilder<'a> {
     }
 
     fn fmt_index(&self, node: NodeId) -> Option<usize> {
+        super::work::tick(self.fmt.len());
         self.fmt.iter().rposition(|e| e.node == node)
     }
 
@@ -812,9 +819,11 @@ impl<'a> TreeBuilder<'a> {
             return;
         }
         let Some(last) = self.fmt.last() else { return };
+        super::work::tick(1);
         if last.node == NO_NODE || self.is_open(last.node) {
             return;
         }
+        super::work::tick(self.fmt.len());
         let mut i = self.fmt.len() - 1;
         while i > 0 {
             let e = self.fmt[i - 1];
@@ -847,6 +856,7 @@ impl<'a> TreeBuilder<'a> {
             return true;
         }
         for _outer in 0..8 {
+            super::work::tick(self.fmt.len() + 3 * self.open.len());
             // the formatting element: last entry after the last marker with this tag
             let mut fe_idx = None;
             for (i, e) in self.fmt.iter().enumerate().rev() {
@@ -963,6 +973,7 @@ impl<'a> TreeBuilder<'a> {
         if !self.tag_open(name) {
             return;
         }
+        super::work::tick(self.open.len());
         for i in (0..self.open.len()).rev() {
             let n = self.open[i];
             if self.is(n, name) {
@@ -981,6 +992,7 @@ impl<'a> TreeBuilder<'a> {
     // ───────────────────────────── modes ─────────────────────────────
 
     fn reset_mode(&mut self) {
+        super::work::tick(self.open.len());
         for i in (0..self.open.len()).rev() {
             let last = i == 0;
             let node = if last && self.context != NO_NODE { self.context } else { self.open[i] };
@@ -1513,6 +1525,7 @@ impl<'a> TreeBuilder<'a> {
             "li" | "dd" | "dt" => {
                 self.frameset_ok = false;
                 let li = name == a::LI;
+                super::work::tick(self.open.len());
                 for i in (0..self.open.len()).rev() {
                     let n = self.open[i];
                     let hit = if li { self.is(n, a::LI) } else { self.is(n, a::DD) || self.is(n, a::DT) };
@@ -2428,6 +2441,7 @@ impl<'a> TreeBuilder<'a> {
                     let m = self.mode;
                     return self.html(t, m);
                 }
+                super::work::tick(self.open.len());
                 let mut i = self.open.len();
                 while i > 0 {
                     i -= 1;

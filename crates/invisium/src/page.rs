@@ -1944,7 +1944,7 @@ impl Page {
                     let t = if frag.is_empty() { self.doc.document_element() } else { self.doc.element_by_id(frag) };
                     if t != NO_NODE {
                         self.target = t;
-                        self.dirty_style = self.stylist.has_dynamic_rules();
+                        self.dirty_style |= self.stylist.has_dynamic_rules();
                         self.scroll_to_node(t);
                         return PageAction::Redraw;
                     }

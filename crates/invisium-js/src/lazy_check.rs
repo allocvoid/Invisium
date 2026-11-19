@@ -2,20 +2,29 @@
 //! report is reported at load because the whole text is parsed then. The compiler raises a
 //! few early errors of its own: an undeclared private name, invalid assignment and update
 //! targets, a duplicate `__proto__`, duplicate private names, an illegal break/continue target
-//! and nesting deeper than it handles. This walk finds every function subtree where one of
-//! those COULD happen (it is conservative: a false alarm only means the function is compiled
+//! and nesting deeper than it handles. This walk finds every function whose subtree COULD
+//! raise one of those (it is conservative: a false alarm only means the function is compiled
 //! at load as before), so a function it passes always compiles at its first call.
 //!
-//! The walk also lists the functions of the subtree (pre-order) with their nesting depth.
+//! One walk gives EVERY function of the subtree its verdict (a refused construct refuses the
+//! functions around it, not its siblings), so a refused function's inner functions are not
+//! walked again when the compiler reaches them (JS-SPEED-5 fix round, item 4).
 
 use crate::ast::*;
 
-/// A function of the checked subtree and the nesting depth of its own subtree.
+/// A function of the checked subtree (pre-order).
 pub struct Seen<'a> {
     pub f: &'a Function,
+    /// Nesting depth of its own subtree.
     pub depth: u32,
-    /// Called where it is written: `(function(){...})()`.
+    /// Never skipped on a re-read, compiled with the code around it: called where it is
+    /// written (`(function(){...})()`), or inside a class field initialiser or static block
+    /// at any depth (the compiler compiles those from a copy, analysed on its own).
     pub pife: bool,
+    /// Something in its subtree may make the compiler refuse it: compiled at load.
+    pub bad: bool,
+    /// Index of its last descendant in the list (itself when it has none).
+    pub last: usize,
 }
 
 enum Ctl<'a> {
@@ -32,37 +41,48 @@ struct Ck<'a, 'v> {
     ctls: Vec<Vec<Ctl<'a>>>,
     depth: u32,
     limit: u32,
-    bad: bool,
     seen: Vec<Seen<'a>>,
+    /// The functions being walked (indices into `seen`, innermost last).
+    open: Vec<usize>,
     /// Deepest point inside the function being walked.
     sub_max: u32,
     /// The next function met is the callee of a call (see `called_on_the_spot`).
     pife_next: bool,
+    /// Inside a class field initialiser (or computed field key) or static block.
+    synth: u32,
 }
 
 /// Checks `f` (compiled at nesting depth `at`); `visible(#name)` tells whether a private name
-/// is declared by a class around `f`. Returns the subtree's functions, or None when `f` must
-/// be compiled at load.
-pub fn check<'a>(f: &'a Function, at: u32, limit: u32, visible: &dyn Fn(&str) -> bool) -> Option<Vec<Seen<'a>>> {
-    let mut ck = Ck { visible, classes: Vec::new(), ctls: Vec::new(), depth: at, limit, bad: false, seen: Vec::new(), sub_max: at, pife_next: false };
+/// is declared by a class around `f`. Returns every function of the subtree with its verdict.
+pub fn check<'a>(f: &'a Function, at: u32, limit: u32, visible: &dyn Fn(&str) -> bool) -> Vec<Seen<'a>> {
+    let mut ck = Ck { visible, classes: Vec::new(), ctls: Vec::new(), depth: at, limit, seen: Vec::new(), open: Vec::new(), sub_max: at, pife_next: false, synth: 0 };
     ck.func(f);
-    if ck.bad {
-        None
-    } else {
-        Some(ck.seen)
-    }
+    ck.seen
 }
 
 impl<'a> Ck<'a, '_> {
+    /// The innermost function being walked is refused (and so every one around it).
+    fn fail(&mut self) {
+        if let Some(&i) = self.open.last() {
+            self.seen[i].bad = true;
+        }
+    }
+
+    /// Steps one level deeper; false (and the functions around refused) past the limit,
+    /// where the walk does not go on.
     fn enter(&mut self) -> bool {
+        #[cfg(test)]
+        VISITS.with(|v| v.set(v.get() + 1));
         self.depth += 1;
         if self.depth > self.sub_max {
             self.sub_max = self.depth;
         }
         if self.depth > self.limit {
-            self.bad = true;
+            self.depth -= 1;
+            self.fail();
+            return false;
         }
-        !self.bad
+        true
     }
 
     fn leave(&mut self) {
@@ -74,17 +94,18 @@ impl<'a> Ck<'a, '_> {
             return;
         }
         if !(self.visible)(&format!("#{}", n)) {
-            self.bad = true;
+            self.fail();
         }
     }
 
     fn func(&mut self, f: &'a Function) {
+        let pife = std::mem::take(&mut self.pife_next) || self.synth > 0;
         if !self.enter() {
             return;
         }
         let i = self.seen.len();
-        let pife = std::mem::take(&mut self.pife_next);
-        self.seen.push(Seen { f, depth: 0, pife });
+        self.seen.push(Seen { f, depth: 0, pife, bad: false, last: i });
+        self.open.push(i);
         let (start, saved) = (self.depth, self.sub_max);
         self.sub_max = self.depth;
         self.ctls.push(Vec::new());
@@ -96,7 +117,15 @@ impl<'a> Ck<'a, '_> {
         }
         self.stmts(&f.body);
         self.ctls.pop();
-        self.seen[i].depth = self.sub_max - start;
+        self.open.pop();
+        let last = self.seen.len() - 1;
+        let s = &mut self.seen[i];
+        s.depth = self.sub_max - start;
+        s.last = last;
+        let bad = s.bad;
+        if bad {
+            self.fail();
+        }
         self.sub_max = self.sub_max.max(saved);
         self.leave();
     }
@@ -110,7 +139,7 @@ impl<'a> Ck<'a, '_> {
             if let PropName::Private(n) = &m.key {
                 if names.contains(&n.as_str()) {
                     // a getter / setter pair is legal: the compiler decides
-                    self.bad = true;
+                    self.fail();
                 }
                 names.push(n);
             }
@@ -120,6 +149,8 @@ impl<'a> Ck<'a, '_> {
             self.func(f);
         }
         for m in &c.members {
+            let synth = matches!(m.kind, MemberKind::Field(_) | MemberKind::StaticBlock(_));
+            self.synth += synth as u32;
             self.prop_name(&m.key);
             match &m.kind {
                 MemberKind::Method(f) | MemberKind::Get(f) | MemberKind::Set(f) => self.func(f),
@@ -131,6 +162,7 @@ impl<'a> Ck<'a, '_> {
                     self.ctls.pop();
                 }
             }
+            self.synth -= synth as u32;
         }
         self.classes.pop();
     }
@@ -192,7 +224,7 @@ impl<'a> Ck<'a, '_> {
                 self.private(name);
                 self.expr(obj);
             }
-            _ => self.bad = true,
+            _ => self.fail(),
         }
     }
 
@@ -226,7 +258,7 @@ impl<'a> Ck<'a, '_> {
                     (AssignOp::Assign, t) => self.pattern(t),
                     (_, Pattern::Ident(..)) => {}
                     (_, Pattern::Expr(t)) => self.simple_target(t),
-                    _ => self.bad = true,
+                    _ => self.fail(),
                 }
                 self.expr(value);
             }
@@ -274,7 +306,7 @@ impl<'a> Ck<'a, '_> {
             _ => false,
         };
         if props.iter().filter(|p| proto(p)).count() > 1 {
-            self.bad = true;
+            self.fail();
         }
         for p in props {
             match p {
@@ -294,9 +326,6 @@ impl<'a> Ck<'a, '_> {
 
     fn stmts(&mut self, list: &'a [Stmt]) {
         for s in list {
-            if self.bad {
-                return;
-            }
             self.stmt(s, Vec::new());
         }
     }
@@ -357,7 +386,7 @@ impl<'a> Ck<'a, '_> {
             })
         });
         if !ok {
-            self.bad = true;
+            self.fail();
         }
     }
 
@@ -451,4 +480,10 @@ pub fn called_on_the_spot(callee: &Expr) -> bool {
         Expr::Member { obj, name, .. } => (name == "call" || name == "apply") && bare(obj),
         e => bare(e),
     }
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Nodes the check walks visited on this thread (tests: one walk per subtree).
+    pub static VISITS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }

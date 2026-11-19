@@ -396,12 +396,17 @@ impl Runtime {
         let mut n = self.objs.len() * 8 + self.strs.len() * 8 + self.envs.len() * 8 + self.jobs.len() * 64;
         // source text kept alive by closures of script-compiled code, counted once per text
         let mut sources: std::collections::HashSet<usize> = std::collections::HashSet::new();
+        let mut kept: Option<crate::lazy::KeptCount> = None;
         for o in self.objs.iter().flatten() {
             n += o.size_estimate();
             if let ObjKind::Function(f) = &o.kind {
                 if let FuncData::Closure(c) = &**f {
                     if c.code.dynamic && sources.insert(c.code.source.as_ptr() as usize) {
                         n += c.code.source_charge;
+                    }
+                    // what an uncompiled function keeps, counted once (`lazy::KeptCount`)
+                    if c.code.ops.is_empty() && c.code.lazy.is_some() {
+                        n += kept.get_or_insert_with(Default::default).charge(&c.code.f);
                     }
                 }
             }

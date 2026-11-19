@@ -41,6 +41,9 @@ pub struct Scope {
     pub indexed: std::cell::Cell<u32>,
     /// A scope around a lazily compiled function: its bindings, shared (`lazy::Frozen`).
     pub frozen: Option<Arc<crate::lazy::Frozen>>,
+    /// The snapshot lazily compiled functions in reach of this scope share (`compile_lazy.rs`),
+    /// with the number of bindings it was taken at: remade only when the scope gains one.
+    pub snap: std::cell::RefCell<Option<(usize, Arc<ScopeInfo>)>>,
 }
 
 /// Scopes with at most this many bindings are searched linearly.

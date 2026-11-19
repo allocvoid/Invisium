@@ -6,8 +6,8 @@
 
 use crate::bytecode::{CompiledScript, FuncCode, Op};
 use crate::compile_bench::{flat_source, modules_source, nested_source};
-use crate::lazy::{LazySet, LazyStub, Rec, ScopeChain};
-use std::collections::HashSet;
+use crate::lazy::{LazyStub, Rec};
+
 use std::sync::Arc;
 use std::time::Instant;
 
@@ -27,49 +27,29 @@ fn code_bytes(f: &FuncCode) -> usize {
     }
     n
 }
-
 #[derive(Default)]
 struct Kept {
     stubs: usize,
+    /// Charged to the heap (`lazy::KeptCount`): records, snapshots, stub data.
+    charged: usize,
+    /// Also the stub `FuncCode`s themselves (not charged: compiled code is not either).
     bytes: usize,
-    sets: HashSet<usize>,
-    chains: HashSet<usize>,
-}
-
-fn chain_bytes(c: &ScopeChain) -> usize {
-    let mut n = 24 + std::mem::size_of::<ScopeChain>();
-    for f in &c.fns {
-        n += 64;
-        for s in &f.scopes {
-            n += 48 + s.bindings.iter().map(|b| 32 + b.0.len()).sum::<usize>();
-        }
-    }
-    n
-}
-
-fn set_bytes(s: &LazySet) -> usize {
-    s.recs.capacity() * std::mem::size_of::<Rec>() + s.pool.capacity() * 4 + s.names.iter().map(|n| 16 + n.len()).sum::<usize>()
+    count: crate::lazy::KeptCount,
 }
 
 /// Bytes kept by the stubs of `f`'s tree (a record set or a scope snapshot counted once).
 fn kept(f: &FuncCode, k: &mut Kept) {
     for c in &f.children {
-        match &c.lazy {
-            Some(lz) => {
-                k.stubs += 1;
-                k.bytes += std::mem::size_of::<FuncCode>() + 16 + std::mem::size_of::<LazyStub>() + 16 + c.name.capacity() * 2;
-                if k.sets.insert(Arc::as_ptr(&lz.set) as usize) {
-                    k.bytes += lz.set.get().map_or(0, set_bytes);
-                }
-                if k.chains.insert(Arc::as_ptr(&lz.chain) as usize) {
-                    k.bytes += chain_bytes(&lz.chain);
-                }
-            }
-            None => kept(c, k),
+        if c.lazy.is_some() {
+            k.stubs += 1;
+            let n = k.count.charge(c);
+            k.charged += n;
+            k.bytes += n + std::mem::size_of::<FuncCode>() + 16 + c.name.capacity() * 2;
+        } else {
+            kept(c, k);
         }
     }
 }
-
 /// Compiles every stub of the tree, as if every function were called once; returns how many.
 fn compile_all(f: &FuncCode) -> usize {
     let mut n = 0;
@@ -101,10 +81,10 @@ fn run_bench() {
         .map(|s| s.split(',').filter_map(|x| x.trim().parse().ok()).collect())
         .unwrap_or_else(|| vec![1, 4]);
     type Gen = fn(usize) -> String;
-    let shapes: [(&str, Gen); 4] = [("flat", flat_source), ("nested", nested_source), ("modules", modules_source), ("tiny", tiny_source)];
+    let shapes: [(&str, Gen); 5] = [("flat", flat_source), ("nested", nested_source), ("modules", modules_source), ("tiny", tiny_source), ("shared", shared_source)];
     println!(
-        "{:<8} {:>3} {:>9} {:>9} {:>9} {:>9} {:>11} {:>8} {:>10} {:>9}",
-        "shape", "MB", "eager ms", "lazy ms", "+all ms", "all/eagr", "code KB", "stubs", "kept KB", "B/stub"
+        "{:<8} {:>3} {:>9} {:>9} {:>9} {:>9} {:>11} {:>8} {:>10} {:>9} {:>10}",
+        "shape", "MB", "eager ms", "lazy ms", "+all ms", "all/eagr", "code KB", "stubs", "kept KB", "B/stub", "charged KB"
     );
     for (name, gen) in shapes {
         for &mb in &sizes {
@@ -124,7 +104,7 @@ fn run_bench() {
                 ta = ta.min(t.elapsed().as_secs_f64());
             }
             println!(
-                "{:<8} {:>3} {:>9.1} {:>9.1} {:>9.1} {:>9.2} {:>11} {:>8} {:>10} {:>9}",
+                "{:<8} {:>3} {:>9.1} {:>9.1} {:>9.1} {:>9.2} {:>11} {:>8} {:>10} {:>9} {:>10}",
                 name,
                 mb,
                 te * 1e3,
@@ -134,7 +114,8 @@ fn run_bench() {
                 code / 1024,
                 k.stubs,
                 k.bytes / 1024,
-                k.bytes / k.stubs.max(1)
+                k.bytes / k.stubs.max(1),
+                k.charged / 1024
             );
             let _ = fns;
         }
@@ -165,7 +146,7 @@ fn lazy_split_bench() {
             let t = Instant::now();
             let mut n = 0;
             for f in &seen {
-                n += crate::lazy_check::check(f, 0, crate::lazy::DEPTH_LIMIT, &|_| true).map_or(0, |s| s.len());
+                n += crate::lazy_check::check(f, 0, crate::lazy::DEPTH_LIMIT, &|_| true).len();
             }
             tc = tc.min(t.elapsed().as_secs_f64());
             let _ = n;
@@ -183,4 +164,51 @@ fn tiny_source(target: usize) -> String {
         i += 1;
     }
     s
+}
+
+/// One function scope with 20 000 heap bindings and, between its many lazy functions, small
+/// ones compiled at once (the shape that made every stub copy the whole scope before the
+/// fix round): `target` sets how many pairs.
+fn shared_source(target: usize) -> String {
+    let mut s = String::from("(function(){ var ");
+    s.push_str(&(0..20_000).map(|i| format!("v{}", i)).collect::<Vec<_>>().join(", "));
+    s.push_str("; function all(){ return [");
+    s.push_str(&(0..20_000).map(|i| format!("v{}", i)).collect::<Vec<_>>().join(", "));
+    s.push_str("]; }\n");
+    let mut i = 0;
+    while s.len() < target {
+        s.push_str(&format!("var f{i} = function(){{ var a = v1 + 1, b = a * 2, c = b - a; return a + b + c + v1 * {i}; }}; var s{i} = function(){{ return v2; }};\n"));
+        i += 1;
+    }
+    s.push_str("})();\n");
+    s
+}
+
+/// How many stubs would go to the compile helper on their first call (recorded depth over
+/// `INLINE_DEPTH`), counting every function of the tree.
+fn deep_stubs(f: &FuncCode, n: &mut (usize, usize)) {
+    for c in &f.children {
+        if c.lazy.is_some() {
+            n.0 += 1;
+            if crate::compile_lazy::stub_depth(c).is_some_and(|d| d > crate::lazy::INLINE_DEPTH) {
+                n.1 += 1;
+            }
+            let s = crate::compile_lazy::compile_stub(c).expect("stub compiles");
+            deep_stubs(&s.top, n);
+        } else {
+            deep_stubs(c, n);
+        }
+    }
+}
+
+#[test]
+#[ignore]
+fn helper_share_bench() {
+    crate::compile_lazy::SMALL.store(64, std::sync::atomic::Ordering::Relaxed);
+    for (name, src) in [("flat", flat_source(1 << 20)), ("nested", nested_source(1 << 20)), ("modules", modules_source(1 << 20))] {
+        let (_, c) = load(&src, true);
+        let mut n = (0, 0);
+        deep_stubs(&c.top, &mut n);
+        println!("{:<8} stubs {:>6}  deeper than {}: {:>6}", name, n.0, crate::lazy::INLINE_DEPTH, n.1);
+    }
 }

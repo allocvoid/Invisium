@@ -4,6 +4,7 @@
 //! compared with a full pass.
 
 use super::marks::{focus_chain, mark_changes};
+use super::slots::{compare_slotting, SlotState};
 use super::walk::{clear, clear_below, fresh_store, walk, PROCESSED};
 use super::*;
 use crate::dom::ChangeLog;
@@ -24,6 +25,8 @@ pub(super) struct IncState {
     pub target: NodeId,
     /// The document's top layer (`:modal`, `::backdrop`).
     pub top_layer: Vec<NodeId>,
+    /// Slot assignment per shadow root (`slots.rs`).
+    slots: SlotState,
     root: NodeId,
     /// What the URL resolver made of a probe (a different base address: full pass).
     probe: Option<String>,
@@ -37,6 +40,7 @@ impl IncState {
         self.cache.capacity() * 16
             + (self.hover.capacity() + self.active.capacity() + self.focus_chain.capacity() + self.top_layer.capacity()) * 4
             + self.probe.as_ref().map_or(0, |p| p.capacity())
+            + self.slots.memory_bytes()
     }
 
     fn remember(&mut self, input: &StyleInput) {
@@ -64,7 +68,8 @@ impl Stylist {
         let built = self.index.as_ref().unwrap();
         let ix = Ix { doc: &built.2, sc: &built.3 };
         let mut cache = HashMap::with_capacity(512);
-        let store = fresh_store(input, slotting_of(input.doc));
+        let mut slots = SlotState::default();
+        let store = fresh_store(input, slots.full(input.doc));
         let store = walk(ix, input, store, true, &[], &mut cache).unwrap_or_else(StyleStore::empty);
         let mut inc = IncState {
             cache,
@@ -76,6 +81,7 @@ impl Stylist {
             focus_chain: Vec::new(),
             target: NO_NODE,
             top_layer: Vec::new(),
+            slots,
             root: input.doc.document_element(),
             probe: (input.resolve)("p"),
             last_full: true,
@@ -107,8 +113,8 @@ impl Stylist {
             && inc.root != NO_NODE
             && (input.resolve)("p") == inc.probe
             && inc.cascade_len <= inc.full_len * 2 + 4096;
-        let slotting = if usable { slotting_of(doc) } else { None };
-        let pend = if usable { mark_changes(&ix.doc.inval, &inc, prev, input, &changes, slotting.as_deref()) } else { None };
+        let (slotting, reslot) = if usable { inc.slots.update(doc, &changes, prev.slotting.as_ref()) } else { (None, Vec::new()) };
+        let pend = if usable { mark_changes(&ix.doc.inval, &inc, prev, input, &changes, slotting.as_deref(), &reslot) } else { None };
         let Some(pend) = pend else {
             why(if !usable {
                 1
@@ -157,6 +163,7 @@ impl Stylist {
         if check_enabled() {
             let full = self.detached_full(input);
             compare(doc, &store, &full);
+            compare_slotting(store.slotting.as_deref(), full.slotting.as_deref());
         }
         store
     }

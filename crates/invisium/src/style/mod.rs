@@ -10,15 +10,20 @@ mod bloom;
 mod invalidate;
 mod marks;
 mod restyle;
+mod slots;
 mod walk;
 #[cfg(test)]
 mod bench;
+#[cfg(test)]
+mod bench2;
 #[cfg(test)]
 mod incremental_tests;
 #[cfg(test)]
 mod incremental_tests2;
 #[cfg(test)]
 mod incremental_tests3;
+#[cfg(test)]
+mod incremental_tests4;
 
 pub use computed::*;
 pub use restyle::{check_enabled, full_pass_reasons, pass_stats, unfollowable_selector};

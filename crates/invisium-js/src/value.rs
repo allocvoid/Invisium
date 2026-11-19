@@ -862,8 +862,6 @@ impl Object {
             ObjKind::Function(f) => match &**f {
                 FuncData::Bound { args, .. } => 64 + args.len() * 16,
                 FuncData::Intern { slots, .. } => 48 + slots.len() * 16,
-                // an uncompiled function also keeps what it needs to be compiled later (`lazy.rs`)
-                FuncData::Closure(c) if c.code.ops.is_empty() => 128 + c.code.lazy.as_ref().map_or(0, |l| l.kept as usize),
                 _ => 128,
             },
             ObjKind::ForIn { keys, .. } => keys.len() * 4,

@@ -265,6 +265,8 @@ pub struct ScopeInfo {
     pub env: bool,
     pub obj_slot: Option<u32>,
     pub is_with: bool,
+    /// The compiler's form of the scope, made on the first lazy compile under it (`lazy::Frozen`).
+    pub frozen: std::sync::OnceLock<std::sync::Arc<crate::lazy::Frozen>>,
 }
 
 #[derive(Debug)]
@@ -273,7 +275,8 @@ pub struct FnInfo {
     pub strict: bool,
     pub is_script: bool,
     pub is_eval: bool,
-    pub scopes: Vec<ScopeInfo>,
+    /// (Shared: a lazily compiled function's snapshot reuses a scope's until it gains a binding.)
+    pub scopes: Vec<std::sync::Arc<ScopeInfo>>,
 }
 
 /// The static scope chain at a direct `eval` call site: enclosing functions, outermost first.

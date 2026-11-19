@@ -172,19 +172,22 @@ pub(super) fn walk(
     // shadow root -> the tree its host is in (`NO_NODE`: the document)
     let mut host_tree: HashMap<NodeId, NodeId> = HashMap::new();
     let mut kids: Vec<NodeId> = Vec::new();
+    // Ids at or past this are not the previous cascade's: layout and `reanimate` pushed styles
+    // after it, which the caller dropped, and this walk hands those ids out again. An old id
+    // there means "no style" (else a new style at the same id would look unchanged).
+    let start_len = w.store.styles.len();
     let mut stack = vec![Visit { node: root, depth: 0, parent_sid: NO_STYLE, parent_changed: false, in_sub: false, tree: NO_NODE }];
     while let Some(v) = stack.pop() {
         let Visit { node, depth, parent_sid, parent_changed, in_sub, tree } = v;
         w.leave_to(depth);
         let Some(el) = doc.element(node) else { continue };
         let mark = marks.get(node as usize).copied().unwrap_or(0);
-        let old_sid = if fresh { NO_STYLE } else { w.store.id_of(node) };
-        let process = fresh
-            || in_sub
-            || parent_changed
-            || mark & (M_SELF | M_SUB) != 0
-            || old_sid == NO_STYLE
-            || old_sid as usize >= w.store.styles.len();
+        let old_sid = match w.store.id_of(node) {
+            _ if fresh => NO_STYLE,
+            s if s as usize >= start_len => NO_STYLE,
+            s => s,
+        };
+        let process = fresh || in_sub || parent_changed || mark & (M_SELF | M_SUB) != 0 || old_sid == NO_STYLE;
         let sub = in_sub || mark & M_SUB != 0;
         let sid;
         if process {
@@ -264,9 +267,7 @@ pub(super) fn walk(
             w.after = after;
             w.backdrop = backdrop;
             if none {
-                let was_none = old_sid != NO_STYLE
-                    && (old_sid as usize) < w.store.styles.len()
-                    && w.store.styles[old_sid as usize].display == Display::None;
+                let was_none = old_sid != NO_STYLE && w.store.styles[old_sid as usize].display == Display::None;
                 if !fresh && !was_none {
                     clear_below(doc, &mut w.store, node);
                 }
