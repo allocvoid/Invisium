@@ -205,6 +205,12 @@ pub struct Browser {
     /// Something of the window can be seen (set by the window). While it cannot, the front
     /// tab is throttled like a background tab.
     pub window_visible: bool,
+    /// History and bookmarks (`library.rs`).
+    pub library: crate::library::Library,
+    /// The find bar's query and the visible page's answer (`find.rs`).
+    pub find: crate::find::FindUi,
+    /// This run's token for the internal pages' actions (`internal_guard.rs`).
+    pub(crate) action_token: String,
 }
 
 /// A background tab that has not been looked at for this long hibernates deeply: its page
@@ -229,7 +235,14 @@ pub(crate) fn short_title(url: &str) -> String {
 
 impl Browser {
     pub fn new(sink: Sink) -> Browser {
-        Browser::with_settings(sink, Settings::load())
+        let mut b = Browser::with_settings(sink, Settings::load());
+        // (tests use `with_settings`: their library is in memory, never the user's folder)
+        // (the history file is deleted only when the setting was read and is off)
+        b.library = crate::library::Library::open(crate::settings::config_dir(), crate::settings::keep_history_saved());
+        if let Some(text) = b.library.take_notice() {
+            b.say(&text);
+        }
+        b
     }
 
     pub(crate) fn with_settings(sink: Sink, settings: Settings) -> Browser {
@@ -275,6 +288,9 @@ impl Browser {
             font_threads: std::collections::HashMap::new(),
             gl_turn: 0,
             window_visible: true,
+            library: crate::library::Library::in_memory(),
+            find: crate::find::FindUi::default(),
+            action_token: crate::internal_guard::new_token(),
         }
     }
 
@@ -354,6 +370,7 @@ impl Browser {
     /// can leave a lock of the system's heap taken, and the exit then waits forever). Threads
     /// that do not end in time are left alone.
     pub fn shutdown_pages(&mut self, within: std::time::Duration) {
+        self.library.flush();
         for t in &mut self.tabs {
             // (workers too, on page threads and on this one)
             t.pages.stop_script();
@@ -404,6 +421,7 @@ impl Browser {
         self.dropped_images.extend(tab.images.iter().copied());
         tab.pages.close(self.gl_device.as_ref());
         self.waiting_bodies.retain(|w| w.0 != id);
+        self.library.tab_closed(id);
         if self.tabs.is_empty() {
             return false;
         }
@@ -507,12 +525,23 @@ impl Browser {
         // internal pages resolve immediately (possibly redirecting to a real address)
         let mut hops = 0;
         let mut settings_changed = false;
+        let mut library_acted = false;
         let internal_html = loop {
             if !url.starts_with("invis:") {
                 break None;
             }
-            let info = self.info();
-            match internal::handle(&url, &mut self.settings, &info) {
+            // history and bookmarks first (`library_pages.rs`), then the other internal pages
+            let page = match crate::library_pages::handle(&url, &mut self.library, &self.action_token) {
+                Some((page, acted)) => {
+                    library_acted |= acted;
+                    page
+                }
+                None => {
+                    let info = self.info();
+                    internal::handle(&url, &mut self.settings, &info)
+                }
+            };
+            match page {
                 Internal::Html(h) => break Some(h),
                 Internal::Redirect { url: u, settings_changed: c } => {
                     settings_changed |= c;
@@ -532,7 +561,7 @@ impl Browser {
         tab.nav_pushed = false;
         if push {
             // settings actions replace the current entry instead of piling up history
-            let replace = settings_changed && tab.history.get(tab.pos).map_or(false, |h| h == &url);
+            let replace = (settings_changed || library_acted) && tab.history.get(tab.pos).map_or(false, |h| h == &url);
             if !replace {
                 tab.nav_pushed = true;
                 tab.history.truncate(tab.pos + if tab.history.is_empty() { 0 } else { 1 });
@@ -572,6 +601,14 @@ impl Browser {
             tab.docs.pop_front();
         }
         tab.docs.push_back((nav, if internal { "invis://internal".to_string() } else { url.clone() }));
+        // a top-level document committed: history (only web addresses; see `library.rs`)
+        let tab_id = tab.id;
+        if internal {
+            // (an internal or error page in between: the next web page counts again)
+            self.library.tab_closed(tab_id);
+        } else {
+            self.library.committed(tab_id, &url, "");
+        }
         let doc = LoadDoc {
             nav,
             url,

@@ -12,6 +12,7 @@ mod theme;
 pub mod pages;
 
 pub use chrome::Chrome;
+pub use chrome::suggest::MAX_SUGGESTIONS;
 pub use theme::Theme;
 
 #[derive(Clone, Debug, PartialEq)]
@@ -65,6 +66,17 @@ pub struct ChromeState {
     pub status: Option<String>,
     pub progress: Option<f32>,
     pub zoom_percent: u32,
+    /// The visible page is bookmarked (the star is filled); `None`: it cannot be (not an
+    /// `http` / `https` page), and the star is not shown.
+    pub bookmarked: Option<bool>,
+}
+
+/// An address-bar suggestion (from bookmarks or history; never from the network).
+#[derive(Clone, Debug, PartialEq)]
+pub struct Suggestion {
+    pub title: String,
+    pub url: String,
+    pub bookmark: bool,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -85,6 +97,19 @@ pub enum Action {
     ZoomOut,
     ZoomReset,
     FocusPage,
+    /// Add or remove the bookmark for the visible page (Ctrl+D, the star).
+    ToggleBookmark,
+    /// The user typed this in the address bar: answer with `Chrome::set_suggestions` (from
+    /// what the browser holds; nothing may be sent anywhere for it).
+    Suggest(String),
+    /// Ctrl+F / F3 opened the find bar.
+    FindOpen,
+    /// The find bar's text or "match case" changed (search as you type).
+    FindQuery { text: String, case: bool },
+    /// Enter / F3 / the arrows: the next match (`back`: the previous one).
+    FindStep { back: bool },
+    /// Escape or the close button: the bar is gone, highlights off.
+    FindClose,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -119,6 +144,7 @@ pub enum Key {
     PageDown,
     F5,
     F6,
+    F3,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -157,3 +183,7 @@ pub trait Clipboard {
 mod tests;
 #[cfg(test)]
 mod tests_m2;
+#[cfg(test)]
+mod tests_library;
+#[cfg(test)]
+mod tests_find;

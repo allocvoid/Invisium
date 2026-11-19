@@ -259,6 +259,13 @@ impl App {
                 }
             }
             Action::FocusPage => {}
+            Action::ToggleBookmark => self.browser.toggle_bookmark(active),
+            Action::Suggest(text) => {
+                // from what the browser holds in memory: nothing is sent anywhere
+                let found = self.browser.suggestions(&text);
+                self.chrome.set_suggestions(&text, found);
+            }
+            a @ (Action::FindOpen | Action::FindQuery { .. } | Action::FindStep { .. } | Action::FindClose) => crate::find::action(&mut self.browser, a),
         }
     }
 
@@ -311,6 +318,9 @@ impl App {
         }
         if self.not_responding_shown() && !self.browser.active_not_responding() {
             self.browser.changed = true;
+        }
+        if crate::find::news(&mut self.browser, &mut self.chrome) {
+            self.browser.redraw = true;
         }
         if std::mem::take(&mut self.browser.changed) {
             self.sync();
@@ -690,6 +700,7 @@ impl App {
                 NamedKey::PageDown => Some(Key::PageDown),
                 NamedKey::F5 => Some(Key::F5),
                 NamedKey::F6 => Some(Key::F6),
+                NamedKey::F3 => Some(Key::F3),
                 _ => None,
             },
             // character keys reach the chrome as shortcuts only when a modifier is held;
@@ -1049,7 +1060,8 @@ impl ApplicationHandler<UserEvent> for App {
         }
         self.window = Some(window);
         self.shot = window_shot();
-        let start = self.start_url.take().unwrap_or_else(|| "invis://newtab".into());
+        // an address from outside never runs an internal page's action (`internal_guard.rs`)
+        let start = self.start_url.take().map_or_else(|| "invis://newtab".into(), |u| crate::internal_guard::from_outside(&u));
         self.browser.active = self.browser.new_tab(&start);
         self.browser.tell_active();
         if start == "invis://newtab" {

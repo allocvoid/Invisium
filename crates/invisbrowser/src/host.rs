@@ -88,6 +88,8 @@ pub struct PageHost {
     /// Navigation of the last frame sent (a newly shown page always gets one).
     pub(crate) frame_nav: u64,
     pub(crate) told_stopped: bool,
+    /// The window's last find command (`find.rs`).
+    pub(crate) find_seq: u64,
 }
 
 impl PageHost {
@@ -120,6 +122,7 @@ impl PageHost {
             memory_at: None,
             frame_nav: 0,
             told_stopped: false,
+            find_seq: 0,
         }
     }
 
@@ -153,6 +156,7 @@ impl PageHost {
         self.busy.enter();
         let r = catch_unwind(AssertUnwindSafe(|| {
             self.handle(msg);
+            crate::find::host_after(self);
             // what the workers said, and what the pages asked of them
             self.run_workers();
             self.state()
@@ -382,6 +386,7 @@ impl PageHost {
             }
             #[cfg(test)]
             ToPage::Panic => panic!("a test asked the page to panic"),
+            ToPage::Find(cmd) => crate::find::host_find(self, cmd),
         }
     }
 

@@ -18,6 +18,8 @@ pub struct Info {
     pub stats: Vec<(String, String)>,
     /// This session's downloads, newest first: (file name, what became of it).
     pub downloads: Vec<(String, String)>,
+    /// The run's action token (`internal_guard.rs`); empty: no action runs (headless).
+    pub token: String,
 }
 
 pub fn handle(url: &str, settings: &mut Settings, info: &Info) -> Internal {
@@ -33,7 +35,11 @@ pub fn handle(url: &str, settings: &mut Settings, info: &Info) -> Internal {
                 Internal::Redirect { url: crate::loader::fix_url(&q, &settings.search), settings_changed: false }
             }
         }
-        "settings" => Internal::Html(pages::settings(&settings.sections())),
+        "settings" => Internal::Html(pages::settings(&settings.sections(), &info.token)),
+        // actions run only with the run's token: without it, the plain page
+        "settings/toggle" | "settings/set" if !crate::internal_guard::token_ok(url, &info.token) => {
+            Internal::Redirect { url: "invis://settings".into(), settings_changed: false }
+        }
         "settings/toggle" => {
             if let Some(id) = query_param(url, "id") {
                 settings.toggle(&id);

@@ -63,6 +63,8 @@ pub(crate) mod scroll_inner;
 #[path = "page_scroll_into.rs"]
 pub(crate) mod scroll_into;
 pub use scroll_into::ScrollKey;
+#[path = "page_find.rs"]
+pub mod find;
 
 /// Resolves a reference against a base URL: `(base, reference) -> absolute`.
 pub type UrlJoin = Rc<dyn Fn(&str, &str) -> Option<String>>;
@@ -453,6 +455,8 @@ pub struct Page {
     pub(crate) sel: select::SelState,
     /// Scroll positions of the scroll containers inside the page (see `page_scroll.rs`).
     pub(crate) inner: scroll_inner::InnerScroll,
+    /// Find in page: the query, its matches and their highlights (see `page_find.rs`).
+    pub(crate) find: find::FindState,
 }
 
 /// Decode a document's bytes to text. `charset` is the HTTP `Content-Type` charset, if any;
@@ -725,6 +729,7 @@ impl Page {
             edit: edit::EditState::default(),
             sel: select::SelState::default(),
             inner: scroll_inner::InnerScroll::default(),
+            find: find::FindState::default(),
         };
         // one set of budgets for this document and the documents framed in it
         let share = p.blob.share.clone();
@@ -1165,6 +1170,10 @@ impl Page {
             fonts.set_scope(self.font_scope);
         }
         self.fix_field_scroll(fonts);
+        if std::mem::take(&mut self.find.relaid) {
+            // find in page: what is searched changed (once per frame, see `page_find.rs`)
+            self.find_relaid();
+        }
         if self.dirty_paint {
             let _t = crate::draw::prof::span("paint");
             let t0 = std::time::Instant::now();
@@ -1186,6 +1195,7 @@ impl Page {
                     viewport_h: self.viewport.1,
                 },
                 sel.as_ref(),
+                self.find.paint.as_ref(),
             );
             self.list = out.list;
             self.canvas = out.canvas;
@@ -1302,6 +1312,7 @@ impl Page {
             self.sync_inner();
             self.tree.place_sticky(&self.styles, self.scroll, self.viewport);
             self.geom_changed = true;
+            self.find.relaid = true;
             self.pass_ms[1] = t0.elapsed().as_secs_f32() * 1000.0;
         }
     }

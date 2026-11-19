@@ -2,6 +2,9 @@
 
 use std::fmt::Write;
 
+/// The history and bookmarks pages.
+pub mod library;
+
 /// Stylesheet shared by all internal pages (the site's tokens + the components used).
 pub fn stylesheet() -> &'static str {
     include_str!("pages.css")
@@ -60,7 +63,7 @@ fn internal_href(href: &str) -> String {
 }
 
 fn document(title: &str, active: &str, body: &str) -> String {
-    let nav = [("newtab", "New tab"), ("settings", "Settings"), ("about", "About")];
+    let nav = [("newtab", "New tab"), ("history", "History"), ("bookmarks", "Bookmarks"), ("settings", "Settings"), ("about", "About")];
     let mut links = String::new();
     for (k, label) in nav {
         let cls = if k == active { " class=\"active\"" } else { "" };
@@ -96,10 +99,13 @@ pub fn new_tab(search_action: &str, tor: bool, stats: &[(String, String)]) -> St
     document("New tab", "newtab", &b)
 }
 
-fn settings_row(r: &SettingsRow) -> String {
+/// `token`: the browser's per-run action token, carried by every action link and form (an
+/// action without it opens the plain page).
+fn settings_row(r: &SettingsRow, token: &str) -> String {
+    let t = enc(token);
     match r {
         SettingsRow::Toggle { id, label, detail, on } => format!(
-            "<a class=\"row\" href=\"invis://settings/toggle?id={}\"><div class=\"row-text\"><div class=\"row-label\">{}</div><div class=\"row-detail\">{}</div></div><span class=\"toggle-track{}\"></span></a>",
+            "<a class=\"row\" href=\"invis://settings/toggle?id={}&amp;t={t}\"><div class=\"row-text\"><div class=\"row-label\">{}</div><div class=\"row-detail\">{}</div></div><span class=\"toggle-track{}\"></span></a>",
             enc(id),
             esc(label),
             esc(detail),
@@ -109,16 +115,17 @@ fn settings_row(r: &SettingsRow) -> String {
             let mut opts = String::new();
             for (value, name) in options {
                 let cls = if value == selected { "choice active" } else { "choice" };
-                let _ = write!(opts, "<a class=\"{cls}\" href=\"invis://settings/set?id={}&amp;value={}\">{}</a>", enc(id), enc(value), esc(name));
+                let _ = write!(opts, "<a class=\"{cls}\" href=\"invis://settings/set?id={}&amp;value={}&amp;t={t}\">{}</a>", enc(id), enc(value), esc(name));
             }
             format!("<div class=\"row\"><div class=\"row-text\"><div class=\"row-label\">{}</div><div class=\"row-detail\">{}</div></div><div class=\"choices\">{opts}</div></div>", esc(label), esc(detail))
         }
         SettingsRow::Text { id, label, detail, value, placeholder } => format!(
             "<div class=\"row\"><div class=\"row-text\"><div class=\"row-label\">{}</div><div class=\"row-detail\">{}</div></div>\
-<form action=\"invis://settings/set\" method=\"get\"><input type=\"hidden\" name=\"id\" value=\"{}\"><input class=\"form-input\" name=\"value\" value=\"{}\" placeholder=\"{}\"><button class=\"btn-primary-sm\" type=\"submit\">Save</button></form></div>",
+<form action=\"invis://settings/set\" method=\"get\"><input type=\"hidden\" name=\"id\" value=\"{}\"><input type=\"hidden\" name=\"t\" value=\"{}\"><input class=\"form-input\" name=\"value\" value=\"{}\" placeholder=\"{}\"><button class=\"btn-primary-sm\" type=\"submit\">Save</button></form></div>",
             esc(label),
             esc(detail),
             esc(id),
+            esc(token),
             esc(value),
             esc(placeholder)
         ),
@@ -131,12 +138,13 @@ fn settings_row(r: &SettingsRow) -> String {
     }
 }
 
-pub fn settings(sections: &[SettingsSection]) -> String {
+/// `token`: the browser's per-run action token (see `settings_row`).
+pub fn settings(sections: &[SettingsSection], token: &str) -> String {
     let mut b = String::from("<h1>Settings</h1>");
     for s in sections {
         let _ = write!(b, "<div class=\"card\"><h2>{}</h2><p>{}</p>", esc(&s.title), esc(&s.blurb));
         for r in &s.rows {
-            b.push_str(&settings_row(r));
+            b.push_str(&settings_row(r, token));
         }
         b.push_str("</div>");
     }

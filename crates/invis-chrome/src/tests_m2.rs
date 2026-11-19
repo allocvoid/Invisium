@@ -269,10 +269,12 @@ fn all_pages() -> Vec<String> {
     vec![
         pages::new_tab("invis://search", true, &[(NASTY.to_string(), NASTY.to_string())]),
         pages::new_tab("invis://search", false, &[]),
-        pages::settings(&sections),
+        pages::settings(&sections, "tok"),
         pages::about(&[(NASTY.to_string(), NASTY.to_string())]),
         pages::error(NASTY, NASTY, NASTY, Some("https://x.test/?a=\"b\"&c=<d>")),
         pages::error("Offline", "Nothing", "invis://x", None),
+        pages::library::history(&[pages::library::HistoryRow { url: NASTY.into(), title: NASTY.into(), day: NASTY.into(), time: NASTY.into(), visits: 2 }], NASTY, 1, false, NASTY),
+        pages::library::bookmarks(&[pages::library::BookmarkRow { url: NASTY.into(), title: NASTY.into() }], NASTY),
     ]
 }
 
@@ -316,15 +318,16 @@ fn pages_escape_interpolations() {
 fn settings_renders_one_row_per_input_row_with_hrefs() {
     let html = &all_pages()[2];
     assert_eq!(html.matches("class=\"row\"").count(), 5);
-    assert!(html.contains("href=\"invis://settings/toggle?id=a%20b%26c\""));
+    assert!(html.contains("href=\"invis://settings/toggle?id=a%20b%26c&amp;t=tok\""));
     assert!(html.contains("toggle-track active"));
-    assert!(html.contains("href=\"invis://settings/set?id=theme%22&amp;value=x%20y\""));
-    assert!(html.contains("class=\"choice active\" href=\"invis://settings/set?id=theme%22&amp;value=z\""));
+    assert!(html.contains("href=\"invis://settings/set?id=theme%22&amp;value=x%20y&amp;t=tok\""));
+    assert!(html.contains("class=\"choice active\" href=\"invis://settings/set?id=theme%22&amp;value=z&amp;t=tok\""));
     assert!(html.contains("<form action=\"invis://settings/set\" method=\"get\">"));
+    assert!(html.contains("<input type=\"hidden\" name=\"t\" value=\"tok\">"));
     assert!(html.contains("href=\"invis://about\"><div class=\"row-text\"><div class=\"row-label\">&lt;script"));
     // A non-internal link is replaced, not passed through.
     assert!(!html.contains("evil.test"));
-    let empty = pages::settings(&[]);
+    let empty = pages::settings(&[], "tok");
     assert_eq!(empty.matches("class=\"row\"").count(), 0);
 }
 

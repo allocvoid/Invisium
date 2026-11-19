@@ -186,6 +186,7 @@ impl Browser {
     pub fn tick(&mut self) {
         self.poll_pages();
         self.hibernate_idle();
+        self.library.flush_if_due();
         let now = self.now_ms();
         for idx in 0..self.tabs.len() {
             // (a page thread runs its own timers)
@@ -229,6 +230,10 @@ impl Browser {
 
     pub fn apply_settings(&mut self) {
         self.net.set_config(self.settings.net_config());
+        self.library.set_keep_history(self.settings.keep_history);
+        if let Some(text) = self.library.take_notice() {
+            self.say(&text);
+        }
         let dark = !self.settings.light_scheme_only;
         for idx in 0..self.tabs.len() {
             self.to_page(idx, ToPage::Dark(dark));
@@ -273,6 +278,7 @@ impl Browser {
             status: if self.active_not_responding() { Some(NOT_RESPONDING_LINE.to_string()) } else { None }.or_else(|| self.status.clone()).or_else(|| self.notice.as_ref().filter(|n| n.1.map_or(true, |until| Instant::now() < until)).map(|n| n.0.clone())),
             progress: active.filter(|t| t.loading()).map(|t| if t.doc_pending { 0.2 } else if t.state.incoming { 0.6 } else { 0.85 }),
             zoom_percent: active.map_or(100, |t| (t.zoom * 100.0).round() as u32),
+            bookmarked: self.bookmarked(),
         }
     }
 
@@ -312,6 +318,6 @@ impl Browser {
             ("Open tabs".to_string(), self.tabs.len().to_string()),
         ];
         let downloads = self.downloads.iter().rev().map(|d| (d.name.clone(), d.describe())).collect();
-        Info { rows, stats, downloads }
+        Info { rows, stats, downloads, token: self.action_token.clone() }
     }
 }

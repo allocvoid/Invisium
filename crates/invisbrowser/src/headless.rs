@@ -109,6 +109,12 @@ pub fn run(args: &[String]) -> i32 {
         eprintln!("usage: invisbrowser --screenshot <url> <out.png> [--width N] [--height N] [--scale F] [--wait MS] [--full] [--scroll Y] [--dump] [--js] [--console]");
         return 2;
     };
+    // headless mode never searches: what the address bar would send to the search engine
+    // (a file path, words) is refused before anything touches the network
+    let Some(address) = loader::address_of(url_arg) else {
+        eprintln!("invisbrowser --screenshot: {url_arg:?} is not an address (give a URL such as https://example.com/ or a host such as example.com; nothing was searched)");
+        return 2;
+    };
     let width: u32 = arg_value(args, "--width", 1280);
     let height: u32 = arg_value(args, "--height", 800);
     let scale: f32 = arg_value(args, "--scale", 1.0);
@@ -149,7 +155,7 @@ pub fn run(args: &[String]) -> i32 {
     let cfg = PageConfig { dark: false, load_images: settings.load_images, scripting };
 
     // ── the document ──
-    let mut url = loader::fix_url(url_arg, &settings.search);
+    let mut url = address;
     let mut nav: u64 = 1;
     let (html, mut served_local) = match load_document(&net, &sink, &rx, &mut settings, &mut url, None, nav, deadline, dump) {
         Ok(h) => h,
@@ -376,6 +382,8 @@ pub fn run(args: &[String]) -> i32 {
             eprintln!("headless clipboard: {c:?}");
         }
     }
+    // `--find "text"` (`find.rs`): the count and the current match, highlighted in the picture
+    crate::find::headless(&mut page, args, &mut fonts.borrow_mut());
     // the workers stop now; their threads get a moment to end before the process does
     let counts = live.finish();
     // the diagnostic script sees the page as it will be drawn (after any scrolling)
@@ -754,6 +762,15 @@ impl Live {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn what_is_no_address_is_refused_and_never_searched() {
+        // refused before a network service exists: nothing can be sent anywhere
+        for arg in [r"C:\My Pages\page one.html", "two words", "hello"] {
+            assert_eq!(run(&[arg.to_string(), "out-never-written.png".to_string()]), 2, "{arg:?}");
+        }
+        assert!(!std::path::Path::new("out-never-written.png").exists());
+    }
 
     // A page whose worker answers what a click posts, the way a game's engine answers a move.
     const PAGE: &str = r#"<!doctype html><title>start</title><body style="margin:0">

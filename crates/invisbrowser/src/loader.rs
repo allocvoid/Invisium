@@ -362,24 +362,26 @@ pub fn encode_query(q: &str) -> String {
 
 /// Turn what the user typed into a URL: an address if it looks like one, otherwise a search.
 pub fn fix_url(input: &str, search_prefix: &str) -> String {
+    address_of(input).unwrap_or_else(|| format!("{}{}", search_prefix, encode_query(input.trim())))
+}
+
+/// What the user typed as an address, or `None` when `fix_url` would make it a search (the
+/// one decision, shared by the address bar and headless mode, which never searches).
+pub fn address_of(input: &str) -> Option<String> {
     let t = input.trim();
     if t.is_empty() || t == "about:blank" {
-        return "invis://newtab".into();
+        return Some("invis://newtab".into());
     }
     if t.starts_with("invis:") || t.starts_with("data:") || has_scheme(t) {
-        return t.to_string();
+        return Some(t.to_string());
     }
     let host_part = t.split(['/', '?', '#']).next().unwrap_or("");
     let looks_like_host = !t.contains(' ')
         && (host_part.contains('.') || host_part.starts_with("localhost") || host_part.starts_with('['))
         && !host_part.ends_with('.');
-    if looks_like_host {
-        // plain-HTTP for local development hosts; everything else starts secure
-        let local = host_part.starts_with("localhost") || host_part.starts_with("127.") || host_part.starts_with("[::1]");
-        format!("{}://{}", if local { "http" } else { "https" }, t)
-    } else {
-        format!("{}{}", search_prefix, encode_query(t))
-    }
+    // plain-HTTP for local development hosts; everything else starts secure
+    let local = host_part.starts_with("localhost") || host_part.starts_with("127.") || host_part.starts_with("[::1]");
+    looks_like_host.then(|| format!("{}://{}", if local { "http" } else { "https" }, t))
 }
 
 /// May content of the page at `from` navigate to `to`? The browser's own `invis://` pages carry
@@ -912,6 +914,23 @@ mod tests {
         assert_eq!(fix_url("hello", s), format!("{s}hello"));
         assert_eq!(fix_url("", s), "invis://newtab");
         assert_eq!(fix_url("invis://settings", s), "invis://settings");
+    }
+
+    #[test]
+    fn address_or_search_one_decision() {
+        // what would be searched is no address (headless mode refuses it)
+        for q in ["hello", "rust browser engine", r"C:\My Pages\page one.html", "what is 1+1?", "example."] {
+            assert_eq!(address_of(q), None, "{q:?}");
+        }
+        assert_eq!(address_of("example.com").as_deref(), Some("https://example.com"));
+        assert_eq!(address_of(" localhost:8080/x ").as_deref(), Some("http://localhost:8080/x"));
+        assert_eq!(address_of("http://x.test/").as_deref(), Some("http://x.test/"));
+        assert_eq!(address_of("data:text/html,hi").as_deref(), Some("data:text/html,hi"));
+        // and the address bar's decision is the same one
+        let s = "https://search.test/?q=";
+        for q in ["hello", "example.com", "a b", "localhost", "invis://settings", ""] {
+            assert_eq!(address_of(q).is_none(), fix_url(q, s).starts_with(s), "{q:?}");
+        }
     }
 
     #[test]

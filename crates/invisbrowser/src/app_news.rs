@@ -153,6 +153,7 @@ impl Browser {
                 if !s.title.is_empty() && s.title != tab.title && s.nav == tab.state.nav {
                     tab.title = s.title.clone();
                     self.changed = true;
+                    self.library.retitle(tab.id, &tab.url, &s.title);
                 }
                 if s.loading != tab.state.loading || s.incoming != tab.state.incoming {
                     self.changed = true;
@@ -168,6 +169,8 @@ impl Browser {
             FromPage::Shown { title, url } => {
                 let (title, url) = (crate::app::cut(title, crate::app::MAX_TITLE), crate::app::cut(url, crate::app::MAX_ADDRESS));
                 let tab = &mut self.tabs[idx];
+                // (history keeps the page's own title, against the browser's own address)
+                self.library.retitle(tab.id, &tab.url, &title);
                 tab.title = if title.is_empty() { short_title(&tab.url) } else { title };
                 tab.shown_url = url;
                 tab.frame = None;
@@ -264,6 +267,7 @@ impl Browser {
                 let tab = self.tabs[idx].id;
                 self.font_synced(tab, round);
             }
+            FromPage::Found(f) => self.find_found(idx, f),
         }
     }
 

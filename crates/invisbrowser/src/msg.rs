@@ -130,6 +130,8 @@ pub enum ToPage {
     /// Tests only: panic inside the host, as an engine bug would.
     #[cfg(test)]
     Panic,
+    /// Find in page (`find.rs`): answered with `FromPage::Found`.
+    Find(crate::find::FindCmd),
 }
 
 /// A finished picture of the page the tab shows.
@@ -240,6 +242,8 @@ pub enum FromPage {
     /// Text the user copied or cut in a text field, for the clipboard (the window takes it
     /// only right after input it sent; never from a password field).
     Copy(String),
+    /// Find in page: the count and the current match (`find.rs`).
+    Found(crate::find::Found),
 }
 
 const _: fn() = || {

@@ -32,6 +32,8 @@ mod hit;
 mod order;
 #[path = "paint_select.rs"]
 mod select;
+#[cfg(test)]
+pub(crate) use select::find_work_done;
 #[path = "paint_scroll.rs"]
 mod scroll_bars;
 
@@ -191,6 +193,8 @@ struct Painter<'a> {
     recorded: usize,
     /// The document's selection, for its highlight (`paint_select.rs`).
     sel: Option<&'a crate::page::select::SelPaint<'a>>,
+    /// Find-in-page matches, for their highlights (`paint_select.rs`).
+    find: Option<&'a crate::page::find::FindPaint>,
 }
 
 fn radii_of(st: &ComputedStyle, w: f32, h: f32) -> Radii {
@@ -330,6 +334,7 @@ impl<'a> Painter<'a> {
                             self.clipped_text(&layers, area, x + f.x, y + f.baseline, st.font_size, (f.g0, f.g1), alpha, &ctx);
                         }
                     }
+                    self.find_text(f.box_id, &f, x, y);
                     self.sel_text(f.box_id, &f, x, y);
                     self.list.glyphs(x + f.x, y + f.baseline, f.w, st.font_size, color, (f.g0, f.g1));
                     if st.text_decoration != 0 {
@@ -800,11 +805,11 @@ impl<'a> Painter<'a> {
 
 /// Paint the document. The returned list's `Glyphs` spans index `tree.glyphs`.
 pub fn paint(tree: &mut LayoutTree, input: PaintInput) -> PaintOutput {
-    paint_with(tree, input, None)
+    paint_with(tree, input, None, None)
 }
 
-/// `paint`, with the document's selection highlighted.
-pub(crate) fn paint_with<'a>(tree: &mut LayoutTree, input: PaintInput<'a>, sel: Option<&'a crate::page::select::SelPaint<'a>>) -> PaintOutput {
+/// `paint`, with the document's selection (and find-in-page matches) highlighted.
+pub(crate) fn paint_with<'a>(tree: &mut LayoutTree, input: PaintInput<'a>, sel: Option<&'a crate::page::select::SelPaint<'a>>, find: Option<&'a crate::page::find::FindPaint>) -> PaintOutput {
     let mut out = PaintOutput { list: DrawList::new(), canvas: Rgba::WHITE, hits: HitList::default() };
     if tree.root == NO_BOX {
         return out;
@@ -845,6 +850,7 @@ pub(crate) fn paint_with<'a>(tree: &mut LayoutTree, input: PaintInput<'a>, sel: 
     let (vw, vh) = (input.viewport_w, input.viewport_h);
     let mut p = Painter::new(tree_ref, input, glyphs, canvas_box, false);
     p.sel = sel;
+    p.find = find;
     if canvas_style.background.is_some() {
         let area = Rect::new(0.0, 0.0, tree_ref.width.max(vw), tree_ref.height.max(vh));
         let ctx = p.ctx(&canvas_style);
@@ -896,6 +902,7 @@ impl<'a> Painter<'a> {
             record_only,
             sel: None,
             recorded: 0,
+            find: None,
         }
     }
 }

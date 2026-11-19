@@ -5,20 +5,33 @@
 
 mod app;
 mod app_fonts;
+mod app_library;
 mod app_nav;
 mod app_news;
 #[cfg(test)]
 mod app_tests;
+mod bookmarks;
 mod edit_keys;
 #[cfg(test)]
 mod edit_tests;
 mod filedialog;
+mod find;
+#[cfg(test)]
+mod find_tests;
 mod glproxy;
 mod glwire;
 mod headless;
+mod history;
 mod host;
 mod host_run;
 mod internal;
+mod internal_guard;
+mod library;
+#[cfg(test)]
+mod library_fix_tests;
+mod library_pages;
+#[cfg(test)]
+mod library_tests;
 mod loader;
 mod msg;
 mod pages;

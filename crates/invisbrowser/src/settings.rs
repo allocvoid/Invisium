@@ -1,7 +1,8 @@
 //! User settings: the privacy switches, how they map onto the network stack, and persistence.
 //!
-//! Only this file is ever written to disk by the browser itself (plus Tor's own state when Tor
-//! is enabled). There is no history file, no cookie store and no disk cache.
+//! Only this file, the bookmarks and (when the user turns on "Keep history on disk") the
+//! history are ever written to disk by the browser itself (`library.rs`; plus Tor's own state
+//! when Tor is enabled). There is no cookie store and no disk cache.
 
 use invis_chrome::pages::{SettingsRow, SettingsSection};
 use invis_chrome::Toggle;
@@ -44,6 +45,9 @@ pub struct Settings {
     pub hibernate_tabs: bool,
     pub cache_mb: u32,
     pub search: String,
+    // ── history ──
+    /// Write history to the settings folder (`history.txt`). Off: history lives in memory only.
+    pub keep_history: bool,
 }
 
 impl Default for Settings {
@@ -75,6 +79,7 @@ impl Default for Settings {
             hibernate_tabs: true,
             cache_mb: 32,
             search: "https://html.duckduckgo.com/html/?q=".into(),
+            keep_history: false,
         }
     }
 }
@@ -113,6 +118,7 @@ macro_rules! fields {
         $f!("hibernate_tabs", $s.hibernate_tabs);
         $f!("cache_mb", $s.cache_mb);
         $f!("search", $s.search);
+        $f!("keep_history", $s.keep_history);
     };
 }
 
@@ -157,6 +163,23 @@ impl Field for u32 {
     }
 }
 
+/// "Keep history on disk" as the settings file says it, or `None` when that is not known (no
+/// file, a file that cannot be read, no such line or a value that is neither on nor off). Only a
+/// known "off" lets the browser delete a history file at start (`library.rs`).
+pub fn keep_history_saved() -> Option<bool> {
+    keep_history_in(&std::fs::read_to_string(config_dir().join("settings.ini")).ok()?)
+}
+
+/// `keep_history_saved` for the text of a settings file.
+pub fn keep_history_in(text: &str) -> Option<bool> {
+    let line = text.lines().rev().find_map(|l| l.split_once('=').filter(|(k, _)| k.trim() == "keep_history"))?;
+    match line.1.trim() {
+        "on" | "true" | "1" | "yes" => Some(true),
+        "off" | "false" | "0" | "no" => Some(false),
+        _ => None,
+    }
+}
+
 impl Settings {
     pub fn load() -> Settings {
         let mut s = Settings::default();
@@ -171,6 +194,10 @@ impl Settings {
     }
 
     pub fn save(&self) {
+        // a test run never writes the user's settings file, whatever the test does
+        if cfg!(test) {
+            return;
+        }
         let dir = config_dir();
         if std::fs::create_dir_all(&dir).is_err() {
             return;
@@ -398,6 +425,15 @@ impl Settings {
                     toggle("low_power_gpu", "Prefer the low-power GPU", "Takes effect on the next start.", self.low_power_gpu),
                     text("cache_mb", "Memory cache (MiB)", "In-memory only; 0 disables it.", &self.cache_mb.to_string(), "32"),
                     text("search", "Search address", "The query is appended to this address.", &self.search, "https://html.duckduckgo.com/html/?q="),
+                ],
+            },
+            SettingsSection {
+                title: "History and bookmarks".into(),
+                blurb: "History is kept in memory and is gone when you close the browser; this is the same with Tor or a proxy on. Bookmarks are always saved in the settings folder. Neither ever leaves this device.".into(),
+                rows: vec![
+                    toggle("keep_history", "Keep history on disk", "Save history in the settings folder so it is still there next time. Turning this off deletes the file.", self.keep_history),
+                    SettingsRow::Link { label: "History".into(), detail: "Ctrl+H".into(), href: "invis://history".into() },
+                    SettingsRow::Link { label: "Bookmarks".into(), detail: "Ctrl+Shift+O".into(), href: "invis://bookmarks".into() },
                 ],
             },
         ]

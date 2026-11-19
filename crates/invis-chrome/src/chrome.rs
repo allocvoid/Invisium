@@ -6,6 +6,8 @@ use crate::theme::Theme;
 use crate::{Action, ChromeState, Clipboard, CursorKind, Input, Key, Mods, MouseButton, Outcome, Security, TorIndicator};
 
 pub(crate) mod panel;
+pub(crate) mod suggest;
+pub(crate) mod findbar;
 
 const ICON_MORE: &str = "\u{E712}";
 const TOR_W_ON: f32 = 52.0;
@@ -44,6 +46,7 @@ enum Hit {
     Shield,
     Menu,
     Tor,
+    Star,
 }
 
 #[derive(Clone, Copy, PartialEq, Debug)]
@@ -72,6 +75,8 @@ pub(crate) struct Geo {
     pub menu: Rect,
     /// Empty when the Tor indicator is off.
     pub tor: Rect,
+    /// The bookmark star, inside the address field left of the shield.
+    pub star: Rect,
 }
 
 pub struct Chrome {
@@ -89,6 +94,10 @@ pub struct Chrome {
     pub(crate) drag: Drag,
     caret_ms: u32,
     spin_ms: u32,
+    /// The address bar's suggestions (`chrome/suggest.rs`).
+    pub(crate) suggest: suggest::Suggest,
+    /// The find bar (`chrome/findbar.rs`).
+    pub(crate) find: findbar::FindBar,
 }
 
 /// Width of each character, cumulative: `v[i]` is the x of the boundary before char `i`.
@@ -176,6 +185,8 @@ impl Chrome {
             drag: Drag::None,
             caret_ms: 0,
             spin_ms: 0,
+            suggest: Default::default(),
+            find: findbar::FindBar::default(),
         }
     }
 
@@ -220,8 +231,9 @@ impl Chrome {
         let sw = SHIELD_W.min(aw);
         let shield = Rect::new(ax + aw - sw, ay, sw, t.field_h);
         let tx = ax + 32.0;
-        let text = Rect::new(tx, ay, (shield.x - 4.0 - tx).max(0.0), t.field_h);
-        Geo { strip, toolbar, back, forward, reload, address, sec, shield, text, menu, tor }
+        let star = suggest::star_rect(&shield, tx, t.field_h);
+        let text = Rect::new(tx, ay, (star.x - 4.0 - tx).max(0.0), t.field_h);
+        Geo { strip, toolbar, back, forward, reload, address, sec, shield, text, menu, tor, star }
     }
 
     /// Rectangles of `n` tabs and of the "+" button; all inside the strip.
@@ -282,6 +294,8 @@ impl Chrome {
             Hit::Menu
         } else if g.tor.contains(x, y) {
             Hit::Tor
+        } else if state.bookmarked.is_some() && g.star.contains(x, y) {
+            Hit::Star
         } else if g.shield.contains(x, y) {
             Hit::Shield
         } else if g.address.contains(x, y) {
@@ -303,6 +317,7 @@ impl Chrome {
     pub fn focus_address(&mut self, select_all: bool) {
         self.focused = true;
         self.caret_ms = 0;
+        self.suggest.asked = self.field.text.clone();
         if select_all {
             self.field.select_all();
         } else {
@@ -327,6 +342,7 @@ impl Chrome {
     pub(crate) fn blur(&mut self, restore: bool) {
         self.focused = false;
         self.drag = Drag::None;
+        self.suggest = Default::default();
         if restore {
             self.field.set_text(&self.url);
         } else {
@@ -371,6 +387,7 @@ impl Chrome {
         self.caret_ms = 0;
         o.consumed = true;
         o.redraw = true;
+        self.ask_suggestions(o);
     }
 
     // ---------------------------------------------------------------- input
@@ -378,7 +395,10 @@ impl Chrome {
     pub fn handle(&mut self, input: &Input, state: &ChromeState, shaper: &mut dyn TextShaper, clipboard: &mut dyn Clipboard) -> Outcome {
         let mut o = Outcome::default();
         self.tor = state.tor.clone();
-        if self.panel_input(input, state, &mut o) {
+        if self.panel_input(input, state, &mut o) || self.suggest_input(input, &mut o) {
+            return o;
+        }
+        if self.find_input(input, state, shaper, clipboard, &mut o) {
             return o;
         }
         match input {
@@ -466,6 +486,7 @@ impl Chrome {
             Hit::Back => Some(if state.can_back { CursorKind::Pointer } else { CursorKind::Default }),
             Hit::Forward => Some(if state.can_forward { CursorKind::Pointer } else { CursorKind::Default }),
             Hit::Bar | Hit::Tor => Some(CursorKind::Default),
+            Hit::Star => Some(CursorKind::Pointer),
         };
     }
 
@@ -484,6 +505,11 @@ impl Chrome {
         let left = button == MouseButton::Left;
         match hit {
             Hit::Page | Hit::Bar | Hit::Tor => {}
+            Hit::Star => {
+                if left && state.bookmarked.is_some() {
+                    o.actions.push(Action::ToggleBookmark);
+                }
+            }
             Hit::Shield => {
                 if left {
                     self.panel_open = true;
@@ -567,6 +593,10 @@ impl Chrome {
             o.actions.push(a);
             o.consumed = true;
         };
+        // history and bookmark keys, and the suggestions' keys (`chrome/suggest.rs`)
+        if self.library_key(key, mods, o) {
+            return;
+        }
         match key {
             Key::Char(c) if mods.ctrl && !mods.alt => match c.to_ascii_lowercase() {
                 't' => act(Action::NewTab, o),
@@ -730,7 +760,9 @@ impl Chrome {
             }
         }
         self.paint_toolbar_extras(state, &t, f, &g, shaper, list, glyphs);
+        self.paint_find(&t, f, shaper, list, glyphs);
         self.paint_overlays(state, &t, f, &g, shaper, list, glyphs);
+        self.paint_suggestions(&t, f, &g, shaper, list, glyphs);
     }
 
     fn paint_tabs(&self, state: &ChromeState, t: &Theme, f: Fonts, shaper: &mut dyn TextShaper, list: &mut DrawList, glyphs: &mut Vec<Glyph>) {
@@ -831,6 +863,7 @@ impl Chrome {
             let b = baseline_in(shaper, f.ui, t.small_size, &g.shield);
             put(list, glyphs, shaper, f.ui, t.small_size, g.shield.x + 26.0, b, sc, &blocked.min(999).to_string());
         }
+        self.paint_star(state, t, f, g, shaper, list, glyphs);
 
         let tr = g.text;
         if tr.is_empty() {
