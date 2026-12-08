@@ -131,11 +131,19 @@ fn parked() -> std::sync::MutexGuard<'static, Vec<Parked>> {
     PARKED.lock().unwrap_or_else(|e| e.into_inner())
 }
 
+/// A key from the system generator. The key never reaches script and a claim must also come
+/// from the right channel, so if the generator fails a process-wide counter (never repeats)
+/// keeps the module reachable instead.
 fn random_key() -> u128 {
-    let b = super::natives_env::os_random(16);
-    let mut k = [0u8; 16];
-    k.copy_from_slice(&b[..16]);
-    u128::from_le_bytes(k)
+    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    match super::natives_env::os_random(16) {
+        Some(b) => {
+            let mut k = [0u8; 16];
+            k.copy_from_slice(&b[..16]);
+            u128::from_le_bytes(k)
+        }
+        None => (1u128 << 127) | NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed) as u128,
+    }
 }
 
 /// Parks `m` for the receiver of `chan`; returns its key.

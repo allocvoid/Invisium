@@ -14,6 +14,8 @@ pub mod pages;
 pub use chrome::Chrome;
 pub use chrome::suggest::MAX_SUGGESTIONS;
 pub use chrome::menu_popup::{clean_label, MAX_LABEL, MAX_MENU_ENTRIES};
+pub use chrome::address_menu::address_item;
+pub use chrome::tooltip::MAX_TOOLTIP_CHARS;
 pub use theme::Theme;
 
 #[derive(Clone, Debug, PartialEq)]

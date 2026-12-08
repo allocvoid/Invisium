@@ -8,7 +8,7 @@ const PAD: f32 = 12.0;
 const ROW_SECTION_H: f32 = 30.0;
 const ROW_TOGGLE_H: f32 = 52.0;
 const FOOTER_H: f32 = 92.0;
-const STATUS_H: f32 = 24.0;
+pub(crate) const STATUS_H: f32 = 24.0;
 const ICON_SETTINGS: &str = "\u{E713}";
 
 #[derive(Clone, Copy, PartialEq, Debug)]

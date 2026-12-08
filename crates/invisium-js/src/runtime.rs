@@ -317,11 +317,29 @@ fn default_clock() -> Box<dyn FnMut() -> f64> {
 }
 
 fn default_random() -> Box<dyn FnMut() -> f64> {
-    // xorshift64*, seeded from the clock and a heap address
-    let seed_src = Box::new(0u8);
-    let addr = &*seed_src as *const u8 as usize as u64;
+    // the embedder seeds it from the system's generator (`seed_random`); until then, or when
+    // that fails, the clock alone: no address of this process ever shapes what a page reads
     let t = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos() as u64).unwrap_or(1);
-    let mut state = (t ^ addr.rotate_left(17)) | 1;
+    clock_random(t)
+}
+
+/// `Math.random` seeded from the clock reading `nanos` only.
+fn clock_random(nanos: u64) -> Box<dyn FnMut() -> f64> {
+    seeded_random(nanos)
+}
+
+#[cfg(test)]
+#[test]
+fn the_fallback_random_depends_on_the_clock_alone() {
+    // (fix round) the same clock reading gives the same numbers, wherever the heap is
+    let (mut a, mut b) = (clock_random(1_795_131_000_123), clock_random(1_795_131_000_123));
+    let _spread: Vec<Box<u64>> = (0..64).map(Box::new).collect();
+    assert_eq!((a(), a()), (b(), b()));
+}
+
+/// `Math.random`'s generator: xorshift64* from `seed` (not for cryptography).
+pub(crate) fn seeded_random(seed: u64) -> Box<dyn FnMut() -> f64> {
+    let mut state = seed | 1;
     Box::new(move || {
         state ^= state >> 12;
         state ^= state << 25;

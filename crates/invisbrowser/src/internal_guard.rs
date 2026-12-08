@@ -15,25 +15,22 @@ use crate::loader::query_param;
 /// The query parameter that carries the token.
 pub const TOKEN_PARAM: &str = "t";
 
-/// A new token: 32 hex digits (128 bits).
-///
-/// Randomness: the application has no direct source of operating-system randomness (its TLS
-/// provider's generator is private to the network crate). The standard library's
-/// `RandomState` is keyed from the operating system's generator; each block here is that
-/// keyed SipHash of a counter under a fresh key, as the engine does for
-/// `crypto.getRandomValues` (`natives_env.rs::os_random`). To be replaced by a platform RNG.
+/// A new token: 32 hex digits (128 bits) from the operating system's generator
+/// (`invisium::platform::random`). If the system refuses there is no token worth having and
+/// no weaker substitute: the browser stops with a message (`new_token` panics loudly).
 pub fn new_token() -> String {
-    use std::collections::hash_map::RandomState;
+    token_from(invisium::platform::random::bytes(16)).expect("the operating system's random generator failed: no action token can be made")
+}
+
+/// The token for 16 random bytes; `None` without them (the generator failed).
+fn token_from(bytes: Option<Vec<u8>>) -> Option<String> {
     use std::fmt::Write;
-    use std::hash::{BuildHasher, Hasher};
+    let bytes = bytes.filter(|b| b.len() == 16)?;
     let mut out = String::with_capacity(32);
-    for counter in 0..2u64 {
-        let mut h = RandomState::new().build_hasher();
-        h.write_u64(counter);
-        h.write_u128(std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_nanos()));
-        let _ = write!(out, "{:016x}", h.finish());
+    for b in bytes {
+        let _ = write!(out, "{b:02x}");
     }
-    out
+    Some(out)
 }
 
 /// Equal, in time that depends only on the lengths.
@@ -60,5 +57,56 @@ pub fn from_outside(input: &str) -> String {
         "invis://newtab".to_string()
     } else {
         format!("invis://{name}")
+    }
+}
+
+/// An address as the window may show or copy it (status line, "Copy link address"): an
+/// internal page's plain address as it is; an action address, or any other `invis:` address
+/// with more than the page's name (it may carry the run's token), never: `None`.
+pub fn shown_address(url: &str) -> Option<String> {
+    let t = url.trim_start_matches(|c: char| c.is_whitespace() || c.is_control());
+    let internal = t.get(..6).is_some_and(|p| p.eq_ignore_ascii_case("invis:"));
+    if !internal {
+        return Some(url.to_string());
+    }
+    let plain = from_outside(t);
+    plain.eq_ignore_ascii_case(t.trim_end_matches('/')).then_some(plain)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_token_is_32_hex_digits_from_the_system_generator() {
+        let t = new_token();
+        assert_eq!(t.len(), 32);
+        assert!(t.bytes().all(|c| c.is_ascii_hexdigit() && !c.is_ascii_uppercase()));
+        assert_ne!(t, new_token());
+        assert_eq!(token_from(Some((0..16).collect())).as_deref(), Some("000102030405060708090a0b0c0d0e0f"));
+    }
+
+    #[test]
+    fn no_system_randomness_means_no_token() {
+        assert_eq!(token_from(None), None);
+        assert_eq!(token_from(Some(vec![7; 15])), None);
+    }
+
+    #[test]
+    fn action_addresses_and_the_token_are_never_shown() {
+        assert_eq!(shown_address("https://a.test/?t=1").as_deref(), Some("https://a.test/?t=1"));
+        assert_eq!(shown_address("invis://history").as_deref(), Some("invis://history"));
+        assert_eq!(shown_address("INVIS://history/").as_deref(), Some("invis://history"));
+        for bad in ["invis://settings/set?id=x&value=1&t=0123", "invis://history/clear?range=all&t=ab", "invis://history?q=x", " invis:settings/set?t=1", "invis://bookmarks/remove?url=x"] {
+            assert_eq!(shown_address(bad), None, "{bad}");
+        }
+    }
+
+    #[test]
+    fn the_old_hash_key_stretcher_is_gone() {
+        let needle = concat!("Random", "State");
+        let here = include_str!("internal_guard.rs");
+        let tests_at = here.find("#[cfg(test)]").unwrap_or(here.len());
+        assert!(!here[..tests_at].contains(needle));
     }
 }

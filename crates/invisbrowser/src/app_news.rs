@@ -159,14 +159,23 @@ impl Browser {
                     self.changed = true;
                 }
                 tab.state = s;
+                if let Some((x, y)) = self.list_laid_out(idx) {
+                    self.to_page(idx, ToPage::ScrollTo { x, y });
+                }
             }
             FromPage::Hover { cursor, link } => {
                 if active {
-                    self.hover = Some((cursor, link.map(|l| crate::app::cut(l, crate::app::MAX_ADDRESS))));
+                    // (an internal page's action address, with its token, is never shown)
+                    self.hover = Some((cursor, link.and_then(|l| crate::internal_guard::shown_address(&l)).map(|l| crate::app::cut(l, crate::app::MAX_ADDRESS))));
                 }
             }
             FromPage::Redraw => self.redraw |= active,
             FromPage::Shown { title, url } => {
+                // (the downloads list made again for a change in it: no new document to the user)
+                if !self.list_shown_again(idx) && active {
+                    // a new document: the old hover address and notice go (`status_line.rs`)
+                    self.front_changed();
+                }
                 let (title, url) = (crate::app::cut(title, crate::app::MAX_TITLE), crate::app::cut(url, crate::app::MAX_ADDRESS));
                 let tab = &mut self.tabs[idx];
                 // (history keeps the page's own title, against the browser's own address)
@@ -274,6 +283,7 @@ impl Browser {
                 }
             }
             FromPage::Context { seq, nav, info } => self.context_answer(idx, seq, nav, *info),
+            FromPage::Tooltip(text) => self.tooltip_news(active, text),
         }
     }
 
@@ -353,6 +363,11 @@ impl Browser {
             self.to_page(idx, ToPage::TakeBody { key, allowed: true });
             return;
         }
+        // a data: address is decoded and named here (`save_image.rs`)
+        if data {
+            self.save_data_address(tab, url, name, size);
+            return;
+        }
         // without a usable suggestion the network stack's name for the response is used
         let id = match Url::parse(url) {
             Ok(u) => {
@@ -382,9 +397,9 @@ impl Browser {
     fn body_arrived(&mut self, idx: usize, key: u64, bytes: Vec<u8>) {
         let tab = self.tabs[idx].id;
         let Some(i) = self.waiting_bodies.iter().position(|w| w.0 == tab && w.1 == key) else { return };
-        let (_, _, name, url, mime, size) = self.waiting_bodies.swap_remove(i);
-        // the page made these bytes: a program's name is defused (see `on_download`)
-        let file = loader::defuse_page_file(loader::download_name(&name, &url, &mime)).0;
+        let (_, _, name, _url, _mime, size) = self.waiting_bodies.swap_remove(i);
+        // the page made these bytes: the window names the file (`save_image.rs`)
+        let file = crate::save_image::page_file_name(&name, &bytes);
         match loader::save_download(&self.sink, file, bytes) {
             Some(id) => self.page_made.push((id, tab, size)),
             None => self.say("There is no Downloads folder to save the file in"),

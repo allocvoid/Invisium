@@ -1,26 +1,38 @@
-//! Bookmarks: one flat list in the user's order (folders are not done). Always on disk.
+//! Bookmarks: a list in the user's order, each at the top level or in one folder (one level of
+//! folders: `bookmark_folders.rs`). Always on disk.
 //!
 //! File format (`bookmarks.txt` in the settings folder, UTF-8, one bookmark per line, in order):
-//! `<address>\t<title>`; lines starting with `#` are ignored (the first names the format).
-//! Fields never hold control characters, so a tab or line break cannot come from a field. Bad
-//! lines (no tab, not an `http` / `https` address, an address seen before) are skipped.
+//! `<address>\t<title>`; lines starting with `#` are ignored by the reader of the first version
+//! (the first line names the format). Version 2 adds folders as such lines, so a file written
+//! now is still read whole by the older code (it shows every bookmark at the top level): the
+//! top-level bookmarks come first, then for each folder a line `#folder\t<name>` followed by
+//! its bookmarks. Fields never hold control characters, so a tab or line break cannot come
+//! from a field. Bad lines (no tab, not an `http` / `https` address, an address seen before)
+//! are skipped.
 
 use crate::library::{clean, web_address, MAX_LINES};
 use std::collections::HashSet;
 
+#[path = "bookmark_folders.rs"]
+pub mod folders;
+
 pub const MAX_BOOKMARKS: usize = 10_000;
 pub const BOOKMARKS_FILE: &str = "bookmarks.txt";
-const HEADER: &str = "# InvisBrowser bookmarks v1";
+const HEADER: &str = "# InvisBrowser bookmarks v2";
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct Bookmark {
     pub url: String,
     pub title: String,
+    /// The folder it is in; "" at the top level.
+    pub folder: String,
 }
 
 #[derive(Default, Debug)]
 pub struct Bookmarks {
     items: Vec<Bookmark>,
+    /// The folders, in the user's order (a folder may be empty).
+    folders: Vec<String>,
 }
 
 impl Bookmarks {
@@ -47,7 +59,7 @@ impl Bookmarks {
             return false;
         }
         let title = clean(title.trim());
-        self.items.push(Bookmark { url, title });
+        self.items.push(Bookmark { url, title, folder: String::new() });
         true
     }
 
@@ -81,10 +93,12 @@ impl Bookmarks {
         }
     }
 
-    /// Move the bookmark for `url` one place up (`up`) or down. True if it moved.
+    /// Move the bookmark for `url` one place up (`up`) or down among those in its folder. True
+    /// if it moved.
     pub fn shift(&mut self, url: &str, up: bool) -> bool {
         let Some(i) = self.find(url) else { return false };
-        let j = if up { i.checked_sub(1) } else { Some(i + 1).filter(|&j| j < self.items.len()) };
+        let same = |j: &usize| self.items[*j].folder == self.items[i].folder;
+        let j = if up { (0..i).rev().find(same) } else { (i + 1..self.items.len()).find(same) };
         match j {
             Some(j) => {
                 self.items.swap(i, j);
@@ -98,8 +112,14 @@ impl Bookmarks {
         let mut out = String::with_capacity(64 + self.items.len() * 96);
         out.push_str(HEADER);
         out.push('\n');
-        for b in &self.items {
+        for b in self.items.iter().filter(|b| b.folder.is_empty()) {
             out.push_str(&format!("{}\t{}\n", b.url, b.title));
+        }
+        for f in &self.folders {
+            out.push_str(&format!("{}{f}\n", folders::FOLDER_LINE));
+            for b in self.items.iter().filter(|b| &b.folder == f) {
+                out.push_str(&format!("{}\t{}\n", b.url, b.title));
+            }
         }
         out
     }
@@ -111,7 +131,12 @@ impl Bookmarks {
         let mut items = Vec::new();
         let mut seen: HashSet<&str> = HashSet::new();
         let mut kept: HashSet<String> = HashSet::new();
-        for line in text.lines().filter(|l| !l.starts_with('#')).take(MAX_LINES) {
+        let mut list = folders::FolderList::default();
+        for line in text.lines().filter(|l| !l.starts_with('#') || l.starts_with(folders::FOLDER_LINE)).take(MAX_LINES) {
+            if let Some(name) = line.strip_prefix(folders::FOLDER_LINE) {
+                list.begin(name);
+                continue;
+            }
             if items.len() >= MAX_BOOKMARKS {
                 break;
             }
@@ -122,9 +147,9 @@ impl Bookmarks {
             }
             let Some(url) = web_address(url) else { continue };
             if kept.insert(url.clone()) {
-                items.push(Bookmark { url, title: clean(title.trim()) });
+                items.push(Bookmark { url, title: clean(title.trim()), folder: list.current.clone() });
             }
         }
-        Bookmarks { items }
+        Bookmarks { items, folders: list.names }
     }
 }

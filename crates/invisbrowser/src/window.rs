@@ -30,6 +30,8 @@ pub(crate) mod scroll_drag;
 /// The context menu in the window (`impl App` there).
 #[path = "context_menu_window.rs"]
 mod context_menu_window;
+#[path = "status_line.rs"]
+mod status_line;
 
 /// The window's own glue (scrollbars, pointer routing, keys) run without a window.
 #[cfg(test)]
@@ -242,7 +244,9 @@ impl App {
             Action::NewTab => {
                 self.browser.active = self.browser.new_tab("invis://newtab");
                 self.browser.tell_active();
-                self.chrome.focus_address(true);
+                self.browser.front_changed();
+                // an empty address field, not the last page's address (wincheck 9)
+                self.chrome.focus_empty_address();
             }
             Action::CloseTab(id) => {
                 if !self.browser.close_tab(id) {
@@ -960,18 +964,10 @@ impl App {
         let content = self.chrome.layout(lw, lh);
         let zoom = self.zoom();
 
-        // Page viewport in CSS pixels. With letterboxing it is rounded down to 100px steps so
-        // the size pages can observe is shared by many users.
-        let (mut vw, mut vh) = ((content.w / zoom).max(1.0), (content.h / zoom).max(1.0));
-        if self.browser.settings.letterbox {
-            if vw >= 400.0 {
-                vw = (vw / 100.0).floor() * 100.0;
-            }
-            if vh >= 300.0 {
-                vh = (vh / 100.0).floor() * 100.0;
-            }
-        }
-        self.page_rect = Rect::new(content.x + ((content.w - vw * zoom) / 2.0).floor(), content.y, vw * zoom, vh * zoom);
+        // Page viewport in CSS pixels; letterboxing rounds the page area in window pixels
+        // (`viewport.rs`: the bars do not grow with the zoom).
+        let (vw, vh, pw, ph) = crate::viewport::page_area(content.w, content.h, zoom, self.browser.settings.letterbox);
+        self.page_rect = Rect::new(content.x + crate::viewport::page_left(content.w, pw), content.y, pw, ph);
         self.browser.viewport = (vw, vh);
         self.browser.raster_scale = scale * zoom;
 
@@ -1273,7 +1269,10 @@ impl ApplicationHandler<UserEvent> for App {
         let gl = self.browser.gl_backlog().then(|| Instant::now() + Duration::from_millis(2));
         // a Shift+right-click's menu when the page does not answer in time (`context_menu.rs`)
         let menu = self.menu_due();
-        if let Some(due) = self.shot.as_ref().map(|s| s.0).into_iter().chain(busy).chain(gl).chain(menu).min() {
+        // a notice whose time is up goes, a tooltip shows, even when nothing else happens
+        // (`status_line.rs`)
+        let notice = self.status_due();
+        if let Some(due) = self.shot.as_ref().map(|s| s.0).into_iter().chain(busy).chain(gl).chain(menu).chain(notice).min() {
             match el.control_flow() {
                 ControlFlow::WaitUntil(t) if t <= due => {}
                 _ => el.set_control_flow(ControlFlow::WaitUntil(due)),

@@ -71,6 +71,8 @@ impl Browser {
     fn on_download(&mut self, tab: u64, nav: u64, id: u64, update: loader::DownloadUpdate) {
         use loader::DownloadUpdate as U;
         self.changed = true;
+        // the list shown on `invis://downloads` follows (`downloads_view.rs`)
+        let listed = !matches!(update, U::Progress(_));
         match update {
             U::Started { name, path, total } => {
                 // The navigation ends here: the tab stays on the page it shows, and the
@@ -99,7 +101,7 @@ impl Browser {
                     }
                 }
                 self.notice = Some((format!("Downloading {name}"), None));
-                self.downloads.push(Download { id, name, path, received: 0, total, state: DownloadState::Running, handle });
+                self.downloads.push(Download { id, name, path, received: 0, total, state: DownloadState::Running, handle, started: crate::history::now() });
             }
             U::Progress(n) => {
                 if let Some(d) = self.downloads.iter_mut().find(|d| d.id == id) {
@@ -136,6 +138,9 @@ impl Browser {
                 self.page_made.retain(|d| d.0 != id);
                 self.notice = Some((text, Some(Instant::now() + NOTICE_STAYS)));
             }
+        }
+        if listed {
+            self.downloads_changed();
         }
     }
 
@@ -317,7 +322,7 @@ impl Browser {
             ("Requests sent".to_string(), n.requests.to_string()),
             ("Open tabs".to_string(), self.tabs.len().to_string()),
         ];
-        let downloads = self.downloads.iter().rev().map(|d| (d.name.clone(), d.describe())).collect();
+        let downloads = crate::downloads_view::rows(&self.downloads);
         Info { rows, stats, downloads, token: self.action_token.clone() }
     }
 }

@@ -213,10 +213,20 @@ pub fn write_download(dir: &Path, name: &str, bytes: &[u8]) -> std::io::Result<P
 /// `Progress`, `Finished` once the file exists, or `Refused` if it could not be written.
 /// Returns the download's id, or `None` if there is no Downloads folder.
 pub fn save_download(sink: &Sink, name: String, bytes: Vec<u8>) -> Option<u64> {
+    save_download_made(sink, move || Ok((name, bytes)))
+}
+
+/// `save_download` for bytes that cost time to make (a `data:` address to decode): `make`
+/// runs on the writing thread, never the window's; its `Err` is the refusal shown.
+pub fn save_download_made(sink: &Sink, make: impl FnOnce() -> Result<(String, Vec<u8>), String> + Send + 'static) -> Option<u64> {
     let dir = downloads_dir()?;
     let sink = sink.clone();
     let id = NEXT_DOWNLOAD.fetch_add(1, Ordering::SeqCst);
     std::thread::spawn(move || {
+        let (name, bytes) = match make() {
+            Ok(made) => made,
+            Err(why) => return sink(NetEvent::Download { tab: 0, nav: 0, id, update: DownloadUpdate::Refused(why) }),
+        };
         let total = bytes.len() as u64;
         match write_download(&dir, &name, &bytes) {
             Ok(path) => {
@@ -432,6 +442,8 @@ pub fn fetch_document(net: &NetService, sink: &Sink, tab: u64, nav: u64, url: Ur
         req.body = Some(b);
     }
     req.referrer = referrer;
+    // a data: address's own text is no file name: the window names it (`save_image.rs`)
+    let data = req.url.scheme().eq_ignore_ascii_case("data");
     // 0 until the response has become a download, then that download's id
     let became = Arc::new(AtomicU64::new(0));
     let file: FilePath = Arc::default();
@@ -441,8 +453,9 @@ pub fn fetch_document(net: &NetService, sink: &Sink, tab: u64, nav: u64, url: Ur
         move |head: &ResponseHead| {
             let keep = downloads && (200..300).contains(&head.status) && (head.attachment || !shown_in_tab(&head.mime));
             let Some(dir) = downloads_dir().filter(|_| keep) else { return BodyTarget::Memory };
-            let path = unique_path(&dir, &head.filename);
-            let name = path.file_name().map_or_else(|| head.filename.clone(), |n| n.to_string_lossy().into_owned());
+            let base = if data { crate::save_image::data_document_name(&head.mime) } else { head.filename.clone() };
+            let path = unique_path(&dir, &base);
+            let name = path.file_name().map_or_else(|| base.clone(), |n| n.to_string_lossy().into_owned());
             let id = NEXT_DOWNLOAD.fetch_add(1, Ordering::SeqCst);
             became.store(id, Ordering::SeqCst);
             *file.lock().unwrap_or_else(|e| e.into_inner()) = Some(path.clone());

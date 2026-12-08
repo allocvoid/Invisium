@@ -51,6 +51,10 @@ pub struct Tab {
     pub(crate) gesture: Option<Instant>,
     /// Since when the tab is in the background (`None`: it is in front).
     pub(crate) background_since: Option<Instant>,
+    /// The downloads list is made again for a change in it: the scroll position it had, and
+    /// whether the new list was shown yet; its `Shown` keeps the notice, and once it is laid
+    /// out it returns there (`downloads_view.rs`).
+    pub(crate) keep_view: Option<((f32, f32), bool)>,
 }
 
 /// How long after the window sent input a page's request counts as the user's.
@@ -100,6 +104,8 @@ pub struct Download {
     /// the tab does next cancels the transfer; nothing cancels it from here yet either.
     #[allow(dead_code)]
     pub(crate) handle: Option<RequestHandle>,
+    /// When it started (seconds since 1970, UTC).
+    pub started: u64,
 }
 
 /// How long the word that a download finished stays in the status line.
@@ -216,6 +222,9 @@ pub struct Browser {
     /// The context menu's question to the visible page and the answer it acts on
     /// (`context_menu.rs`).
     pub ctx: crate::context_menu::CtxUi,
+    /// The `title` under the pointer in the visible page, since when, and whether it was
+    /// handed to the chrome already (`status_line.rs`).
+    pub(crate) tooltip: Option<(String, Instant, bool)>,
 }
 
 /// A background tab that has not been looked at for this long hibernates deeply: its page
@@ -298,6 +307,7 @@ impl Browser {
             action_token: crate::internal_guard::new_token(),
             wheel_left_x: None,
             ctx: Default::default(),
+            tooltip: None,
         }
     }
 
@@ -366,6 +376,7 @@ impl Browser {
             docs: Default::default(),
             gesture: None,
             background_since: Some(Instant::now()),
+            keep_view: None,
         });
         let idx = self.tabs.len() - 1;
         self.navigate(idx, url, true, None);
@@ -455,7 +466,8 @@ impl Browser {
         }
         self.active = idx;
         self.tabs[idx].background_since = None;
-        self.status = None;
+        // the status line and its notice are the tab's (`status_line.rs`)
+        self.front_changed();
         self.redraw = true;
         if self.tabs[idx].pages.is_asleep() {
             // it wakes up: new pages, and its document again

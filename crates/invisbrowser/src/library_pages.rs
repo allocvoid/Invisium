@@ -48,11 +48,17 @@ pub fn handle(url: &str, lib: &mut Library, token: &str) -> Option<(Internal, bo
             to("invis://history", allowed)
         }
         "bookmarks" => (Internal::Html(bookmarks_page(lib, token)), false),
-        "bookmarks/remove" | "bookmarks/rename" | "bookmarks/up" | "bookmarks/down" => {
+        "bookmarks/remove" | "bookmarks/rename" | "bookmarks/up" | "bookmarks/down" | "bookmarks/move" | "bookmarks/folder-new" | "bookmarks/folder-rename" | "bookmarks/folder-delete" => {
             // (a bookmarks file that exists but could not be read is never written over)
             if allowed && lib.bookmarks_writable() {
                 let u = query_param(url, "url").unwrap_or_default();
+                let q = |k: &str| query_param(url, k).unwrap_or_default();
                 let changed = match path {
+                    // folders (`bookmark_folders.rs`): deleting one moves its bookmarks to the top
+                    "bookmarks/move" => lib.bookmarks.move_to(&u, &q("folder")),
+                    "bookmarks/folder-new" => lib.bookmarks.add_folder(&q("name")),
+                    "bookmarks/folder-rename" => lib.bookmarks.rename_folder(&q("folder"), &q("name")),
+                    "bookmarks/folder-delete" => lib.bookmarks.delete_folder(&q("folder")),
                     "bookmarks/remove" => lib.bookmarks.remove(&u),
                     "bookmarks/rename" => lib.bookmarks.rename(&u, &query_param(url, "title").unwrap_or_default()),
                     p => lib.bookmarks.shift(&u, p == "bookmarks/up"),
@@ -69,8 +75,11 @@ pub fn handle(url: &str, lib: &mut Library, token: &str) -> Option<(Internal, bo
 
 /// The bookmarks page.
 pub fn bookmarks_page(lib: &Library, token: &str) -> String {
-    let rows: Vec<BookmarkRow> = lib.bookmarks.items().iter().map(|b| BookmarkRow { url: b.url.clone(), title: b.title.clone() }).collect();
-    page::bookmarks(&rows, token)
+    let rows_in = |folder: &str| -> Vec<BookmarkRow> {
+        lib.bookmarks.items().iter().filter(|b| b.folder == folder).map(|b| BookmarkRow { url: b.url.clone(), title: b.title.clone() }).collect()
+    };
+    let folders: Vec<(String, Vec<BookmarkRow>)> = lib.bookmarks.folders().iter().map(|f| (f.clone(), rows_in(f))).collect();
+    page::bookmarks_grouped(&rows_in(""), &folders, token)
 }
 
 /// The history page: entries whose title or address holds `filter` (any case), newest first.
@@ -80,17 +89,18 @@ pub fn history_page(lib: &Library, filter: &str, token: &str) -> String {
     let matching = lib.history.entries().iter().rev().filter(|e| f.is_empty() || e.url.to_lowercase().contains(&f) || e.title.to_lowercase().contains(&f));
     let mut total = 0;
     let mut rows = Vec::new();
+    let zone = crate::local_time::Zone::here();
     for e in matching {
         total += 1;
         if rows.len() < MAX_SHOWN {
             rows.push(HistoryRow {
                 url: e.url.clone(),
                 title: e.title.clone(),
-                day: crate::history::day_label(e.time),
-                time: crate::history::time_label(e.time),
+                day: zone.day(e.time),
+                time: zone.time(e.time),
                 visits: e.visits,
             });
         }
     }
-    page::history(&rows, &filter, total, lib.keeps_history(), token)
+    page::history_in(&rows, &filter, total, lib.keeps_history(), token, &zone.note())
 }

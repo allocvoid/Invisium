@@ -96,7 +96,10 @@ var crypto = {
   getRandomValues: function (target) {
     if (!HAS_BYTES || !target || !(target.buffer instanceof ArrayBuffer)) throw new TypeError('getRandomValues needs an integer typed array');
     if (target.byteLength > 65536) throw new DOMException('At most 65536 bytes may be requested', 'QuotaExceededError');
-    new Uint8Array(target.buffer, target.byteOffset, target.byteLength).set(new Uint8Array(n.random(target.byteLength)));
+    var bytes = n.random(target.byteLength);
+    // the system generator failed: no weaker substitute, the call fails
+    if (bytes === null) throw new DOMException('The system random generator is unavailable', 'OperationError');
+    new Uint8Array(target.buffer, target.byteOffset, target.byteLength).set(new Uint8Array(bytes));
     return target;
   },
   randomUUID: function () {

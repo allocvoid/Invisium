@@ -27,6 +27,8 @@ pub(crate) struct Menu {
     pub selected: Option<usize>,
     /// A button went down inside the menu (only its release there picks).
     pub armed: bool,
+    /// The menu is the address field's (`address_menu.rs`): the chrome acts on its picks.
+    pub address: bool,
 }
 
 /// A label as the menu shows it: one line, no control or bidi formatting characters, cut.
@@ -78,7 +80,7 @@ impl Chrome {
         let mut my = if y + h > self.h { y - h } else { y };
         mx = mx.min(self.w - w).max(0.0);
         my = my.min(self.h - h).max(0.0);
-        self.menu = Menu { open: true, rect: Rect::new(mx, my, w, h), selected: None, armed: false, entries: list };
+        self.menu = Menu { open: true, rect: Rect::new(mx, my, w, h), selected: None, armed: false, entries: list, address: false };
         if keyboard {
             self.menu.selected = self.menu.entries.iter().position(enabled);
         }

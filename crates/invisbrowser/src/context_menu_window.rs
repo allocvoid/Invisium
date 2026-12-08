@@ -44,11 +44,22 @@ impl App {
     /// item; outside: it closes), and the page hears nothing of it, no blur either. Otherwise
     /// a question still on its way opens no menu any more. True if the menu took it.
     pub(super) fn menu_press(&mut self, button: WButton) -> bool {
+        // (every press: the page's tooltip goes, `status_line.rs`)
+        self.hide_tooltip();
         if !self.chrome.menu_is_open() {
             self.browser.context_forget();
             return false;
         }
         let (x, y) = self.cursor;
+        // a right press outside the menu closes it and is an ordinary right click: its
+        // release opens the menu for the new place
+        if button == WButton::Right && !self.chrome.menu_rect().is_some_and(|r| r.contains(x, y)) {
+            self.chrome.close_menu();
+            self.browser.ctx.shown = None;
+            self.browser.context_forget();
+            self.redraw_soon();
+            return false;
+        }
         let button = match button {
             WButton::Middle => MouseButton::Middle,
             WButton::Right => MouseButton::Right,
@@ -69,12 +80,16 @@ impl App {
 
     /// The wheel while the menu is open goes nowhere. True if it took it.
     pub(super) fn menu_wheel(&mut self) -> bool {
+        self.hide_tooltip();
         self.chrome.menu_is_open()
     }
 
     /// A key: while the menu is open every key is the menu's; the menu key and Shift+F10 open
     /// it (at the pointer over the page, else at the page's top-left corner). True if taken.
     pub(super) fn menu_key(&mut self, key: &WKey) -> bool {
+        if !matches!(key, WKey::Named(NamedKey::Shift | NamedKey::Control | NamedKey::Alt | NamedKey::Super | NamedKey::Meta)) {
+            self.hide_tooltip();
+        }
         if self.chrome.menu_is_open() {
             let k = match key {
                 WKey::Named(NamedKey::ArrowUp) => Some(Key::Up),
@@ -99,6 +114,14 @@ impl App {
             }
             return false;
         }
+        // the address field has the keyboard: its own menu (`invis_chrome` `address_menu.rs`)
+        if self.chrome.address_focused() {
+            let (x, y) = self.chrome.address_menu_point();
+            let fonts = self.browser.fonts.clone();
+            self.chrome.open_address_menu(x, y, true, &mut *fonts.borrow_mut(), &mut self.clip);
+            self.redraw_soon();
+            return true;
+        }
         let (cx, cy) = self.cursor;
         let at = if self.page_rect.contains(cx, cy) { (cx, cy) } else { (self.page_rect.x + 16.0, self.page_rect.y + 16.0) };
         if let Some((px, py)) = self.page_point(at.0, at.1) {
@@ -121,7 +144,8 @@ impl App {
     /// changed.
     pub(super) fn menu_news(&mut self) -> bool {
         let mut changed = false;
-        if self.chrome.menu_is_open() && !self.browser.ctx.shown.as_ref().is_some_and(|s| self.browser.context_current(s)) {
+        // (the address field's menu is not about the page: a page change leaves it open)
+        if self.chrome.menu_is_open() && !self.chrome.address_menu_open() && !self.browser.ctx.shown.as_ref().is_some_and(|s| self.browser.context_current(s)) {
             self.chrome.close_menu();
             changed = true;
         }

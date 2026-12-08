@@ -614,30 +614,20 @@ fn n_fetch(rt: &mut Runtime, cx: &Cx, args: &[Value]) -> NRes {
     }
 }
 
-/// Unpredictable bytes for `crypto.getRandomValues`. The standard library exposes operating
-/// system randomness only through `RandomState` (SipHash keys seeded by the OS), so each block
-/// is the keyed hash of a counter under a fresh key. To be replaced by a platform RNG behind
-/// the engine's platform interface.
-pub(crate) fn os_random(len: usize) -> Vec<u8> {
-    use std::collections::hash_map::RandomState;
-    use std::hash::{BuildHasher, Hasher};
-    let mut out = Vec::with_capacity(len + 8);
-    let mut counter = 0u64;
-    while out.len() < len {
-        let mut h = RandomState::new().build_hasher();
-        h.write_u64(counter);
-        counter = counter.wrapping_add(1);
-        out.extend_from_slice(&h.finish().to_le_bytes());
-    }
-    out.truncate(len);
-    out
+/// Unpredictable bytes for `crypto.getRandomValues` and the like, straight from the operating
+/// system's generator (`platform::random`); `None` if the system refused (callers fail).
+pub(crate) fn os_random(len: usize) -> Option<Vec<u8>> {
+    crate::platform::random::bytes(len)
 }
 
-/// random(byteCount) -> ArrayBuffer
+/// random(byteCount) -> ArrayBuffer, or null if the system generator failed (script throws).
 fn n_random(rt: &mut Runtime, _cx: &Cx, args: &[Value]) -> NRes {
     let len = rt.to_number(arg(args, 0));
     let len = if len.is_finite() { (len.max(0.0) as usize).min(65536) } else { 0 };
-    Ok(rt.array_buffer(&os_random(len)))
+    Ok(match os_random(len) {
+        Some(b) => rt.array_buffer(&b),
+        None => Value::Null,
+    })
 }
 
 /// encode(text): the UTF-8 bytes of a string, as a new ArrayBuffer.

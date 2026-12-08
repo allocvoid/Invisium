@@ -90,7 +90,8 @@ pub fn new_tab(search_action: &str, tor: bool, stats: &[(String, String)]) -> St
         esc(search_action)
     );
     if !stats.is_empty() {
-        b.push_str("<div class=\"grid\">");
+        // (a centred row: a grid's empty auto-fill columns would push the cards left)
+        b.push_str("<div class=\"stats\">");
         for (label, value) in stats {
             let _ = write!(b, "<div class=\"stat\"><div class=\"stat-value\">{}</div><div class=\"stat-label\">{}</div></div>", esc(value), esc(label));
         }

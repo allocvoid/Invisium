@@ -71,6 +71,8 @@ pub use scroll_into::ScrollKey;
 pub mod find;
 #[path = "page_context.rs"]
 pub mod context;
+#[path = "page_tooltip.rs"]
+pub mod tooltip;
 pub use context::ContextInfo;
 #[path = "page_reuse.rs"]
 pub(crate) mod reuse;
@@ -518,8 +520,10 @@ pub(crate) fn decode_bytes(bytes: &[u8], label: &str, guess: bool) -> String {
 
 /// A `multipart/form-data` body for the form entries; returns it with its boundary.
 fn multipart_body(pairs: &[(String, String)], files: &[(usize, Option<Rc<PickedFile>>)]) -> (Vec<u8>, String) {
-    // the boundary only has to be absent from the body; a clock-derived one is enough here
-    let seed = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_nanos());
+    // the boundary only has to be absent from the body (checked below); system-random so it does
+    // not tell the server the clock, the clock only if the system generator fails
+    let seed = crate::platform::random::bytes(16).and_then(|b| b.try_into().ok()).map(u128::from_le_bytes)
+        .unwrap_or_else(|| std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_nanos()));
     let mut boundary = format!("----InvisiumFormBoundary{seed:032x}");
     let in_body = |b: &str| {
         let needle = b.as_bytes();

@@ -293,13 +293,15 @@ impl Browser {
         let it = |id: u32, label: &str, enabled: bool| MenuEntry::Item { id, label: label.to_string(), enabled };
         let mut out = Vec::new();
         if let Some(l) = &i.link {
-            out.extend([it(OPEN_LINK, "Open link in new tab", is_web(l)), it(COPY_LINK, "Copy link address", true), MenuEntry::Separator]);
+            out.extend([it(OPEN_LINK, "Open link in new tab", is_web(l)), it(COPY_LINK, "Copy link address", crate::internal_guard::shown_address(l).is_some()), MenuEntry::Separator]);
         }
         if let Some(m) = &i.image {
             out.extend([
                 it(OPEN_IMAGE, "Open image in new tab", is_web(m)),
                 it(COPY_IMAGE, "Copy image address", true),
-                it(SAVE_IMAGE, "Save image", i.image_loaded && (is_web(m) || is_data(m))),
+                // (a `blob:` picture's bytes are asked of the top document only: in a frame the
+                // address may name another origin's store, so the item is off there)
+                it(SAVE_IMAGE, "Save image", i.image_loaded && (is_web(m) || is_data(m) || (crate::loader::is_object_address(m) && !i.in_frame))),
                 MenuEntry::Separator,
             ]);
         }
@@ -351,11 +353,22 @@ impl Browser {
                     self.context_open(idx, &s.from, url);
                 }
             }
-            COPY_LINK => clip.set(i.link.as_deref().unwrap_or_default()),
+            // (an internal action address is copied as its plain page: never the token)
+            // (an action link's address is never copied: the item is off for it)
+            COPY_LINK => {
+                if let Some(a) = i.link.as_deref().and_then(crate::internal_guard::shown_address) {
+                    clip.set(&a);
+                }
+            }
             COPY_IMAGE => clip.set(i.image.as_deref().unwrap_or_default()),
             SAVE_IMAGE => {
                 if let Some(url) = i.image.as_deref() {
-                    self.download_from_page(idx, save_asker(&s), url, "", None, "");
+                    if crate::loader::is_object_address(url) {
+                        // the page that owns the picture hands its bytes over (`save_image.rs`)
+                        self.to_page(idx, ToPage::SaveImage { url: url.to_string() });
+                    } else {
+                        self.download_from_page(idx, save_asker(&s), url, "", None, "");
+                    }
                 }
             }
             COPY => clip.set(i.selection.as_deref().unwrap_or_default()),

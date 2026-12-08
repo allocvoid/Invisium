@@ -113,6 +113,8 @@ mod xpath_parse;
 mod tests_xpath;
 #[cfg(test)]
 mod tests_sites4;
+#[cfg(test)]
+mod tests_random;
 
 pub use host::{ConsoleLevel, ConsoleMessage};
 pub use stop::StopHandle;
@@ -322,6 +324,10 @@ impl ScriptEngine {
             limits.step_budget = u64::MAX;
         }
         let mut rt = Runtime::new(limits);
+        // Math.random from a system-random seed (if the system refuses, the engine's clock seed)
+        if let Some(b) = crate::platform::random::bytes(8) {
+            rt.seed_random(u64::from_le_bytes(b.try_into().unwrap_or([1; 8])));
+        }
         if native_stack > 0 {
             rt.set_native_stack_budget(native_stack);
         }

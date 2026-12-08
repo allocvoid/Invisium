@@ -9,6 +9,8 @@ pub(crate) mod panel;
 pub(crate) mod suggest;
 pub(crate) mod findbar;
 pub(crate) mod menu_popup;
+pub(crate) mod address_menu;
+pub(crate) mod tooltip;
 
 const ICON_MORE: &str = "\u{E712}";
 const TOR_W_ON: f32 = 52.0;
@@ -101,6 +103,10 @@ pub struct Chrome {
     pub(crate) find: findbar::FindBar,
     /// The context menu (`chrome/menu_popup.rs`).
     pub(crate) menu: menu_popup::Menu,
+    /// A right press went down on the address field (`chrome/address_menu.rs`).
+    pub(crate) addr_right: bool,
+    /// The page's `title` tooltip (`chrome/tooltip.rs`).
+    pub(crate) tooltip: tooltip::Tooltip,
 }
 
 /// Width of each character, cumulative: `v[i]` is the x of the boundary before char `i`.
@@ -191,6 +197,8 @@ impl Chrome {
             suggest: Default::default(),
             find: findbar::FindBar::default(),
             menu: Default::default(),
+            addr_right: false,
+            tooltip: Default::default(),
         }
     }
 
@@ -400,7 +408,17 @@ impl Chrome {
         let mut o = Outcome::default();
         self.tor = state.tor.clone();
         // an open context menu takes everything (`chrome/menu_popup.rs`)
+        let address_menu = self.address_menu_open();
+        if matches!(input, Input::MouseUp { button: MouseButton::Right, .. }) && self.menu_is_open() {
+            self.addr_right = false;
+        }
         if self.menu_input(input, &mut o) {
+            if address_menu {
+                self.address_menu_picked(shaper, clipboard, &mut o);
+            }
+            return o;
+        }
+        if self.address_menu_input(input, state, shaper, clipboard, &mut o) {
             return o;
         }
         if self.panel_input(input, state, &mut o) || self.suggest_input(input, &mut o) {
@@ -500,6 +518,8 @@ impl Chrome {
 
     #[allow(clippy::too_many_arguments)]
     fn on_down(&mut self, x: f32, y: f32, button: MouseButton, clicks: u8, state: &ChromeState, shaper: &mut dyn TextShaper, o: &mut Outcome) {
+        // (a right press on the field whose release never came, outside the window: forgotten)
+        self.addr_right = false;
         let hit = self.hit(x, y, state);
         if self.focused && hit != Hit::Address {
             self.blur(true);
@@ -569,6 +589,9 @@ impl Chrome {
             }
             Hit::Address => {
                 if !left {
+                    if button == MouseButton::Right {
+                        self.address_right_down(x, shaper);
+                    }
                     return;
                 }
                 if !self.focused {
@@ -771,6 +794,7 @@ impl Chrome {
         self.paint_find(&t, f, shaper, list, glyphs);
         self.paint_overlays(state, &t, f, &g, shaper, list, glyphs);
         self.paint_suggestions(&t, f, &g, shaper, list, glyphs);
+        self.paint_tooltip(&t, f, shaper, list, glyphs);
         self.paint_menu(&t, f, shaper, list, glyphs);
     }
 

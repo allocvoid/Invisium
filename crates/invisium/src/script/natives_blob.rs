@@ -21,7 +21,8 @@ fn register(st: &HostState, entry: BlobEntry) -> Option<String> {
     }
     // an opaque document's addresses say so ("blob:null/...")
     let origin = st.page.blob_origin().unwrap_or_else(|| "null".to_string());
-    let url = format!("blob:{origin}/{}", uuid(os_random(16)));
+    // no system randomness: no address (createObjectURL fails as when the table is full)
+    let url = format!("blob:{origin}/{}", uuid(os_random(16)?));
     reg.insert(url.clone(), entry);
     Some(url)
 }

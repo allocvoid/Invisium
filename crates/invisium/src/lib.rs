@@ -20,6 +20,7 @@ pub mod text;
 pub mod text_bounds;
 pub mod text_geom;
 pub mod worker;
+pub mod platform;
 
 pub use invisium_draw as draw;
 pub use script::StopHandle;

@@ -77,6 +77,8 @@ code, .mono { font-family: var(--font-mono); font-size: 13px; }
 }
 .card:hover { border-color: var(--border-light); }
 .grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(200px, 1fr)); gap: 16px; }
+.stats { display: flex; flex-wrap: wrap; justify-content: center; gap: 16px; margin-top: 24px; }
+.stats .stat { flex: 0 1 200px; }
 .stat { background: var(--bg-card); border: 1px solid var(--border); border-radius: var(--radius-sm); padding: 16px; }
 .stat-value { font-size: 24px; font-weight: 700; color: var(--text-primary); }
 .stat-label { font-size: 13px; color: var(--text-muted); }

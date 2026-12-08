@@ -147,6 +147,9 @@ pub enum ToPage {
     /// A context-menu edit of text field `field` (`ContextInfo::field`): the page refuses it
     /// unless that field has the keyboard now. A paste's text is cut to `MAX_PASTE`.
     ContextEdit { field: u64, edit: crate::context_menu::FieldEdit },
+    /// "Save image" on a `blob:` picture (`save_image.rs`): the page hands the bytes the
+    /// address names over as a download (`Ask::Download`, no suggested name).
+    SaveImage { url: String },
 }
 
 /// A finished picture of the page the tab shows.
@@ -270,6 +273,9 @@ pub enum FromPage {
     /// The answer to `ToPage::Context` `seq`, from the shown document `nav` (the page's word:
     /// the window bounds it and trusts none of it).
     Context { seq: u64, nav: u64, info: Box<invisium::page::ContextInfo> },
+    /// The `title` under the pointer after a move (`Page::title_at`; the page's word, bounded
+    /// again by the window), for the window's tooltip (`status_line.rs`).
+    Tooltip(Option<String>),
 }
 
 const _: fn() = || {

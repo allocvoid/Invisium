@@ -508,6 +508,11 @@ impl Runtime {
     pub fn set_random(&mut self, next: Box<dyn FnMut() -> f64>) {
         self.random = next;
     }
+
+    /// Seed `Math.random` (the embedder passes system randomness; the default seed is the clock).
+    pub fn seed_random(&mut self, seed: u64) {
+        self.random = crate::runtime::seeded_random(seed);
+    }
 }
 
 fn props_get_index(rt: &mut Runtime, obj: Value, index: u32) -> Result<Value, Exc> {

@@ -35,12 +35,16 @@ mod library_pages;
 #[cfg(test)]
 mod library_tests;
 mod loader;
+mod local_time;
+mod downloads_view;
 mod msg;
 mod pages;
 mod pagethread;
 #[cfg(test)]
 mod pagethread_tests;
+mod save_image;
 mod scroll_plan;
+mod viewport;
 #[cfg(test)]
 mod scroll_tests;
 mod settings;

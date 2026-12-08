@@ -237,6 +237,7 @@ impl PageHost {
                     P::Move { x, y } => {
                         let h = lp.page.mouse_move(x, y);
                         self.out.push(FromPage::Hover { cursor: h.pointer, link: h.link });
+                        self.out.push(FromPage::Tooltip(lp.page.title_at(x, y)));
                         h.changed
                     }
                     P::Down { x, y, button } => {
@@ -390,6 +391,7 @@ impl PageHost {
             ToPage::WheelXY { x, y, dx, dy, seen } => self.wheel_xy(x, y, dx, dy, seen, now),
             ToPage::Context { seq, x, y, fire } => crate::context_menu::host_context(self, seq, x, y, fire, now),
             ToPage::ContextEdit { field, edit } => crate::context_menu::host_context_edit(self, field, edit, now),
+            ToPage::SaveImage { url } => crate::save_image::host_save_image(self, url),
         }
     }
 

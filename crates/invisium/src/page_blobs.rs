@@ -496,6 +496,12 @@ impl Page {
         self.frames.values().filter(|f| f.page.blob_origin().as_deref() == Some(mine.as_str())).find_map(|f| f.page.blob.registry.borrow().get(k).cloned())
     }
 
+    /// What a `blob:` address names for this document, for the browser's own "Save image"
+    /// (nothing is copied until the embedder reads it).
+    pub fn blob_body(&self, url: &str) -> Option<LocalBody> {
+        self.find_blob(url).map(LocalBody)
+    }
+
     /// The blob an element load of `url` that starts now uses: what the address named when
     /// script pointed the element at it in this task, else what it names now.
     pub(crate) fn blob_for_load(&self, url: &str) -> Option<BlobEntry> {

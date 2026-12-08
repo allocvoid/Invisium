@@ -43,6 +43,11 @@ fn titled_link(url: &str, title: &str) -> String {
 /// `on_disk`: history is also written to the settings folder; `token`: the browser's per-run
 /// action token, carried by every action link (an action without it opens the plain page).
 pub fn history(rows: &[HistoryRow], filter: &str, total: usize, on_disk: bool, token: &str) -> String {
+    history_in(rows, filter, total, on_disk, token, "Days and times are UTC.")
+}
+
+/// `history`, with `zone`: the sentence that says in which time the rows' days and times are.
+pub fn history_in(rows: &[HistoryRow], filter: &str, total: usize, on_disk: bool, token: &str, zone: &str) -> String {
     let t = enc(token);
     let mut b = String::from("<h1>History</h1><div class=\"card\">");
     let _ = write!(
@@ -55,7 +60,7 @@ pub fn history(rows: &[HistoryRow], filter: &str, total: usize, on_disk: bool, t
     } else {
         "History is kept in memory only and is gone when you close the browser."
     };
-    let _ = write!(b, "<p>{kept} Days and times are UTC.</p>");
+    let _ = write!(b, "<p>{kept} {}</p>", esc(zone));
     let _ = write!(
         b,
         "<div class=\"choices\"><a class=\"choice\" href=\"invis://history/clear?range=hour&amp;t={t}\">Clear the last hour</a><a class=\"choice\" href=\"invis://history/clear?range=all&amp;t={t}\">Clear everything</a></div></div>"
@@ -94,16 +99,62 @@ pub fn history(rows: &[HistoryRow], filter: &str, total: usize, on_disk: bool, t
     document("History", "history", &b)
 }
 
-/// The bookmarks, in the user's order. `token`: as for `history`.
+/// The bookmarks, in the user's order, without folders. `token`: as for `history`.
 pub fn bookmarks(rows: &[BookmarkRow], token: &str) -> String {
+    bookmarks_grouped(rows, &[], token)
+}
+
+/// Folders with at most this many get "Move to" links on every bookmark; with more, a form
+/// that takes the folder's name.
+const MOVE_LINKS: usize = 8;
+
+/// The bookmarks grouped: `top` (the top level) first, then each folder (name, its bookmarks
+/// in order). Every action carries `token`: move, make / rename / delete a folder, rename,
+/// reorder within the group, remove.
+pub fn bookmarks_grouped(top: &[BookmarkRow], folders: &[(String, Vec<BookmarkRow>)], token: &str) -> String {
     let t = enc(token);
     let mut b = String::from("<h1>Bookmarks</h1>");
-    b.push_str("<p>Saved in the settings folder; they never leave this device. Press Ctrl+D or the star in the address bar to add or remove the page you are on. Folders are not done yet.</p>");
-    if rows.is_empty() {
+    b.push_str("<p>Saved in the settings folder; they never leave this device. Press Ctrl+D or the star in the address bar to add or remove the page you are on. Deleting a folder moves its bookmarks to the top level.</p>");
+    let _ = write!(
+        b,
+        "<div class=\"card\"><form action=\"invis://bookmarks/folder-new\" method=\"get\"><input type=\"hidden\" name=\"t\" value=\"{}\"><input class=\"form-input\" name=\"name\" placeholder=\"Folder name\"><button class=\"btn-primary-sm\" type=\"submit\">New folder</button></form></div>",
+        esc(token)
+    );
+    let names: Vec<&str> = folders.iter().map(|f| f.0.as_str()).collect();
+    if top.is_empty() && folders.iter().all(|f| f.1.is_empty()) {
         b.push_str("<div class=\"card\"><p>No bookmarks yet.</p></div>");
-        return document("Bookmarks", "bookmarks", &b);
     }
-    b.push_str("<div class=\"card\">");
+    if !top.is_empty() {
+        b.push_str("<div class=\"card\">");
+        if !folders.is_empty() {
+            b.push_str("<h2>Top level</h2>");
+        }
+        rows_html(&mut b, top, "", &names, token);
+        b.push_str("</div>");
+    }
+    for (name, rows) in folders {
+        let f = enc(name);
+        let _ = write!(
+            b,
+            "<div class=\"card\"><h2>{}</h2><form action=\"invis://bookmarks/folder-rename\" method=\"get\"><input type=\"hidden\" name=\"folder\" value=\"{}\"><input type=\"hidden\" name=\"t\" value=\"{}\"><input class=\"form-input\" name=\"name\" value=\"{}\"><button class=\"btn-primary-sm\" type=\"submit\">Rename folder</button></form>\
+<div class=\"choices\"><a class=\"choice\" href=\"invis://bookmarks/folder-delete?folder={f}&amp;t={t}\">Delete folder (its bookmarks move to the top level)</a></div>",
+            esc(name),
+            esc(name),
+            esc(token),
+            esc(name)
+        );
+        if rows.is_empty() {
+            b.push_str("<p>This folder is empty.</p>");
+        }
+        rows_html(&mut b, rows, name, &names, token);
+        b.push_str("</div>");
+    }
+    document("Bookmarks", "bookmarks", &b)
+}
+
+/// The rows of one group (`folder`: its name, "" for the top level).
+fn rows_html(b: &mut String, rows: &[BookmarkRow], folder: &str, folders: &[&str], token: &str) {
+    let t = enc(token);
     for (i, r) in rows.iter().enumerate() {
         let u = enc(&r.url);
         let mut moves = String::new();
@@ -113,10 +164,28 @@ pub fn bookmarks(rows: &[BookmarkRow], token: &str) -> String {
         if i + 1 < rows.len() {
             let _ = write!(moves, "<a class=\"choice\" href=\"invis://bookmarks/down?url={u}&amp;t={t}\">Down</a>");
         }
+        let mut move_to = String::new();
+        if !folders.is_empty() {
+            if folders.len() <= MOVE_LINKS {
+                move_to.push_str("<div class=\"choices\">");
+                for dest in std::iter::once("").chain(folders.iter().copied()).filter(|d| *d != folder) {
+                    let label = if dest.is_empty() { "Top level".to_string() } else { esc(dest) };
+                    let _ = write!(move_to, "<a class=\"choice\" href=\"invis://bookmarks/move?url={u}&amp;folder={}&amp;t={t}\">Move to {label}</a>", enc(dest));
+                }
+                move_to.push_str("</div>");
+            } else {
+                let _ = write!(
+                    move_to,
+                    "<form action=\"invis://bookmarks/move\" method=\"get\"><input type=\"hidden\" name=\"url\" value=\"{}\"><input type=\"hidden\" name=\"t\" value=\"{}\"><input class=\"form-input\" name=\"folder\" placeholder=\"Folder name (empty: top level)\"><button class=\"btn-primary-sm\" type=\"submit\">Move</button></form>",
+                    esc(&r.url),
+                    esc(token)
+                );
+            }
+        }
         let _ = write!(
             b,
             "<div class=\"row\"><div class=\"row-text\"><div class=\"row-label\">{}</div><div class=\"row-detail\">{}</div>\
-<form action=\"invis://bookmarks/rename\" method=\"get\"><input type=\"hidden\" name=\"url\" value=\"{}\"><input type=\"hidden\" name=\"t\" value=\"{}\"><input class=\"form-input\" name=\"title\" value=\"{}\"><button class=\"btn-primary-sm\" type=\"submit\">Rename</button></form></div>\
+<form action=\"invis://bookmarks/rename\" method=\"get\"><input type=\"hidden\" name=\"url\" value=\"{}\"><input type=\"hidden\" name=\"t\" value=\"{}\"><input class=\"form-input\" name=\"title\" value=\"{}\"><button class=\"btn-primary-sm\" type=\"submit\">Rename</button></form>{move_to}</div>\
 <div class=\"choices\">{moves}<a class=\"choice\" href=\"invis://bookmarks/remove?url={u}&amp;t={t}\">Remove</a></div></div>",
             titled_link(&r.url, &r.title),
             esc(&r.url),
@@ -125,6 +194,4 @@ pub fn bookmarks(rows: &[BookmarkRow], token: &str) -> String {
             esc(&r.title)
         );
     }
-    b.push_str("</div>");
-    document("Bookmarks", "bookmarks", &b)
 }
