@@ -295,6 +295,10 @@ pub(super) fn canvas_pixels(cx: &Cx, node: NodeId) -> Option<(u32, u32, Vec<u8>,
     super::canvas_reclaim::touch(&mut st, node);
     let dev = st.page.gl_device.clone();
     let Some(slot) = st.page.canvases.get_mut(&node) else {
+        // a reclaimed context's last bitmap (`canvas_reclaim.rs`)
+        if let Some((w, h, px)) = super::canvas_reclaim::kept_pixels(&st, node) {
+            return Some((w, h, px, true));
+        }
         let (w, h) = st.page.canvas_attr_size(node);
         if px_bytes(w, h) > MAX_BLANK_BYTES {
             return None;
@@ -1151,7 +1155,10 @@ fn n_canvas_extension(rt: &mut Runtime, cx: &Cx, args: &[Value]) -> NRes {
 /// `canvasResized(canvas)`: its `width` or `height` was assigned.
 fn n_canvas_resized(rt: &mut Runtime, cx: &Cx, args: &[Value]) -> NRes {
     let canvas = node(rt, cx, arg(args, 0))?;
-    cx.st.borrow_mut().page.canvas_resized(canvas);
+    let mut st = cx.st.borrow_mut();
+    // a resize starts the canvas over: no kept bitmap of a reclaimed context survives it
+    super::canvas_reclaim::resized(&mut st, canvas);
+    st.page.canvas_resized(canvas);
     Ok(Value::Undefined)
 }
 

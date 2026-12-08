@@ -17,6 +17,8 @@ struct Structure {
     cells: Vec<Cell>,
     ncols: usize,
     captions: Vec<BoxId>,
+    /// Width declared for each column by `col` / `colgroup` (`Auto`: none).
+    col_specs: Vec<Size>,
 }
 
 fn structure(l: &Layout, id: BoxId) -> Structure {
@@ -80,7 +82,10 @@ fn structure(l: &Layout, id: BoxId) -> Structure {
             }
         }
     }
-    Structure { rows, cells, ncols, captions }
+    // declared columns exist even where no cell reaches them
+    let col_specs = super::table_cols::column_specs(l, id);
+    let ncols = ncols.max(col_specs.len());
+    Structure { rows, cells, ncols, captions, col_specs }
 }
 
 struct Columns {
@@ -130,6 +135,11 @@ fn is_fixed(st: &ComputedStyle) -> bool {
 fn fixed_widths(l: &Layout, s: &Structure, gap: f32, target: f32) -> Vec<f32> {
     let n = s.ncols;
     let mut set: Vec<Option<f32>> = vec![None; n];
+    // a column element's width comes before any cell's
+    for (k, w) in s.col_specs.iter().enumerate().take(n) {
+        set[k] = w.resolve(target).map(|v| v.max(0.0));
+    }
+    let from_col: Vec<bool> = set.iter().map(|w| w.is_some()).collect();
     for c in s.cells.iter().filter(|c| c.row == 0) {
         let cst = l.styles.style(l.bx(c.id).style);
         let Some(v) = cst.width.resolve(target) else { continue };
@@ -143,10 +153,18 @@ fn fixed_widths(l: &Layout, s: &Structure, gap: f32, target: f32) -> Vec<f32> {
         if end <= c.col {
             continue;
         }
+        // the columns without a width of their own share what the cell's width leaves over
         let span = (end - c.col) as f32;
-        let each = ((v + extra).max(0.0) - gap * (span - 1.0)).max(0.0) / span;
-        for w in &mut set[c.col..end] {
-            *w = Some(each);
+        let taken: f32 = (c.col..end).filter(|&k| from_col[k]).map(|k| set[k].unwrap_or(0.0)).sum();
+        let free_cols = (c.col..end).filter(|&k| !from_col[k]).count();
+        if free_cols == 0 {
+            continue;
+        }
+        let each = ((v + extra).max(0.0) - gap * (span - 1.0) - taken).max(0.0) / free_cols as f32;
+        for k in c.col..end {
+            if !from_col[k] {
+                set[k] = Some(each);
+            }
         }
     }
     let given: f32 = set.iter().flatten().sum();
@@ -174,6 +192,8 @@ fn columns(l: &mut Layout, id: BoxId, s: &Structure) -> Columns {
     let mut max = vec![0.0f32; n];
     let mut pct = vec![0.0f32; n];
     let mut measured: Vec<(f32, f32)> = Vec::with_capacity(s.cells.len());
+    // columns with a one-column cell that has a width
+    let mut cell_w = vec![false; n];
     for c in &s.cells {
         let cst = l.st(c.id);
         let ce = l.edges(&cst, 0.0);
@@ -200,10 +220,23 @@ fn columns(l: &mut Layout, id: BoxId, s: &Structure) -> Columns {
             mx = mx.min(w.max(mn));
         }
         if c.colspan == 1 {
+            cell_w[c.col] |= matches!(cst.width, Size::Px(_) | Size::Pct(_));
             min[c.col] = min[c.col].max(mn);
             max[c.col] = max[c.col].max(mx);
         }
         measured.push((mn, mx));
+    }
+    // a column element's width is the column's preferred width (never below its content
+    // minimum); a cell of one column with a width of its own: the larger of the two wins.
+    // (a spanning cell's width never cancels it: that cell shares its width over its columns
+    // in the pass below)
+    for (k, w) in s.col_specs.iter().enumerate().take(n) {
+        match w {
+            Size::Px(v) if cell_w[k] => max[k] = max[k].max(*v),
+            Size::Px(v) => max[k] = v.max(min[k]),
+            Size::Pct(p) => pct[k] = pct[k].max(*p),
+            _ => {}
+        }
     }
     // spanning cells: widen the spanned columns if they are too narrow together
     for (c, &(mn, mx)) in s.cells.iter().zip(&measured) {

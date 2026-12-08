@@ -831,6 +831,30 @@ fn escape(s: &str) -> String {
     out
 }
 
+/// Can the decoder make anything of these bytes (its header probe accepts them, or they are
+/// SVG)? Cheap: nothing is decoded.
+#[cfg(feature = "images")]
+fn image_is_readable(body: &[u8], mime: &str) -> bool {
+    mime == "image/svg+xml" || body.iter().take(256).collect::<Vec<_>>().windows(4).any(|w| w == [&b'<', &b's', &b'v', &b'g']) || invisium_gfx::images::probe(body).is_some()
+}
+
+#[cfg(not(feature = "images"))]
+fn image_is_readable(_body: &[u8], _mime: &str) -> bool {
+    true
+}
+
+/// A document that is one picture which cannot be shown: the small broken-picture mark with
+/// a line of text, and the title says so (otherwise the tab is an empty dark page).
+fn broken_image_document(url: &str) -> String {
+    let shown: String = url.chars().take(160).collect();
+    let more = if url.chars().count() > 160 { "..." } else { "" };
+    let shown = format!("{}{}", escape(&shown), more);
+    format!(
+        "<!doctype html><title>Image can't be shown: {0}</title><body style=\"margin:24px;background:#0a0f1a;color:#d1d5db;font:14px sans-serif\">         <span style=\"display:inline-block;width:14px;height:18px;border:2px solid #9ca3af;border-radius:2px;vertical-align:middle;margin-right:8px\"></span>         <span style=\"vertical-align:middle\">The image can't be shown: the file is damaged or not a picture this browser can read.</span>         <p style=\"color:#9ca3af;word-break:break-all\">{0}</p></body>",
+        shown
+    )
+}
+
 /// The document to show for a successful response.
 pub fn document_html(resp: &Response) -> String {
     let mime = resp.mime.as_str();
@@ -842,6 +866,9 @@ pub fn document_html(resp: &Response) -> String {
         return decode_text(&resp.body, resp.charset.as_deref());
     }
     if mime.starts_with("image/") {
+        if !image_is_readable(&resp.body, mime) {
+            return broken_image_document(resp.url.as_str());
+        }
         return format!(
             "<!doctype html><title>{0}</title><body style=\"margin:0;background:#0a0f1a;text-align:center\"><img src=\"{0}\" style=\"max-width:100%\"></body>",
             escape(resp.url.as_str())
@@ -976,6 +1003,55 @@ pub(crate) fn test_downloads() -> PathBuf {
 #[cfg(test)]
 #[path = "loader_img_tests.rs"]
 mod img_net_tests;
+
+#[cfg(test)]
+mod image_document_tests {
+    use super::*;
+
+    fn resp(body: Vec<u8>, mime: &str, url: &str) -> Response {
+        Response {
+            url: invisium_net::Url::parse(url).expect("url"),
+            status: 200,
+            headers: invisium_net::Headers::new(),
+            body,
+            mime: mime.into(),
+            charset: None,
+            from_cache: false,
+            redirects: 0,
+            via: invisium_net::Route::Direct,
+            served_local: false,
+        }
+    }
+
+    #[test]
+    fn a_picture_that_is_no_picture_says_so_in_title_and_page() {
+        let html = document_html(&resp(vec![0, 0, 0], "image/png", "data:image/png;base64,AAAA"));
+        assert!(html.contains("<title>Image can't be shown: data:image/png;base64,AAAA</title>"), "{html}");
+        assert!(html.contains("The image can't be shown"), "{html}");
+        assert!(!html.contains("<img"), "{html}");
+        // a long address is cut
+        let long = format!("data:image/png;base64,{}", "A".repeat(400));
+        let html = document_html(&resp(Vec::new(), "image/gif", &long));
+        assert!(html.len() < 1500 && html.contains("..."), "{}", html.len());
+        // nothing in an address is markup
+        let html = document_html(&resp(Vec::new(), "image/png", "data:image/png,<b>\"&x"));
+        assert!(!html.contains("<b>") && html.contains("&lt;b&gt;") && html.contains("&quot;") && html.contains("&amp;x"), "{html}");
+    }
+
+    #[cfg(feature = "images")]
+    #[test]
+    fn a_readable_picture_and_an_svg_stay_pictures() {
+        // a 1x1 PNG
+        let png: &[u8] = &[
+            0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0, 0, 0, 0x0d, 0x49, 0x48, 0x44, 0x52, 0, 0, 0, 1, 0, 0, 0, 1, 8, 6, 0, 0, 0, 0x1f, 0x15, 0xc4, 0x89, 0, 0, 0, 0x0d, 0x49, 0x44,
+            0x41, 0x54, 0x78, 0x9c, 0x63, 0xf8, 0xff, 0xff, 0x3f, 0, 5, 0xfe, 2, 0xfe, 0xa7, 0x35, 0x81, 0x84, 0, 0, 0, 0, 0x49, 0x45, 0x4e, 0x44, 0xae, 0x42, 0x60, 0x82,
+        ];
+        let html = document_html(&resp(png.to_vec(), "image/png", "https://example.test/a.png"));
+        assert!(html.contains("<img src="), "{html}");
+        let html = document_html(&resp(b"<svg xmlns='http://www.w3.org/2000/svg'/>".to_vec(), "image/svg+xml", "https://example.test/a.svg"));
+        assert!(html.contains("<img src="), "{html}");
+    }
+}
 
 #[cfg(test)]
 mod download_tests {

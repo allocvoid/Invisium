@@ -13,6 +13,7 @@ mod overflow;
 pub mod reuse;
 pub(crate) mod reuse_check;
 mod table;
+mod table_cols;
 #[cfg(test)]
 mod tests;
 #[cfg(test)]

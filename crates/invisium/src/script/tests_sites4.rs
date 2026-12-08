@@ -59,7 +59,7 @@ fn a_scratch_canvas_in_use_survives_and_a_reclaimed_one_comes_back() {
         }}
         var m = scratch.getTransform();
         console.log('scratch ' + m.a + ' ' + px(scratch));
-        // the idle canvas was reclaimed: its context works again, on a blank bitmap
+        // the idle canvas was reclaimed: its context works again, from the bitmap it had
         console.log('idle ' + px(idle));
         idle.fillStyle = '#0000ff';
         var fresh = idle.createLinearGradient(0, 0, 10, 0);
@@ -74,7 +74,7 @@ fn a_scratch_canvas_in_use_survives_and_a_reclaimed_one_comes_back() {
     ));
     t.step(1.0);
     ok(&t);
-    assert_eq!(t.logs(), vec!["scratch 1 255,0,0,255", "idle 0,0,0,0", "again 0,0,255,255 1"]);
+    assert_eq!(t.logs(), vec!["scratch 1 255,0,0,255", "idle 0,255,0,255", "again 0,0,255,255 1"]);
 }
 
 #[test]
@@ -161,4 +161,94 @@ fn compression_streams_and_digests() {
     }
     ok(&t);
     assert_eq!(t.logs(), vec!["deflate-raw true", "deflate true", "gzip true", "ba7816bf8f01cfea da39a3ee", "brotli TypeError", "md5 NotSupportedError", "bad TypeError"]);
+}
+
+#[test]
+fn a_reclaimed_canvas_keeps_its_picture_for_readers_and_the_element() {
+    // a detached canvas drawn on, its picture uploaded for the element, then reclaimed
+    let mut t = T::new(
+        r#"<body><script>
+        var c = document.createElement('canvas'); c.width = 7; c.height = 5;
+        var g = c.getContext('2d'); g.fillStyle = '#336699'; g.fillRect(0, 0, 7, 5);
+        var before = c.toDataURL();
+        </script>"#,
+    );
+    t.step(1.0);
+    ok(&t);
+    let ups = t.p.take_canvas_uploads();
+    let node = ups.iter().find(|u| (u.1, u.2) == (7, 5)).expect("uploaded").0;
+    t.p.set_node_image(node, crate::paint::PaintImage { id: 4242, width: 7.0, height: 5.0 });
+    t.p.eval(&format!(
+        r#"for (var i = 0; i < {n}; i++) {{ document.createElement('canvas').getContext('2d').fillRect(0, 0, 1, 1); }}
+        var hits = 0;
+        console.log('same ' + (c.toDataURL() === before));
+        var d = document.createElement('canvas'); d.width = 7; d.height = 5;
+        var h = d.getContext('2d'); h.drawImage(c, 0, 0);
+        var p = h.getImageData(3, 2, 1, 1).data;
+        console.log('drawn ' + p[0] + ',' + p[1] + ',' + p[2] + ',' + p[3]);"#,
+        n = MAX_CANVASES + 20
+    ));
+    t.step(2.0);
+    ok(&t);
+    assert_eq!(t.logs(), vec!["same true", "drawn 51,102,153,255"]);
+    // the element still has the picture it showed
+    assert!(t.p.images.contains_key(&node));
+}
+
+#[test]
+fn kept_bitmaps_are_bounded_and_the_oldest_go_first() {
+    // 20 canvases of 4 MB each are more than the page may keep: the first ones show nothing
+    let mut t = T::new(
+        r#"<body><script>
+        var all = [];
+        for (var i = 0; i < 20; i++) {
+          var c = document.createElement('canvas'); c.width = 1024; c.height = 1024;
+          var g = c.getContext('2d'); g.fillStyle = '#ff0000'; g.fillRect(0, 0, 1024, 1024);
+          all.push(c);
+        }
+        </script>"#,
+    );
+    t.step(1.0);
+    ok(&t);
+    // reclaim all of them by making more contexts than the cap allows
+    t.p.eval(&format!(
+        r#"for (var i = 0; i < {n}; i++) {{ document.createElement('canvas').getContext('2d').fillRect(0, 0, 1, 1); }}
+        var alive = 0, first = null, last = null;
+        function px(c) {{ var g = document.createElement('canvas'); g.width = 1; g.height = 1; var x = g.getContext('2d'); x.drawImage(c, 0, 0); return x.getImageData(0, 0, 1, 1).data[0]; }}
+        console.log('first ' + px(all[0]) + ' last ' + px(all[19]));"#,
+        n = MAX_CANVASES + 40
+    ));
+    t.step(2.0);
+    ok(&t);
+    assert_eq!(t.logs(), vec!["first 0 last 255"]);
+}
+
+#[test]
+fn resizing_a_reclaimed_canvas_clears_it_whatever_the_new_size() {
+    let mut t = T::new(
+        r#"<body><script>
+        var c = document.createElement('canvas'); c.width = 7; c.height = 5;
+        var g = c.getContext('2d'); g.fillStyle = '#336699'; g.fillRect(0, 0, 7, 5);
+        var before = c.toDataURL();
+        </script>"#,
+    );
+    t.step(1.0);
+    ok(&t);
+    t.p.eval(&format!(
+        r#"for (var i = 0; i < {n}; i++) {{ document.createElement('canvas').getContext('2d').fillRect(0, 0, 1, 1); }}
+        c.width = c.width;
+        console.log('cleared ' + (c.toDataURL() !== before));
+        console.log('alpha ' + c.getContext('2d').getImageData(3, 2, 1, 1).data[3]);
+        // and through a size that comes back
+        var d = document.createElement('canvas'); d.width = 7; d.height = 5;
+        d.getContext('2d').fillRect(0, 0, 7, 5);
+        var keep = d.toDataURL();
+        for (var i = 0; i < {n}; i++) {{ document.createElement('canvas').getContext('2d').fillRect(0, 0, 1, 1); }}
+        d.width = 8; d.width = 7;
+        console.log('again ' + (d.toDataURL() !== keep));"#,
+        n = MAX_CANVASES + 20
+    ));
+    t.step(2.0);
+    ok(&t);
+    assert_eq!(t.logs(), vec!["cleared true", "alpha 0", "again true"]);
 }

@@ -93,6 +93,10 @@ pub(crate) struct LazyState {
     /// Entries examined, and index rebuilds, since the page was made (tests, diagnostics).
     pub(crate) checks: u64,
     pub(crate) rebuilds: u64,
+    /// In a frame: the part of its viewport the parent shows (and nears), in viewport
+    /// coordinates (`lazy_frame_view`). `None`: not a frame, or not known yet (all of it);
+    /// `Some(None)`: none of it is near the parent's viewport.
+    outer: Option<Option<[f32; 4]>>,
 }
 
 impl LazyState {
@@ -180,7 +184,36 @@ impl Page {
     pub(crate) fn lazy_attr_changed(&mut self, n: NodeId) {
         if self.lazy.waiting.contains_key(&n) && !self.wants_lazy(n) {
             self.lazy_release(n);
+        } else if !self.lazy.waiting.contains_key(&n) && self.wants_lazy(n) {
+            self.lazy_take_back(n);
         }
+    }
+
+    /// `loading=lazy` was set after `src` in the same task: the request that `src` queued has
+    /// not left the page yet (the embedder takes requests between tasks), so it is taken back
+    /// and the load waits like one that was lazy from the start. Nothing is taken back that
+    /// another element also asked for, or that was already sent.
+    fn lazy_take_back(&mut self, n: NodeId) {
+        if self.doc.tag(n) != a::IMG || !self.cfg.load_images {
+            return;
+        }
+        let Some(url) = self.img.loads.get(&n).filter(|l| l.state == super::images::PENDING && !l.url.is_empty()).map(|l| l.url.clone()) else { return };
+        // only the request this element's own load made, and nobody else wants the address
+        let mine = self.img.asked_by.get(&url) == Some(&n);
+        let shared = self.image_nodes.get(&url).is_some_and(|v| v.iter().any(|m| *m != n));
+        let queued = self.requests.iter().any(|r| r.kind == super::ResKind::Image && r.url == url);
+        if !mine || shared || !queued {
+            return;
+        }
+        self.requests.retain(|r| !(r.kind == super::ResKind::Image && r.url == url));
+        self.requested_images.remove(&url);
+        self.img.reqs.retain(|_, u| *u != url);
+        self.img.asked_by.remove(&url);
+        if let Some(v) = self.image_nodes.get_mut(&url) {
+            v.retain(|m| *m != n);
+        }
+        self.img.cors_urls.remove(&url);
+        self.lazy_hold(n, &url, false);
     }
 
     /// (images loaded, image loads still waiting) of this document.
@@ -193,6 +226,22 @@ impl Page {
     /// Look at the waiting elements if anything moved since the last look (called by `update`
     /// once styles and layout are up to date; bounded per call, see the module notes).
     pub(crate) fn lazy_check(&mut self) {
+        self.lazy_check_own();
+        // the frames' pictures are judged against what this document shows of them
+        if !self.frames.is_empty() {
+            let nodes: Vec<NodeId> = self.frames.keys().copied().collect();
+            for n in nodes {
+                self.lazy_frame_view(n);
+                if let Some(f) = self.frames.get_mut(&n) {
+                    if f.page.lazy.moved {
+                        f.page.lazy_check();
+                    }
+                }
+            }
+        }
+    }
+
+    fn lazy_check_own(&mut self) {
         if self.lazy.waiting.is_empty() {
             self.lazy.rebuild = false;
             self.lazy.moved = false;
@@ -246,6 +295,57 @@ impl Page {
     /// The margin around the visible parts, in pixels.
     fn lazy_margin(&self) -> f32 {
         LAZY_MARGIN * self.viewport.1.max(0.0)
+    }
+
+    /// The visible part of this document in document coordinates: its viewport, and for a
+    /// frame only what the parent shows of it. `None`: nothing of it is near.
+    fn lazy_port(&self) -> Option<[f32; 4]> {
+        let (sx, sy) = self.scroll;
+        match self.lazy.outer {
+            None => Some([sx, sy, self.viewport.0, self.viewport.1]),
+            Some(None) => None,
+            Some(Some(r)) => Some([sx + r[0], sy + r[1], r[2], r[3]]),
+        }
+    }
+
+    /// Tell frame `n` which part of its viewport this document shows (its viewport and margin,
+    /// as far as the frame's box reaches into it; a box inside a scroll container of this
+    /// document counts as if the container did not clip it). Called before the frame updates.
+    pub(crate) fn lazy_frame_view(&mut self, n: NodeId) {
+        // where the frame's box is in this document's coordinates as the element checks see it
+        // (fixed boxes, scrolling ancestors, transforms), not where plain layout put it
+        let placed = self.frame_rect(n).map(|mut fr| {
+            let b = self.tree.box_for_node(n);
+            if b != NO_BOX {
+                let (x, y, w, h) = self.layout_rect(b);
+                let r = self.rect_to_doc(self.rect_space(b), x, y, w, h);
+                if r[0].is_finite() && r[1].is_finite() {
+                    fr.x += r[0] - x;
+                    fr.y += r[1] - y;
+                }
+            }
+            fr
+        });
+        let outer = match (placed, self.lazy_port()) {
+            (Some(fr), Some(p)) => {
+                let g = grow(p, self.lazy_margin());
+                let (x0, y0) = (fr.x.max(g[0]), fr.y.max(g[1]));
+                let (x1, y1) = ((fr.x + fr.w).min(g[0] + g[2]), (fr.y + fr.h).min(g[1] + g[3]));
+                if x1 >= x0 && y1 >= y0 {
+                    Some(Some([x0 - fr.x, y0 - fr.y, x1 - x0, y1 - y0]))
+                } else {
+                    Some(None)
+                }
+            }
+            (Some(_), None) => Some(None),
+            (None, _) => None,
+        };
+        if let Some(f) = self.frames.get_mut(&n) {
+            if f.page.lazy.outer != outer {
+                f.page.lazy.outer = outer;
+                f.page.lazy.moved = true;
+            }
+        }
     }
 
     /// Find each waiting element's box and sort it into the index or the others.
@@ -311,9 +411,11 @@ impl Page {
     /// The part of the index the viewport and its margins cover.
     fn lazy_scan_index(&mut self, near: &mut Vec<NodeId>) {
         let m = self.lazy_margin();
-        let (sx, sy) = self.scroll;
-        let (vw, vh) = self.viewport;
-        let (top, bottom, left, right) = (sy - m, sy + vh + m, sx - m, sx + vw + m);
+        let Some(port) = self.lazy_port() else {
+            self.lazy.doc_left = false;
+            return;
+        };
+        let (top, bottom, left, right) = (port[1] - m, port[1] + port[3] + m, port[0] - m, port[0] + port[2] + m);
         let from = ((top - self.lazy.tallest).floor().max(i64::MIN as f32) as i64, 0 as NodeId);
         let mut seen = 0usize;
         let mut done = true;
@@ -381,9 +483,8 @@ impl Page {
         let m = self.lazy_margin();
         let (x, y, w, h) = self.layout_rect(b);
         let r = self.rect_to_doc(self.rect_space(b), x, y, w, h);
-        let (sx, sy) = self.scroll;
-        let (vw, vh) = self.viewport;
-        if !touch(r, grow([sx, sy, vw, vh], m)) {
+        let Some(port) = self.lazy_port() else { return false };
+        if !touch(r, grow(port, m)) {
             return false;
         }
         let mut c = self.scroll_parent(b);

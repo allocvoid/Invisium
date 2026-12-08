@@ -188,6 +188,16 @@ impl Canvas2d {
         out.clear();
         out.extend_from_slice(&self.bmp.px);
     }
+    /// Replace the bitmap with `px` (straight-alpha RGBA8, top row first) when it is exactly
+    /// the canvas's size; the state is untouched. False (nothing changed) on a mismatch.
+    pub fn write_rgba(&mut self, width: u32, height: u32, px: &[u8]) -> bool {
+        if (width, height) != self.size || px.len() != self.bmp.px.len() {
+            return false;
+        }
+        self.bmp.px.copy_from_slice(px);
+        self.dirty = true;
+        true
+    }
     /// True if the bitmap changed since the last call of this method.
     pub fn take_dirty(&mut self) -> bool {
         std::mem::replace(&mut self.dirty, false)

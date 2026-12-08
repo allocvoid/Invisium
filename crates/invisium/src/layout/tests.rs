@@ -375,3 +375,7 @@ fn transforms_resolve_to_a_matrix_about_the_origin() {
     let bx = &d.tree.boxes[d.tree.box_for_node(d.doc.element_by_id("a")) as usize];
     assert!(bx.flags & F_POSITIONED != 0);
 }
+
+#[cfg(test)]
+#[path = "tests_cols.rs"]
+mod cols;

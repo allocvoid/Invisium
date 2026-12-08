@@ -69,6 +69,10 @@ impl Page {
     pub(crate) fn canvas_resized(&mut self, node: NodeId) {
         let size = self.canvas_attr_size(node);
         let Some(slot) = self.canvases.get_mut(&node) else {
+            // a reclaimed canvas's kept picture is of the old size: it shows nothing now
+            if self.images.remove(&node).is_some() {
+                self.dirty_paint = true;
+            }
             self.dirty_layout = true;
             return;
         };

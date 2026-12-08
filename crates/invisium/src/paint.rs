@@ -26,12 +26,18 @@ mod tests2;
 #[path = "paint_tests3.rs"]
 mod tests3;
 
+#[cfg(test)]
+#[path = "paint_ellipsis_tests.rs"]
+mod ellipsis_tests;
+
 #[path = "paint_hit.rs"]
 mod hit;
 #[path = "paint_order.rs"]
 mod order;
 #[path = "paint_select.rs"]
 mod select;
+#[path = "paint_ellipsis.rs"]
+mod ellipsis;
 #[cfg(test)]
 pub(crate) use select::find_work_done;
 #[path = "paint_scroll.rs"]
@@ -298,8 +304,13 @@ impl<'a> Painter<'a> {
     fn fragments(&mut self, id: BoxId, x: f32, y: f32, alpha: f32) {
         let tree = self.tree;
         let b = &tree.boxes[id as usize];
+        let ell_limit = self.ellipsis_limit(id, x);
+        let ell_plan = match ell_limit {
+            Some(limit) => self.ellipsis_plan(id, x, limit),
+            None => Default::default(),
+        };
         for fi in b.r0 as usize..b.r1 as usize {
-            let f = tree.fragments[fi];
+            let mut f = tree.fragments[fi];
             let fb = &tree.boxes[f.box_id as usize];
             if f.kind != FragKind::Atomic {
                 self.slot(INLINE);
@@ -321,6 +332,20 @@ impl<'a> Painter<'a> {
                         continue;
                     }
                     let color = rgba(st.text_fill.unwrap_or(st.color), alpha);
+                    let mut cut = false;
+                    match ell_plan.get(&fi) {
+                        Some(ellipsis::Plan::Hide) => continue,
+                        Some(ellipsis::Plan::Dots) => {
+                            self.text("\u{2026}", st, x + f.x, y + f.baseline, color);
+                            continue;
+                        }
+                        Some(ellipsis::Plan::Cut { g1, w }) => {
+                            f.g1 = *g1;
+                            f.w = *w;
+                            cut = true;
+                        }
+                        None => {}
+                    }
                     if color.a != 255 {
                         if let Some(layers) = st.text_bg.clone() {
                             // The gradient spans the block when the block is inside the clipped
@@ -337,6 +362,9 @@ impl<'a> Painter<'a> {
                     self.find_text(f.box_id, &f, x, y);
                     self.sel_text(f.box_id, &f, x, y);
                     self.list.glyphs(x + f.x, y + f.baseline, f.w, st.font_size, color, (f.g0, f.g1));
+                    if cut {
+                        f.w += self.text("\u{2026}", st, x + f.x + f.w, y + f.baseline, color);
+                    }
                     if st.text_decoration != 0 {
                         let t = (st.font_size / 14.0).round().max(1.0);
                         let fx = x + f.x;
@@ -353,6 +381,16 @@ impl<'a> Painter<'a> {
                     }
                 }
                 FragKind::Atomic => {
+                    match ell_plan.get(&fi) {
+                        Some(ellipsis::Plan::Hide) => continue,
+                        Some(ellipsis::Plan::Dots) => {
+                            let st = self.styles.style(b.style);
+                            let color = rgba(st.color, alpha);
+                            self.text("\u{2026}", st, x + f.x, y + f.baseline, color);
+                            continue;
+                        }
+                        _ => {}
+                    }
                     let (dx, dy) = self.inline_offset(f.box_id, id);
                     self.paint_child(f.box_id, x + dx, y + dy, alpha);
                     self.sel_tint(f.box_id, x + dx, y + dy);

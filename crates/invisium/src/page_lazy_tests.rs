@@ -453,3 +453,96 @@ fn a_hundred_thousand_waiting_images_and_an_animation_stay_within_the_budget() {
     assert!(l.nums("w").len() >= 151);
     l.once();
 }
+
+#[test]
+fn loading_lazy_set_after_src_in_the_same_task_still_waits() {
+    let mut l = L::new("<body style='margin:0'><div style='height:5000px'></div><div id=h></div></body>", true);
+    // `src` first, `loading` right after (the standard looks at `loading` when the task ends)
+    l.eval(
+        "var i = document.createElement('img'); i.width = 10; i.height = 10; i.style.display = 'block';\
+         document.getElementById('h').appendChild(i); i.src = '/late0.png'; i.loading = 'lazy';\
+         var j = new Image(); j.src = '/late1.png'; j.loading = 'lazy'; document.getElementById('h').appendChild(j);",
+    );
+    assert_eq!(l.nums("late"), Vec::<usize>::new(), "{:?}", l.asked);
+    l.p.scroll_to(0.0, 4000.0);
+    l.step(2.0);
+    assert_eq!(l.nums("late"), vec![0, 1]);
+    l.once();
+    // an eager image whose `src` was set a task earlier is not taken back
+    l.eval("var k = new Image(); k.src = '/early.png';");
+    l.eval("k.loading = 'lazy';");
+    // (its request was sent a task earlier: it stays, once)
+    assert_eq!(l.asked.get("https://example.test/early.png"), Some(&1), "{:?}", l.asked);
+}
+
+/// Requests the frames' pages (not the parent's) asked for, by path.
+fn frame_asks(l: &mut L) -> Vec<String> {
+    let mut v = Vec::new();
+    l.p.for_each_page(&mut |pg| {
+        if pg.is_frame() {
+            v.extend(pg.take_requests().into_iter().filter(|r| r.kind == ResKind::Image).map(|r| r.url));
+        }
+    });
+    v.sort();
+    v
+}
+
+#[test]
+fn a_lazy_picture_in_a_frame_waits_for_the_frame_to_come_near() {
+    let mut l = L::new(
+        "<body style='margin:0'><div style='height:5000px'></div><iframe id=f width=300 height=200></iframe></body>",
+        true,
+    );
+    let f = l.p.document().element_by_id("f");
+    // the frame's own picture is at the top of its document: inside its own viewport, but the
+    // frame is far below the parent's viewport
+    l.p.frame_loaded(f, "https://example.test/f.html", "<body style='margin:0'><img loading=lazy src='/in.png' width=10 height=10></body>", false);
+    l.step(1.0);
+    l.step(2.0);
+    assert_eq!(frame_asks(&mut l), Vec::<String>::new());
+    // the parent scrolls the frame near: the picture is asked for
+    l.p.scroll_to(0.0, 4000.0);
+    l.step(3.0);
+    l.step(4.0);
+    assert_eq!(frame_asks(&mut l), vec!["https://example.test/in.png".to_string()]);
+}
+
+#[test]
+fn a_lazy_picture_in_a_frame_is_judged_through_the_parents_view() {
+    // the frame starts 100 px inside the parent's near zone (600 + 1.5 * 600 = 1500): of its
+    // own 200 px viewport only the top 100 are near, and its own margin (300) adds to that
+    let mut l = L::new("<body style='margin:0'><div style='height:1400px'></div><iframe id=f style='display:block' width=300 height=200></iframe></body>", true);
+    let f = l.p.document().element_by_id("f");
+    l.p.frame_loaded(
+        f,
+        "https://example.test/f.html",
+        "<body style='margin:0'><img loading=lazy src='/a.png' width=10 height=10 style='display:block'><div style='height:440px'></div>         <img loading=lazy src='/b.png' width=10 height=10 style='display:block'></body>",
+        false,
+    );
+    for t in 1..4 {
+        l.step(t as f64);
+    }
+    // (b is at 450: inside the frame's own viewport plus margin, outside what the parent shows)
+    assert_eq!(frame_asks(&mut l), vec!["https://example.test/a.png".to_string()]);
+}
+
+#[test]
+fn a_fixed_frame_on_a_scrolled_page_loads_its_near_picture() {
+    let mut l = L::new("<body style='margin:0'><div style='height:5000px'></div><iframe id=f style='position:fixed;top:0;left:0' width=300 height=200></iframe></body>", true);
+    let f = l.p.document().element_by_id("f");
+    l.p.frame_loaded(f, "https://example.test/f.html", "<body style='margin:0'><img loading=lazy src='/fx.png' width=10 height=10></body>", false);
+    l.p.scroll_to(0.0, 4000.0);
+    for t in 1..4 {
+        l.step(t as f64);
+    }
+    assert_eq!(frame_asks(&mut l), vec!["https://example.test/fx.png".to_string()]);
+}
+
+#[test]
+fn taking_a_lazy_load_back_leaves_a_request_nobody_asked_it_for() {
+    let mut l = L::new("<body style='margin:0'><div style='height:5000px'></div><div id=h></div></body>", true);
+    // a request for the address that no element made (a background, a preload) is queued
+    l.p.request_image("https://example.test/shared0.png".to_string(), crate::dom::NO_NODE);
+    l.eval("var i = new Image(); i.src = '/shared0.png'; i.loading = 'lazy'; document.getElementById('h').appendChild(i);");
+    assert_eq!(l.asked.get("https://example.test/shared0.png"), Some(&1), "{:?}", l.asked);
+}

@@ -85,6 +85,9 @@ pub(crate) struct ImgState {
     next_bitmap: u32,
     bitmap_bytes: usize,
     tab_bitmaps: crate::worker::BitmapShare,
+    /// The element whose load made the request for an address (no one else's: not a CSS
+    /// background, not a second element); a lazy element may take its own request back.
+    pub(crate) asked_by: HashMap<String, NodeId>,
 }
 
 /// Pixels the `ImageBitmap`s of one tab may hold together, and how many it may have.
@@ -227,7 +230,11 @@ impl Page {
             self.img.cors_urls.insert(url.clone());
             self.requested_images.remove(&url);
         }
+        let first = !self.requested_images.contains(&url);
         self.request_image(url.clone(), n);
+        if first && self.requested_images.contains(&url) {
+            self.img.asked_by.insert(url.clone(), n);
+        }
         if fresh {
             if let (Some(mode), Some(r)) = (cors, self.requests.iter_mut().rev().find(|r| r.url == url && r.kind == ResKind::Image)) {
                 r.cors = Some(mode);
