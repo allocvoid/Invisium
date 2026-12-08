@@ -1,6 +1,7 @@
 //! Translation of each instruction into `Op`s, tracking the static stack height.
 
 use crate::code::{Fix, Op, Target, Translator, R};
+use crate::fused;
 use crate::ops;
 use crate::reader::Reader;
 use crate::types::{read_reftype, read_valtype, ValType};
@@ -147,6 +148,10 @@ impl Translator<'_> {
                     0x21 => self.pop(w),
                     _ => {}
                 }
+                if op != 0x20 && !wide {
+                    self.emit_set(x, op == 0x22);
+                    return Ok(());
+                }
                 self.emit(match (op, wide) {
                     (0x20, false) => Op::LocalGet(x),
                     (0x21, false) => Op::LocalSet(x),
@@ -228,17 +233,10 @@ impl Translator<'_> {
                 let (inputs, _) = ops::numeric(op).ok_or("unknown numeric opcode")?;
                 self.pop(inputs.len() as u32);
                 self.push(1);
-                if !(0xBC..=0xBF).contains(&op) {
-                    // `i32.const k; op` becomes one op when no branch lands between them.
-                    let fusable = matches!(op, 0x46..=0x4F | 0x6A..=0x6C | 0x71..=0x76) && self.label != self.pc();
-                    match self.code.ops.last_mut() {
-                        Some(last @ Op::Const(_)) if fusable => {
-                            if let Op::Const(k) = *last {
-                                *last = Op::NumK { op, k };
-                            }
-                        }
-                        _ => self.emit(Op::Num(op)),
-                    }
+                if fused::is_bin(op) {
+                    self.emit_bin(op);
+                } else if !(0xBC..=0xBF).contains(&op) {
+                    self.emit(Op::Num(op));
                 }
             }
             0xD0 => {

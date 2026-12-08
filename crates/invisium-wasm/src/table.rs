@@ -1,6 +1,7 @@
 //! Table instructions (spec 4.4.6), `call_indirect` resolution and the table API.
 
 use crate::code::{FuncCode, Op};
+use crate::stack::Stack;
 use crate::store::{grow_vec, Store};
 use crate::value::{FuncId, TableId, Trap, TrapKind, Value};
 
@@ -9,7 +10,7 @@ fn oob() -> Trap {
 }
 
 #[inline(always)]
-fn pop(s: &mut Vec<u64>) -> u64 {
+fn pop(s: &mut Stack) -> u64 {
     s.pop().unwrap_or(0)
 }
 
@@ -26,17 +27,17 @@ impl Store {
             .ok_or_else(oob)
     }
 
-    pub(crate) fn exec_table(&mut self, op: Op, inst: u32, code: &FuncCode) -> Result<(), Trap> {
+    pub(crate) fn exec_table(&mut self, op: Op, st: &mut Stack, inst: u32, code: &FuncCode) -> Result<(), Trap> {
         match op {
             Op::TableGet(x) => {
-                let i = pop(&mut self.stack) as u32;
+                let i = pop(st) as u32;
                 let t = self.table_of(inst, x)?;
                 let v = self.tables.get(t).and_then(|t| t.data.get(i as usize)).copied().ok_or_else(oob)?;
-                self.stack.push(v);
+                st.push(v);
             }
             Op::TableSet(x) => {
-                let v = pop(&mut self.stack);
-                let i = pop(&mut self.stack) as u32;
+                let v = pop(st);
+                let i = pop(st) as u32;
                 let t = self.table_of(inst, x)?;
                 let slot = self.tables.get_mut(t).and_then(|t| t.data.get_mut(i as usize)).ok_or_else(oob)?;
                 *slot = v;
@@ -44,19 +45,19 @@ impl Store {
             Op::TableSize(x) => {
                 let t = self.table_of(inst, x)?;
                 let n = self.tables.get(t).map_or(0, |t| t.data.len());
-                self.stack.push(n as u64);
+                st.push(n as u64);
             }
             Op::TableGrow(x) => {
-                let n = pop(&mut self.stack) as u32;
-                let init = pop(&mut self.stack);
+                let n = pop(st) as u32;
+                let init = pop(st);
                 let t = self.table_of(inst, x)?;
                 let r = self.grow_table(t, n, init).unwrap_or(u32::MAX);
-                self.stack.push(u64::from(r));
+                st.push(u64::from(r));
             }
             Op::TableFill(x) => {
-                let n = pop(&mut self.stack) as u32;
-                let v = pop(&mut self.stack);
-                let i = pop(&mut self.stack) as u32;
+                let n = pop(st) as u32;
+                let v = pop(st);
+                let i = pop(st) as u32;
                 let t = self.table_of(inst, x)?;
                 let data = &mut self.tables.get_mut(t).ok_or_else(oob)?.data;
                 if !in_range(i, n, data.len()) {
@@ -66,17 +67,17 @@ impl Store {
             }
             Op::TableCopy(k) => {
                 let (dst, src) = code.pair(k);
-                let n = pop(&mut self.stack) as u32;
-                let s = pop(&mut self.stack) as u32;
-                let d = pop(&mut self.stack) as u32;
+                let n = pop(st) as u32;
+                let s = pop(st) as u32;
+                let d = pop(st) as u32;
                 let (dt, st) = (self.table_of(inst, dst)?, self.table_of(inst, src)?);
                 self.copy_table(dt, d, st, s, n)?;
             }
             Op::TableInit(k) => {
                 let (elem, table) = code.pair(k);
-                let n = pop(&mut self.stack) as u32;
-                let s = pop(&mut self.stack) as u32;
-                let d = pop(&mut self.stack) as u32;
+                let n = pop(st) as u32;
+                let s = pop(st) as u32;
+                let d = pop(st) as u32;
                 let t = self.table_of(inst, table)?;
                 self.table_init(inst, t, elem, d, s, n)?;
             }

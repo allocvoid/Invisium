@@ -1,14 +1,20 @@
 //! The interpreter: one loop over translated code with explicit value and frame stacks.
 //! A wasm call never uses native recursion; only host re-entry (a host function calling
 //! `Store::invoke`) does, and that nesting is capped.
+//!
+//! While the loop runs, the value stack is a local `Vec` whose length is the room the
+//! active frames need (each frame reserves its locals and highest operand height when it
+//! is entered, and the length never shrinks during the run); the stack pointer `sp` is a
+//! local. Out-of-line instructions see it through `stack::Stack`.
 
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
 
-use crate::code::{FuncCode, Op, Target};
+use crate::code::{FuncCode, Op};
 use crate::module::Module;
-use crate::mem::{self, Held};
-use crate::num;
+use crate::mem::Held;
+use crate::fast::{Env, Exit, Regs};
+use crate::stack::{slide, Stack};
 use crate::types::slots;
 use crate::store::{Frame, FuncInst, Host, Store};
 use crate::types::FuncType;
@@ -20,23 +26,6 @@ fn trap(kind: TrapKind, m: &str) -> Trap {
 
 fn exhausted(m: &str) -> Trap {
     trap(TrapKind::StackExhausted, m)
-}
-
-/// Drops `t.drop` values below the top `t.keep`.
-#[inline(always)]
-fn branch(s: &mut Vec<u64>, t: Target) {
-    if t.drop != 0 {
-        let len = s.len();
-        let src = len.saturating_sub(t.keep as usize);
-        let dst = src.saturating_sub(t.drop as usize);
-        s.copy_within(src..len, dst);
-        s.truncate(dst + t.keep as usize);
-    }
-}
-
-#[inline(always)]
-fn pop(s: &mut Vec<u64>) -> u64 {
-    s.pop().unwrap_or(0)
 }
 
 impl Store {
@@ -92,18 +81,10 @@ impl Store {
         Ok(ty.results.iter().map(|t| Value::from_slots(out, &mut i, *t)).collect())
     }
 
-    /// Checked at loop back-edges and calls: one flag test unless an interrupt flag or
-    /// fuel is set.
+    /// Checked at loop back-edges and calls when an interrupt flag or fuel is set
+    /// (`ticking`).
     #[inline(always)]
-    fn tick(&mut self) -> Result<(), Trap> {
-        if !self.ticking {
-            return Ok(());
-        }
-        self.tick_slow()
-    }
-
-    #[inline(always)]
-    fn tick_slow(&mut self) -> Result<(), Trap> {
+    pub(crate) fn tick_slow(&mut self) -> Result<(), Trap> {
         if let Some(flag) = &self.interrupt {
             if flag.load(Ordering::Relaxed) {
                 return Err(trap(TrapKind::Interrupted, "interrupted"));
@@ -118,18 +99,18 @@ impl Store {
         Ok(())
     }
 
-    /// Charges a bulk memory or table operation whose count `n` is on top of the stack,
+    /// Charges a bulk memory or table operation whose count `top` is on top of the stack,
     /// before it runs: one tick per 64 KiB of memory or 8,192 table elements (rounded
     /// up), and an interrupt check when it touches more than 1 MiB. Out of fuel leaves
     /// the fuel at 0 and nothing written.
     #[inline(never)]
-    pub(crate) fn bulk_tick(&mut self, op: Op) -> Result<(), Trap> {
+    pub(crate) fn bulk_tick(&mut self, op: Op, top: u64) -> Result<(), Trap> {
         let (per_tick, elem_bytes) = match op {
             Op::MemoryInit(_) | Op::MemoryCopy | Op::MemoryFill => (65_536u64, 1u64),
             Op::TableInit(_) | Op::TableCopy(_) | Op::TableFill(_) => (8_192, 8),
             _ => return Ok(()),
         };
-        let n = u64::from(self.stack.last().copied().unwrap_or(0) as u32);
+        let n = u64::from(top as u32);
         if n * elem_bytes > 1 << 20 {
             if let Some(flag) = &self.interrupt {
                 if flag.load(Ordering::Relaxed) {
@@ -169,15 +150,7 @@ impl Store {
         results.clear();
         let mut r = host.call(self, id, &args, &mut results);
         if r.is_ok() {
-            let ty = self.func_type(fid);
-            let ok = results.len() == ty.results.len() && results.iter().zip(ty.results.iter()).all(|(v, t)| v.ty() == *t);
-            r = if !ok {
-                Err(trap(TrapKind::Misuse, "host function returned values of the wrong types"))
-            } else if self.stack.len() + 2 * results.len() > self.max_stack_slots {
-                Err(exhausted("value stack exhausted"))
-            } else {
-                results.iter().try_for_each(|v| self.check_ref(*v))
-            };
+            r = self.check_host_results(fid, &results, self.stack.len());
         }
         if r.is_ok() {
             for v in results.iter() {
@@ -189,268 +162,189 @@ impl Store {
         r
     }
 
+    /// The checks of a host function's results, to be pushed at stack height `height`.
+    fn check_host_results(&self, fid: FuncId, results: &[Value], height: usize) -> Result<(), Trap> {
+        let ty = self.func_type(fid);
+        let ok = results.len() == ty.results.len() && results.iter().zip(ty.results.iter()).all(|(v, t)| v.ty() == *t);
+        if !ok {
+            Err(trap(TrapKind::Misuse, "host function returned values of the wrong types"))
+        } else if height + 2 * results.len() > self.max_stack_slots {
+            Err(exhausted("value stack exhausted"))
+        } else {
+            results.iter().try_for_each(|v| self.check_ref(*v))
+        }
+    }
+
+    /// `call_host` from the loop: the arguments are the slots below `sp` in `stack`, the
+    /// loop's local stack; returns the stack pointer after the results. The memory bytes
+    /// `held` for instance `inst` are given back during the call. The stack is the
+    /// store's own while the host function runs, so a call back in goes above it.
+    #[inline(never)]
+    pub(crate) fn call_host_at(&mut self, fid: FuncId, host: &mut dyn Host, stack: &mut Vec<u64>, sp: usize, held: &mut Held, inst: u32) -> Result<usize, Trap> {
+        self.release(held);
+        let top = self.call_host_on(fid, host, stack, sp)?;
+        self.acquire(held, self.mem_id(inst))?;
+        Ok(top)
+    }
+
+    fn call_host_on(&mut self, fid: FuncId, host: &mut dyn Host, stack: &mut Vec<u64>, sp: usize) -> Result<usize, Trap> {
+        let mut args = self.pool.pop().unwrap_or_default();
+        args.clear();
+        let (id, start) = match self.funcs.get(fid.0 as usize) {
+            Some(FuncInst::Host { ty, id }) => {
+                let start = sp.saturating_sub(slots(&ty.params) as usize);
+                let s = stack.get(start..sp).unwrap_or(&[]);
+                let mut i = 0;
+                args.extend(ty.params.iter().map(|t| Value::from_slots(s, &mut i, *t)));
+                (*id, start)
+            }
+            _ => return Err(trap(TrapKind::Misuse, "not a host function")),
+        };
+        let mut results = self.pool.pop().unwrap_or_default();
+        results.clear();
+        self.stack = std::mem::take(stack);
+        let mut r = host.call(self, id, &args, &mut results);
+        *stack = std::mem::take(&mut self.stack);
+        if r.is_ok() {
+            r = self.check_host_results(fid, &results, start);
+        }
+        let need = start + 2 * results.len();
+        if r.is_ok() && need > stack.len() {
+            r = grow_stack(stack, need);
+        }
+        let mut st = Stack { s: stack.as_mut_slice(), sp: start };
+        if r.is_ok() {
+            for v in results.iter() {
+                match *v {
+                    Value::V128(x) => {
+                        st.push(x as u64);
+                        st.push((x >> 64) as u64);
+                    }
+                    other => st.push(other.to_bits()),
+                }
+            }
+        }
+        let sp = st.sp;
+        self.pool.push(args);
+        self.pool.push(results);
+        r.map(|_| sp)
+    }
+
     fn module_of(&self, inst: u32) -> Result<Arc<Module>, Trap> {
         self.instances.get(inst as usize).map(|i| Arc::clone(&i.module)).ok_or_else(|| trap(TrapKind::Misuse, "unknown instance"))
     }
 
-    /// Sets up a frame for a function whose arguments are on the stack: returns (base,
-    /// entry pc).
-    fn enter(&mut self, f: &FuncCode) -> Result<(usize, usize), Trap> {
-        let len = self.stack.len();
-        let base = len.saturating_sub(f.params as usize);
-        let extra = f.locals as usize + f.max_height as usize;
-        if len + extra > self.max_stack_slots {
+    /// Sets up a frame for a function whose arguments are the slots below `sp`: zeroes its
+    /// locals and makes room for its operands; returns (base, stack pointer).
+    #[inline(always)]
+    fn enter(&self, stack: &mut Vec<u64>, sp: usize, f: &FuncCode) -> Result<(usize, usize), Trap> {
+        let base = sp.saturating_sub(f.params as usize);
+        let top = sp + f.locals as usize;
+        let need = top + f.max_height as usize;
+        if need > self.max_stack_slots {
             return Err(exhausted("value stack exhausted"));
         }
-        self.stack.try_reserve(extra).map_err(|_| exhausted("out of memory"))?;
-        self.stack.resize(len + f.locals as usize, 0);
-        Ok((base, 0))
+        if need > stack.len() {
+            grow_stack(stack, need)?;
+        }
+        if top > sp {
+            if let Some(locals) = stack.get_mut(sp..top) {
+                locals.fill(0);
+            }
+        }
+        Ok((base, top))
     }
 
     /// Runs defined function `index` of instance `inst` (prepared), arguments on the
     /// stack, until it returns; its results are left where the arguments were.
-    fn run(&mut self, mut inst: u32, index: u32, host: &mut dyn Host) -> Result<(), Trap> {
+    fn run(&mut self, inst: u32, index: u32, host: &mut dyn Host) -> Result<(), Trap> {
+        let mut stack = std::mem::take(&mut self.stack);
+        let sp = stack.len();
+        let r = self.run_loop(&mut stack, sp, inst, index, host);
+        if let Ok(sp) = r {
+            stack.truncate(sp);
+        }
+        self.stack = stack;
+        r.map(|_| ())
+    }
+}
+
+/// Lengthens the loop's stack to `need` slots (zeroed), or fails like a full stack.
+#[inline(never)]
+fn grow_stack(stack: &mut Vec<u64>, need: usize) -> Result<(), Trap> {
+    let more = need.saturating_sub(stack.len());
+    stack.try_reserve(more).map_err(|_| exhausted("out of memory"))?;
+    stack.resize(need, 0);
+    Ok(())
+}
+
+/// The slots of the frame whose first local is at `base`.
+#[inline(always)]
+fn frame(stack: &mut [u64], base: usize) -> &mut [u64] {
+    stack.get_mut(base..).unwrap_or_default()
+}
+
+impl Store {
+    /// The loop of `run`, on the local `stack` with `sp0` slots in use; returns the stack
+    /// pointer after the results. `run_inner` runs the code; this does what it leaves:
+    /// calls and returns across instances, host calls, first calls, stack growth, the end.
+    fn run_loop(&mut self, stack: &mut Vec<u64>, sp0: usize, mut inst: u32, index: u32, host: &mut dyn Host) -> Result<usize, Trap> {
         // The current instance's memory bytes, a local so the loop keeps their pointer and
         // length at hand; given back around host calls, and by `Drop` on every exit.
         let mut held = Held::default();
         let held = &mut held;
         let frames_entry = self.frames.len();
         let unknown = || trap(TrapKind::Misuse, "function not translated");
-        // The current module (the current function's code is borrowed from it) and the
-        // current function's index in it.
+        // The current module (the running code is borrowed from it).
         let mut module = self.module_of(inst)?;
-        let mut func = index;
-        // The code of the function to run next when it is already known (no lookup), and
-        // the code of the last caller left within the module, so a return to it (a loop
-        // calling a helper) needs no lookup either. Both borrow from `module` and are
-        // cleared before it changes.
-        let mut next: Option<&FuncCode> = None;
-        let mut back: Option<(u32, &FuncCode)> = None;
         self.acquire(held, self.mem_id(inst))?;
-        let (mut base, mut pc) = (0, 0);
-        // Set when `func` was just called: its frame is made at the top of `'func`.
-        let mut entering = true;
-        macro_rules! call {
-            ($fid:expr, $code:expr, $next:lifetime) => {{
-                let fid: FuncId = $fid;
-                match self.funcs.get(fid.0 as usize) {
-                    Some(FuncInst::Wasm { instance, index, ready, .. }) => {
-                        let (callee_inst, callee, ready) = (*instance, *index, *ready);
-                        if self.frames.len() >= self.max_frames {
-                            return Err(exhausted("call stack exhausted"));
-                        }
-                        if !ready {
-                            self.prepare(fid)?;
-                        }
-                        self.frames.push(Frame { pc: pc as u32, base: base as u32, inst, func });
-                        if callee == func && callee_inst == inst {
-                            // Recursion: the same code.
-                            (base, pc) = self.enter($code)?;
-                            continue;
-                        }
-                        if callee_inst != inst {
-                            back = None;
-                            next = None;
-                            inst = callee_inst;
-                            module = self.module_of(inst)?;
-                            self.acquire(held, self.mem_id(inst))?;
-                        } else {
-                            back = Some((func, $code));
-                        }
-                        func = callee;
-                        entering = true;
-                        continue $next;
+        let code = module.code.ready(index).ok_or_else(unknown)?;
+        let (base, top) = self.enter(stack, sp0, code)?;
+        let mut r = Regs { pc: 0, sp: top - base, base, func: index };
+        loop {
+            let mut env = Env { module: &module, whole: &mut *stack, host: &mut *host, inst, frames_entry };
+            let fid = match self.run_inner(&mut env, &mut r, held)? {
+                Exit::Call(fid) => fid,
+                Exit::Return(keep) => {
+                    let top = r.base + slide(frame(stack, r.base), r.sp, 0, keep as usize);
+                    if self.frames.len() <= frames_entry {
+                        return Ok(top);
                     }
-                    Some(FuncInst::Host { .. }) => {
-                        self.release(held);
-                        self.call_host(fid, host)?;
+                    let Some(fr) = self.frames.pop() else { return Ok(top) };
+                    (r.pc, r.base, r.func) = (fr.pc as usize, fr.base as usize, fr.func);
+                    r.sp = top.wrapping_sub(r.base);
+                    if fr.inst != inst {
+                        inst = fr.inst;
+                        module = self.module_of(inst)?;
                         self.acquire(held, self.mem_id(inst))?;
                     }
-                    None => return Err(trap(TrapKind::Misuse, "unknown function")),
+                    continue;
                 }
-            }};
-        }
-        'func: loop {
-            let code: &FuncCode = match next.take() {
-                Some(c) => c,
-                None => module.code.ready(func).ok_or_else(unknown)?,
             };
-            if entering {
-                (base, pc) = self.enter(code)?;
-                entering = false;
-            }
-            loop {
-                let Some(&op) = code.ops.get(pc) else {
-                    return Err(trap(TrapKind::Unreachable, "ran past the end of the code"));
-                };
-                pc += 1;
-                match op {
-                    Op::Unreachable => return Err(trap(TrapKind::Unreachable, "unreachable executed")),
-                    Op::Br(to) => {
-                        if (to as usize) < pc {
-                            self.tick()?;
-                        }
-                        pc = to as usize;
+            match self.funcs.get(fid.0 as usize) {
+                Some(FuncInst::Wasm { instance, index, ready, .. }) => {
+                    let (callee_inst, callee, ready) = (*instance, *index, *ready);
+                    if self.frames.len() >= self.max_frames {
+                        return Err(exhausted("call stack exhausted"));
                     }
-                    Op::BrIf(to) => {
-                        if pop(&mut self.stack) as u32 != 0 {
-                            if (to as usize) < pc {
-                                self.tick()?;
-                            }
-                            pc = to as usize;
-                        }
+                    if !ready {
+                        self.prepare(fid)?;
                     }
-                    Op::BrX(i) => {
-                        let t = *code.targets.get(i as usize).ok_or_else(|| trap(TrapKind::Unreachable, "bad branch"))?;
-                        if (t.pc as usize) < pc {
-                            self.tick()?;
-                        }
-                        branch(&mut self.stack, t);
-                        pc = t.pc as usize;
+                    self.frames.push(Frame { pc: r.pc as u32, base: r.base as u32, inst, func: r.func });
+                    if callee_inst != inst {
+                        inst = callee_inst;
+                        module = self.module_of(inst)?;
+                        self.acquire(held, self.mem_id(inst))?;
                     }
-                    Op::BrIfX(i) => {
-                        if pop(&mut self.stack) as u32 != 0 {
-                            let t = *code.targets.get(i as usize).ok_or_else(|| trap(TrapKind::Unreachable, "bad branch"))?;
-                            if (t.pc as usize) < pc {
-                                self.tick()?;
-                            }
-                            branch(&mut self.stack, t);
-                            pc = t.pc as usize;
-                        }
-                    }
-                    Op::BrUnless(to) => {
-                        if pop(&mut self.stack) as u32 == 0 {
-                            pc = to as usize;
-                        }
-                    }
-                    Op::Jump(to) => pc = to as usize,
-                    Op::BrTable(start) => {
-                        let len = code.targets.get(start as usize).map_or(0, |h| h.pc);
-                        let i = (pop(&mut self.stack) as u32).min(len.saturating_sub(1));
-                        let at = start as usize + 1 + i as usize;
-                        let t = *code.targets.get(at).ok_or_else(|| trap(TrapKind::Unreachable, "bad branch table"))?;
-                        if (t.pc as usize) < pc {
-                            self.tick()?;
-                        }
-                        branch(&mut self.stack, t);
-                        pc = t.pc as usize;
-                    }
-                    Op::Return(keep) => {
-                        let len = self.stack.len();
-                        let src = len.saturating_sub(keep as usize);
-                        if src > base {
-                            self.stack.copy_within(src..len, base);
-                            self.stack.truncate(base + keep as usize);
-                        }
-                        if self.frames.len() <= frames_entry {
-                            return Ok(());
-                        }
-                        let Some(fr) = self.frames.pop() else { return Ok(()) };
-                        pc = fr.pc as usize;
-                        base = fr.base as usize;
-                        if fr.func == func && fr.inst == inst {
-                            continue;
-                        }
-                        if fr.inst != inst {
-                            back = None;
-                            next = None;
-                            inst = fr.inst;
-                            module = self.module_of(inst)?;
-                            self.acquire(held, self.mem_id(inst))?;
-                        } else if let Some((f, c)) = back {
-                            if f == fr.func {
-                                next = Some(c);
-                            }
-                        }
-                        func = fr.func;
-                        continue 'func;
-                    }
-                    Op::Call(f) => {
-                        self.tick()?;
-                        let fid = self.instances.get(inst as usize).and_then(|i| i.funcs.get(f as usize)).copied();
-                        call!(fid.ok_or_else(|| trap(TrapKind::Misuse, "unknown function"))?, code, 'func);
-                    }
-                    Op::CallIndirect(ty) => {
-                        self.tick()?;
-                        let i = pop(&mut self.stack) as u32;
-                        let fid = self.indirect_target(inst, ty, 0, i)?;
-                        call!(fid, code, 'func);
-                    }
-                    Op::CallIndirectX(k) => {
-                        self.tick()?;
-                        let i = pop(&mut self.stack) as u32;
-                        let (ty, table) = code.pair(k);
-                        let fid = self.indirect_target(inst, ty, table, i)?;
-                        call!(fid, code, 'func);
-                    }
-                    Op::Drop => {
-                        self.stack.pop();
-                    }
-                    Op::Select => {
-                        let c = pop(&mut self.stack) as u32;
-                        let b = pop(&mut self.stack);
-                        if c == 0 {
-                            if let Some(a) = self.stack.last_mut() {
-                                *a = b;
-                            }
-                        }
-                    }
-                    Op::LocalGet(x) => {
-                        let v = self.stack.get(base + x as usize).copied().unwrap_or(0);
-                        self.stack.push(v);
-                    }
-                    Op::LocalSet(x) => {
-                        let v = pop(&mut self.stack);
-                        if let Some(slot) = self.stack.get_mut(base + x as usize) {
-                            *slot = v;
-                        }
-                    }
-                    Op::LocalTee(x) => {
-                        let v = self.stack.last().copied().unwrap_or(0);
-                        if let Some(slot) = self.stack.get_mut(base + x as usize) {
-                            *slot = v;
-                        }
-                    }
-                    Op::GlobalGet(x) => {
-                        let g = self.instances.get(inst as usize).and_then(|i| i.globals.get(x as usize));
-                        let v = g.and_then(|g| self.globals.get(g.0 as usize)).map_or(0, |g| g.value as u64);
-                        self.stack.push(v);
-                    }
-                    Op::GlobalSet(x) => {
-                        let v = pop(&mut self.stack);
-                        let g = self.instances.get(inst as usize).and_then(|i| i.globals.get(x as usize)).copied();
-                        if let Some(g) = g.and_then(|g| self.globals.get_mut(g.0 as usize)) {
-                            g.value = u128::from(v);
-                        }
-                    }
-                    Op::Const(c) => self.stack.push(u64::from(c)),
-                    Op::ConstS(c) => self.stack.push(c as i64 as u64),
-                    Op::ConstX(i) => self.stack.push(code.konst(i)),
-                    Op::Num(o) => num::exec(o, &mut self.stack)?,
-                    Op::NumK { op, k } => {
-                        if let Some(a) = self.stack.last_mut() {
-                            *a = u64::from(num::with_k(op, *a as u32, k));
-                        }
-                    }
-                    Op::TruncSat(s) => num::trunc_sat(s, &mut self.stack),
-                    Op::RefIsNull => {
-                        if let Some(a) = self.stack.last_mut() {
-                            *a = u64::from(*a == 0);
-                        }
-                    }
-                    Op::RefFunc(f) => {
-                        let fid = self.instances.get(inst as usize).and_then(|i| i.funcs.get(f as usize));
-                        self.stack.push(fid.map_or(0, |f| u64::from(f.0) + 1));
-                    }
-                    Op::Load { op, offset } => mem::load(&held.bytes, &mut self.stack, op, offset)?,
-                    Op::LoadL { op, local, offset } => {
-                        let addr = self.stack.get(base + local as usize).copied().unwrap_or(0);
-                        let v = mem::load_at(&held.bytes, op, offset, addr)?;
-                        self.stack.push(v);
-                    }
-                    Op::Store { op, offset } => mem::store(&mut held.bytes, &mut self.stack, op, offset)?,
-                    other => self.exec_rest(other, base, inst, code, held)?,
+                    let code = module.code.ready(callee).ok_or_else(unknown)?;
+                    let (base, top) = self.enter(stack, r.base + r.sp, code)?;
+                    r = Regs { pc: 0, sp: top - base, base, func: callee };
                 }
+                Some(FuncInst::Host { .. }) => {
+                    let top = self.call_host_at(fid, host, stack, r.base + r.sp, held, inst)?;
+                    r.sp = top.wrapping_sub(r.base);
+                }
+                None => return Err(trap(TrapKind::Misuse, "unknown function")),
             }
         }
     }

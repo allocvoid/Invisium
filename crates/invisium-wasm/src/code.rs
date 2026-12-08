@@ -167,7 +167,7 @@ pub(crate) enum Op {
     /// Any other 64-bit constant, by index into `consts`.
     ConstX(u32),
     Num(u8),
-    /// `i32.const k` then the i32 comparison or arithmetic `op` (see `num::with_k`).
+    /// A constant `k` then the integer operator `op` (see `fused::bin` and `fused::kval`).
     NumK { op: u8, k: u32 },
     TruncSat(u8),
     MemoryInit(u32),
@@ -205,6 +205,32 @@ pub(crate) enum Op {
     SimdMem { op: u8, offset: u32 },
     /// A SIMD lane load or store.
     SimdMemLane { op: u8, lane: u8, offset: u32 },
+    // Fused ops (fused.rs): `op` is an integer operator `fused::bin` computes; locals are
+    // slot indices; a destination `d` with `fused::TEE` set also pushes the value.
+    /// The operator on the two values on top.
+    Bin(u8),
+    /// `local.get a; local.get b; op`.
+    BinLL { op: u8, a: u16, b: u16 },
+    /// `local.get a; local.get b; op; local.set d`.
+    BinLLS { op: u8, a: u16, b: u16, d: u16 },
+    /// `local.get a; const k; op` (`k` sign-extended, see `fused::kval`).
+    BinLK { op: u8, a: u16, k: u32 },
+    /// `local.get a; const k; op; local.set d`.
+    BinLKS { op: u8, a: u16, d: u16, k: i16 },
+    /// `local.get b; op`: the value on top with local `b`.
+    BinSL { op: u8, b: u32 },
+    /// `local.get b; op; local.set d`.
+    BinSLS { op: u8, b: u16, d: u16 },
+    /// `const k; op; local.set d`.
+    NumKS { op: u8, d: u16, k: u32 },
+    /// `op; local.set d`.
+    BinS { op: u8, d: u16 },
+    /// `local.get a; local.set d`.
+    Copy { a: u16, d: u16 },
+    /// `i32.const k; local.set d` (zero-extended like `Const`).
+    SetK { d: u16, k: u32 },
+    /// A comparison `op` then `br_if` to `to` (the branch leaves the stack as it is).
+    BrIfCmp { op: u8, to: u32 },
 }
 
 // The interpreter's dispatch reads one `Op` per instruction: keep it one word.
@@ -489,8 +515,14 @@ impl Translator<'_> {
         let drop = self.height.saturating_sub(keep).saturating_sub(c.height);
         let pc = if c.is_loop { c.start } else { 0 };
         let fix = if drop == 0 {
-            let at = self.pc();
-            self.emit(if cond { Op::BrIf(pc) } else { Op::Br(pc) });
+            let at = match cond.then(|| self.fuse_br_if(pc)).flatten() {
+                Some(at) => at,
+                None => {
+                    let at = self.pc();
+                    self.emit(if cond { Op::BrIf(pc) } else { Op::Br(pc) });
+                    at
+                }
+            };
             Fix::Op(at)
         } else {
             let i = self.add_target(Target { pc, drop, keep })?;
@@ -524,7 +556,9 @@ impl Translator<'_> {
     pub(crate) fn patch(&mut self, fix: Fix, to: u32) {
         match fix {
             Fix::Op(pc) => {
-                if let Some(Op::Br(x) | Op::BrIf(x) | Op::BrUnless(x) | Op::Jump(x)) = self.code.ops.get_mut(pc as usize) {
+                if let Some(Op::Br(x) | Op::BrIf(x) | Op::BrUnless(x) | Op::Jump(x) | Op::BrIfCmp { to: x, .. }) =
+                    self.code.ops.get_mut(pc as usize)
+                {
                     *x = to;
                 }
             }

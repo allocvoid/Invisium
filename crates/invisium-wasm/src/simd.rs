@@ -5,20 +5,21 @@
 use crate::code::{FuncCode, Op};
 use crate::mem::Held;
 use crate::ops::{self, Simd};
+use crate::stack::Stack;
 use crate::store::Store;
 use crate::simd_arith as arith;
 use crate::value::{Trap, TrapKind};
 
 /// Pops a `v128`.
 #[inline(always)]
-pub(crate) fn pop(s: &mut Vec<u64>) -> u128 {
+pub(crate) fn pop(s: &mut Stack) -> u128 {
     let hi = s.pop().unwrap_or(0);
     let lo = s.pop().unwrap_or(0);
     u128::from(lo) | (u128::from(hi) << 64)
 }
 
 #[inline(always)]
-pub(crate) fn push(s: &mut Vec<u64>, v: u128) {
+pub(crate) fn push(s: &mut Stack, v: u128) {
     s.push(v as u64);
     s.push((v >> 64) as u64);
 }
@@ -44,7 +45,7 @@ pub(crate) fn set_top(s: &mut [u64], v: u128) {
 }
 
 #[inline(always)]
-fn pop1(s: &mut Vec<u64>) -> u64 {
+fn pop1(s: &mut Stack) -> u64 {
     s.pop().unwrap_or(0)
 }
 
@@ -58,7 +59,7 @@ fn splat(x: u64, bits: u32) -> u128 {
 /// Runs a SIMD instruction without immediates. Out of line, like the other SIMD entry
 /// points, so the interpreter loop keeps its scalar code compact.
 #[inline(never)]
-pub(crate) fn exec(op: u8, s: &mut Vec<u64>) {
+pub(crate) fn exec(op: u8, s: &mut Stack) {
     match ops::simd(u32::from(op)) {
         Some(Simd::Splat(_)) => {
             let x = pop1(s);
@@ -100,7 +101,7 @@ pub(crate) fn exec(op: u8, s: &mut Vec<u64>) {
 
 /// `i8x16.shuffle` with the 16 lane indices packed in `mask` (each below 32).
 #[inline(never)]
-pub(crate) fn shuffle(s: &mut Vec<u64>, mask: u128) {
+pub(crate) fn shuffle(s: &mut Stack, mask: u128) {
     let b = pop(s).to_le_bytes();
     let a = top(s).to_le_bytes();
     let m = mask.to_le_bytes();
@@ -113,7 +114,7 @@ pub(crate) fn shuffle(s: &mut Vec<u64>, mask: u128) {
 
 /// Lane extract (pushes a scalar) or replace (pops one), lane index validated.
 #[inline(never)]
-pub(crate) fn lane(op: u8, lane: u8, s: &mut Vec<u64>) {
+pub(crate) fn lane(op: u8, lane: u8, s: &mut Stack) {
     let bits: u32 = match op {
         0x15..=0x17 => 8,
         0x18..=0x1A => 16,
@@ -190,7 +191,7 @@ pub(crate) fn widen(raw: u64, from: u32, signed: bool) -> u128 {
 
 /// SIMD loads and stores other than the lane forms.
 #[inline(never)]
-pub(crate) fn mem(op: u8, offset: u32, bytes: &mut [u8], s: &mut Vec<u64>) -> Result<(), Trap> {
+pub(crate) fn mem(op: u8, offset: u32, bytes: &mut [u8], s: &mut Stack) -> Result<(), Trap> {
     if op == 0x0B {
         let v = pop(s);
         let addr = pop1(s);
@@ -217,7 +218,7 @@ pub(crate) fn mem(op: u8, offset: u32, bytes: &mut [u8], s: &mut Vec<u64>) -> Re
 
 /// `v128.loadN_lane` (0x54..=0x57) and `v128.storeN_lane` (0x58..=0x5B).
 #[inline(never)]
-pub(crate) fn mem_lane(op: u8, lane: u8, offset: u32, bytes: &mut [u8], s: &mut Vec<u64>) -> Result<(), Trap> {
+pub(crate) fn mem_lane(op: u8, lane: u8, offset: u32, bytes: &mut [u8], s: &mut Stack) -> Result<(), Trap> {
     let size = 1usize << (op.wrapping_sub(0x54) % 4);
     let bits = size as u32 * 8;
     let sh = (u32::from(lane) * bits) & 127;
@@ -236,54 +237,54 @@ impl Store {
     /// The `v128` instructions, then the other memory and table instructions: out of the
     /// interpreter loop, so the loop's scalar code stays as compact as before W4.
     #[inline(never)]
-    pub(crate) fn exec_rest(&mut self, op: Op, base: usize, inst: u32, code: &FuncCode, held: &mut Held) -> Result<(), Trap> {
+    pub(crate) fn exec_rest(&mut self, op: Op, st: &mut Stack, base: usize, inst: u32, code: &FuncCode, held: &mut Held) -> Result<(), Trap> {
         match op {
-        Op::Simd(o) => exec(o, &mut self.stack),
+        Op::Simd(o) => exec(o, st),
         Op::DropV => {
-            let n = self.stack.len().saturating_sub(2);
-            self.stack.truncate(n);
+            let n = st.len().saturating_sub(2);
+            st.truncate(n);
         }
         Op::SelectV => {
-            let c = self.stack.pop().unwrap_or(0) as u32;
-            let b = pop(&mut self.stack);
+            let c = st.pop().unwrap_or(0) as u32;
+            let b = pop(st);
             if c == 0 {
-                set_top(&mut self.stack, b);
+                set_top(st, b);
             }
         }
         Op::LocalGetV(x) => {
             let at = base + x as usize;
-            let v = self.stack.get(at..at + 2).map_or([0, 0], |s| [s[0], s[1]]);
-            self.stack.extend_from_slice(&v);
+            let v = st.get(at..at + 2).map_or([0, 0], |s| [s[0], s[1]]);
+            st.extend_from_slice(&v);
         }
         Op::LocalSetV(x) | Op::LocalTeeV(x) => {
-            let v = top(&self.stack);
+            let v = top(st);
             if matches!(op, Op::LocalSetV(_)) {
-                let n = self.stack.len().saturating_sub(2);
-                self.stack.truncate(n);
+                let n = st.len().saturating_sub(2);
+                st.truncate(n);
             }
             let at = base + x as usize;
-            if let Some(s) = self.stack.get_mut(at..at + 2) {
+            if let Some(s) = st.get_mut(at..at + 2) {
                 s.copy_from_slice(&[v as u64, (v >> 64) as u64]);
             }
         }
         Op::GlobalGetV(x) => {
             let g = self.instances.get(inst as usize).and_then(|i| i.globals.get(x as usize));
             let v = g.and_then(|g| self.globals.get(g.0 as usize)).map_or(0, |g| g.value);
-            push(&mut self.stack, v);
+            push(st, v);
         }
         Op::GlobalSetV(x) => {
-            let v = pop(&mut self.stack);
+            let v = pop(st);
             let g = self.instances.get(inst as usize).and_then(|i| i.globals.get(x as usize)).copied();
             if let Some(g) = g.and_then(|g| self.globals.get_mut(g.0 as usize)) {
                 g.value = v;
             }
         }
-        Op::V128Const(i) => push(&mut self.stack, code.v128(i)),
-        Op::Shuffle(i) => shuffle(&mut self.stack, code.v128(i)),
-        Op::SimdLane { op, lane } => self::lane(op, lane, &mut self.stack),
-        Op::SimdMem { op, offset } => mem(op, offset, &mut held.bytes, &mut self.stack)?,
-        Op::SimdMemLane { op, lane, offset } => mem_lane(op, lane, offset, &mut held.bytes, &mut self.stack)?,
-            other => return self.exec_data(other, inst, held, code),
+        Op::V128Const(i) => push(st, code.v128(i)),
+        Op::Shuffle(i) => shuffle(st, code.v128(i)),
+        Op::SimdLane { op, lane } => self::lane(op, lane, st),
+        Op::SimdMem { op, offset } => mem(op, offset, &mut held.bytes, st)?,
+        Op::SimdMemLane { op, lane, offset } => mem_lane(op, lane, offset, &mut held.bytes, st)?,
+            other => return self.exec_data(other, st, inst, held, code),
         }
         Ok(())
     }

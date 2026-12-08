@@ -2,6 +2,7 @@
 //! `min`, `max` and `nearest` and the trapping conversions are written out: Rust's
 //! `f32::min`/`max`/`round` differ on NaN, signed zero and ties.
 
+use crate::stack::Stack;
 use crate::value::{Trap, TrapKind};
 
 type R = Result<(), Trap>;
@@ -137,7 +138,7 @@ macro_rules! bin {
 
 /// Runs numeric opcode 0x45..=0xC4 on the top of `s`.
 #[inline]
-pub(crate) fn exec(op: u8, s: &mut Vec<u64>) -> R {
+pub(crate) fn exec(op: u8, s: &mut Stack) -> R {
     match op {
         0x45 => un!(s, |a| rbool(a as u32 == 0)),
         0x46 => bin!(s, |a, b| rbool(a as u32 == b as u32)),
@@ -263,7 +264,7 @@ pub(crate) fn exec(op: u8, s: &mut Vec<u64>) -> R {
 }
 
 /// Float arithmetic and the conversions, 0x8B..=0xC4.
-fn exec_float(op: u8, s: &mut Vec<u64>) -> R {
+fn exec_float(op: u8, s: &mut Stack) -> R {
     const S32: u64 = 0x8000_0000;
     const S64: u64 = 0x8000_0000_0000_0000;
     match op {
@@ -343,33 +344,5 @@ pub(crate) fn trunc_sat(sub: u8, s: &mut [u64]) {
             6 => f64_(a) as i64 as u64,
             _ => f64_(a) as u64,
         };
-    }
-}
-
-/// An i32 comparison or arithmetic operator applied to `a` and the constant `k` (the
-/// fused `i32.const k; op`); shifts take `k` modulo 32 like the operators.
-#[inline(always)]
-pub(crate) fn with_k(op: u8, a: u32, k: u32) -> u32 {
-    let (sa, sk) = (a as i32, k as i32);
-    match op {
-        0x46 => u32::from(a == k),
-        0x47 => u32::from(a != k),
-        0x48 => u32::from(sa < sk),
-        0x49 => u32::from(a < k),
-        0x4A => u32::from(sa > sk),
-        0x4B => u32::from(a > k),
-        0x4C => u32::from(sa <= sk),
-        0x4D => u32::from(a <= k),
-        0x4E => u32::from(sa >= sk),
-        0x4F => u32::from(a >= k),
-        0x6A => a.wrapping_add(k),
-        0x6B => a.wrapping_sub(k),
-        0x6C => a.wrapping_mul(k),
-        0x71 => a & k,
-        0x72 => a | k,
-        0x73 => a ^ k,
-        0x74 => a.wrapping_shl(k),
-        0x75 => sa.wrapping_shr(k) as u32,
-        _ => a.wrapping_shr(k), // 0x76, the only other one fused
     }
 }

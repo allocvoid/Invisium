@@ -11,6 +11,7 @@ use std::cell::RefCell;
 use std::rc::Rc;
 
 use crate::code::{FuncCode, Op};
+use crate::stack::Stack;
 use crate::store::{grow_vec, Store, PAGE};
 use crate::value::{MemoryId, Trap, TrapKind};
 
@@ -29,7 +30,7 @@ fn misuse(m: &str) -> Trap {
 }
 
 #[inline(always)]
-fn pop(s: &mut Vec<u64>) -> u64 {
+fn pop(s: &mut Stack) -> u64 {
     s.pop().unwrap_or(0)
 }
 
@@ -69,7 +70,7 @@ impl Drop for Held {
 }
 
 #[inline(always)]
-pub(crate) fn load(bytes: &[u8], stack: &mut Vec<u64>, op: u8, offset: u32) -> Result<(), Trap> {
+pub(crate) fn load(bytes: &[u8], stack: &mut Stack, op: u8, offset: u32) -> Result<(), Trap> {
     let addr = pop(stack);
     let v = load_at(bytes, op, offset, addr)?;
     stack.push(v);
@@ -107,9 +108,17 @@ pub(crate) fn load_at(bytes: &[u8], op: u8, offset: u32, addr: u64) -> Result<u6
 }
 
 #[inline(always)]
-pub(crate) fn store(bytes: &mut [u8], stack: &mut Vec<u64>, op: u8, offset: u32) -> Result<(), Trap> {
+pub(crate) fn store(bytes: &mut [u8], stack: &mut Stack, op: u8, offset: u32) -> Result<(), Trap> {
     let v = pop(stack);
-    let addr = u64::from(pop(stack) as u32);
+    let addr = pop(stack);
+    store_at(bytes, op, offset, addr, v)
+}
+
+/// A store by opcode `op` of `v` at the i32 address in the low bits of `addr` plus
+/// `offset` (computed in 64 bits).
+#[inline(always)]
+pub(crate) fn store_at(bytes: &mut [u8], op: u8, offset: u32, addr: u64, v: u64) -> Result<(), Trap> {
+    let addr = u64::from(addr as u32);
     let ea = addr + u64::from(offset);
     let size: usize = match op {
         0x37 | 0x39 => 8,
@@ -165,30 +174,30 @@ impl Store {
 
     /// Memory instructions other than loads and stores, then table instructions.
     #[inline(never)]
-    pub(crate) fn exec_data(&mut self, op: Op, inst: u32, held: &mut Held, code: &FuncCode) -> Result<(), Trap> {
+    pub(crate) fn exec_data(&mut self, op: Op, st: &mut Stack, inst: u32, held: &mut Held, code: &FuncCode) -> Result<(), Trap> {
         if self.ticking {
-            self.bulk_tick(op)?;
+            self.bulk_tick(op, st.last().copied().unwrap_or(0))?;
         }
         match op {
-            Op::Load { op, offset } => load(&held.bytes, &mut self.stack, op, offset),
-            Op::Store { op, offset } => store(&mut held.bytes, &mut self.stack, op, offset),
+            Op::Load { op, offset } => load(&held.bytes, st, op, offset),
+            Op::Store { op, offset } => store(&mut held.bytes, st, op, offset),
             Op::MemorySize => {
-                self.stack.push((held.bytes.len() / PAGE) as u64);
+                st.push((held.bytes.len() / PAGE) as u64);
                 Ok(())
             }
             Op::MemoryGrow => {
-                let delta = pop(&mut self.stack) as u32;
+                let delta = pop(st) as u32;
                 let r = match held.id {
                     Some(id) => self.grow_memory(id, &mut held.bytes, delta).unwrap_or(u32::MAX),
                     None => u32::MAX,
                 };
-                self.stack.push(u64::from(r));
+                st.push(u64::from(r));
                 Ok(())
             }
             Op::MemoryInit(d) => {
-                let n = pop(&mut self.stack) as u32;
-                let s = pop(&mut self.stack) as u32;
-                let dst = pop(&mut self.stack) as u32;
+                let n = pop(st) as u32;
+                let s = pop(st) as u32;
+                let dst = pop(st) as u32;
                 self.memory_init(inst, d, &mut held.bytes, dst, s, n)
             }
             Op::DataDrop(d) => {
@@ -198,9 +207,9 @@ impl Store {
                 Ok(())
             }
             Op::MemoryCopy => {
-                let n = u64::from(pop(&mut self.stack) as u32);
-                let s = u64::from(pop(&mut self.stack) as u32);
-                let d = u64::from(pop(&mut self.stack) as u32);
+                let n = u64::from(pop(st) as u32);
+                let s = u64::from(pop(st) as u32);
+                let d = u64::from(pop(st) as u32);
                 let size = held.bytes.len();
                 if !in_range(s, n, size) || !in_range(d, n, size) {
                     return Err(oob());
@@ -210,16 +219,16 @@ impl Store {
                 Ok(())
             }
             Op::MemoryFill => {
-                let n = u64::from(pop(&mut self.stack) as u32);
-                let v = pop(&mut self.stack) as u8;
-                let d = u64::from(pop(&mut self.stack) as u32);
+                let n = u64::from(pop(st) as u32);
+                let v = pop(st) as u8;
+                let d = u64::from(pop(st) as u32);
                 if !in_range(d, n, held.bytes.len()) {
                     return Err(oob());
                 }
                 held.bytes.get_mut(d as usize..(d + n) as usize).ok_or_else(oob)?.fill(v);
                 Ok(())
             }
-            other => self.exec_table(other, inst, code),
+            other => self.exec_table(other, st, inst, code),
         }
     }
 
