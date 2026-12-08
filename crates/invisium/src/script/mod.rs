@@ -101,7 +101,11 @@ mod tests_cssom2;
 mod canvas_reclaim;
 mod natives_compress;
 mod natives_xpath;
+mod natives_nettrace;
 mod sha;
+mod text_xud;
+#[cfg(test)]
+mod tests_xud;
 mod xpath;
 mod xpath_fns;
 mod xpath_parse;
@@ -145,6 +149,7 @@ const BOOTSTRAP: &str = concat!(
     include_str!("js/44_edit.js"),
     include_str!("js/45_select.js"),
     include_str!("js/45_fetch.js"),
+    include_str!("js/45_nettrace.js"),
     include_str!("js/46_streams.js"),
     include_str!("js/47_misc.js"),
     include_str!("js/48_animation.js"),
@@ -167,6 +172,7 @@ const WORKER_BOOTSTRAP: &str = concat!(
     include_str!("js/00_events.js"),
     include_str!("js/41_url.js"),
     include_str!("js/45_fetch.js"),
+    include_str!("js/45_nettrace.js"),
     include_str!("js/46_streams.js"),
     include_str!("js/47_misc.js"),
     include_str!("js/49_geometry.js"),
@@ -365,6 +371,7 @@ impl ScriptEngine {
         natives_blob::install(&mut rt, n, &cx);
         natives_wasm_ops::install(&mut rt, n, &cx);
         natives_clone::install(&mut rt, n, &cx);
+        natives_nettrace::install(&mut rt, n, &cx);
         if worker {
             natives_worker::install(&mut rt, n, &cx);
             // as long as the worker's script, which has no step budget either

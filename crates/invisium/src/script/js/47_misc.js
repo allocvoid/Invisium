@@ -43,6 +43,7 @@ var TEXT_ENCODINGS = (function () {
   add('utf-16be', ['utf-16be', 'unicodefffe']);
   add('windows-1252', ['windows-1252', 'latin1', 'iso-8859-1', 'iso8859-1', 'iso_8859-1', 'l1', 'ascii', 'us-ascii', 'cp1252', 'x-cp1252', 'ansi_x3.4-1968', 'cp819', 'ibm819',
     'iso88591', 'csisolatin1', 'iso-ir-100', 'iso_8859-1:1987']);
+  add('x-user-defined', ['x-user-defined']);
   return m;
 })();
 function textDecoderState(d) {

@@ -656,6 +656,9 @@ fn n_decode(rt: &mut Runtime, _cx: &Cx, args: &[Value]) -> NRes {
         Value::Null | Value::Undefined => String::new(),
         v => rt.to_string_lossy(v).trim().to_ascii_lowercase(),
     };
+    if label == super::text_xud::LABEL {
+        return Ok(rt.string(&super::text_xud::decode(&bytes)));
+    }
     let text = crate::page::decode_bytes(&bytes, &label, false);
     Ok(rt.string(&text))
 }

@@ -19,6 +19,7 @@ enum Enc {
     Utf16Le,
     Utf16Be,
     Win1252,
+    XUserDefined,
 }
 
 /// windows-1252 bytes 0x80..=0x9F (the rest map to the same code point).
@@ -33,7 +34,7 @@ const WIN1252: [u16; 32] = [
 fn output_bound(enc: Enc, n: usize) -> usize {
     match enc {
         Enc::Utf16Le | Enc::Utf16Be => (n / 2 + 1).saturating_mul(3),
-        Enc::Utf8 | Enc::Win1252 => n.saturating_mul(3),
+        Enc::Utf8 | Enc::Win1252 | Enc::XUserDefined => n.saturating_mul(3),
     }
 }
 
@@ -88,8 +89,9 @@ fn decode(enc: Enc, pending: &[u8], b: &[u8], fatal: bool, stream: bool) -> Resu
         Enc::Utf8 => utf8(out, r, fatal, stream),
         Enc::Utf16Le | Enc::Utf16Be => utf16(out, r, be, fatal, stream),
         Enc::Win1252 => Ok((win1252(out, r), Vec::new())),
+        Enc::XUserDefined => Ok((super::text_xud::decode_into(out, r), Vec::new())),
     };
-    if pending.is_empty() || enc == Enc::Win1252 {
+    if pending.is_empty() || enc == Enc::Win1252 || enc == Enc::XUserDefined {
         return rest(out, b);
     }
     // finish the characters that began in `pending` with the first bytes of `b` (a window
@@ -194,6 +196,7 @@ fn n_text_decode(rt: &mut Runtime, _cx: &Cx, args: &[Value]) -> NRes {
         "utf-16le" => Enc::Utf16Le,
         "utf-16be" => Enc::Utf16Be,
         "windows-1252" => Enc::Win1252,
+        super::text_xud::LABEL => Enc::XUserDefined,
         _ => Enc::Utf8,
     };
     let fatal = rt.to_boolean(arg(args, 2));

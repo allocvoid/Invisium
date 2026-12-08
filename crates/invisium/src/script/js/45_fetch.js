@@ -8,6 +8,7 @@ var pendingFetches = Object.create(null);
 function startFetch(method, url, headers, body, sameOrigin, credentials, done, inParts) {
   var flat = [];
   headers.forEach(function (v, k) { flat.push(k, v); });
+  if (NET_TRACE && body !== null && !inParts) netTrace('request', method, url, 0, headers, body);
   var id = n.fetch(method, url, flat, body, sameOrigin, credentials, !!inParts);
   pendingFetches[id] = done;
   return id;
@@ -71,6 +72,19 @@ class Headers {
   values() { return this._pairs().map(function (p) { return p[1]; })[Symbol.iterator](); }
   entries() { return this._pairs()[Symbol.iterator](); }
   [Symbol.iterator]() { return this.entries(); }
+}
+// The charset parameter of a MIME type string (lower case), or null.
+function mimeCharset(m) {
+  if (!m) return null;
+  var parts = String(m).split(';');
+  for (var i = 1; i < parts.length; i++) {
+    var eq = parts[i].indexOf('=');
+    if (eq < 0 || parts[i].slice(0, eq).trim().toLowerCase() !== 'charset') continue;
+    var v = parts[i].slice(eq + 1).trim();
+    if (v.length > 1 && v[0] === '"' && v[v.length - 1] === '"') v = v.slice(1, -1);
+    return v ? v.toLowerCase() : null;
+  }
+  return null;
 }
 function headersFromFlat(flat) {
   var h = new Headers();
@@ -306,6 +320,7 @@ class Response {
       this._stream = bytesStream(function () {
         self.bodyUsed = true;
         var d = self._data;
+        netTrace('fetch.body', self._tm, self.url, self.status, self.headers, d);
         return new Uint8Array(typeof d === 'string' ? n.encode(d) : d.slice(0));
       });
     }
@@ -318,10 +333,11 @@ class Response {
     return Promise.resolve(this._data);
   }
   // `text()` is always UTF-8, whatever the Content-Type says (the Fetch standard)
-  text() { return this._take().then(function (d) { return d === null ? '' : typeof d === 'string' ? d : n.decode(d, 'utf-8'); }); }
+  text() { var self = this; return this._take().then(function (d) { netTrace('fetch.text', self._tm, self.url, self.status, self.headers, d); return d === null ? '' : typeof d === 'string' ? d : n.decode(d, 'utf-8'); }); }
   json() { return this.text().then(function (t) { return JSON.parse(t); }); }
   arrayBuffer() {
-    return this._take().then(function (d) { return d === null ? new ArrayBuffer(0) : typeof d === 'string' ? n.encode(d) : d.slice(0); });
+    var self = this;
+    return this._take().then(function (d) { netTrace('fetch.arrayBuffer', self._tm, self.url, self.status, self.headers, d); return d === null ? new ArrayBuffer(0) : typeof d === 'string' ? n.encode(d) : d.slice(0); });
   }
   bytes() { return this.arrayBuffer().then(function (b) { return new Uint8Array(b); }); }
   blob() {
@@ -381,6 +397,7 @@ function fetch(input, init) {
       if (!ok) { reject(new TypeError('Failed to fetch')); return; }
       var r = new Response(null, { status: status, statusText: STATUS_TEXT[status] || '', headers: headersFromFlat(flat) });
       r._data = buf;
+      if (NET_TRACE) hide(r, '_tm', req.method);
       r.url = url; r.redirected = url !== req.url; r.type = 'basic';
       resolve(r);
     }, enc[2]);
@@ -453,7 +470,8 @@ class XMLHttpRequest extends EventTarget {
     this._state(2);
     // binary response types keep the bytes; the others keep only the decoded text
     if (this.responseType === 'arraybuffer' || this.responseType === 'blob') this._buf = buf;
-    else this.responseText = n.decode(buf, charset || 'utf-8');
+    else this.responseText = n.decode(buf, mimeCharset(this._mime) || charset || 'utf-8');
+    netTrace('xhr.' + (this.responseType || 'text') + (this._mime ? '(override ' + this._mime + ')' : ''), this._method, url, status, this._resp, buf);
     this._state(3);
     this._state(4);
     this._fire('load');
@@ -475,7 +493,7 @@ class XMLHttpRequest extends EventTarget {
     if (this.responseType === 'arraybuffer') return this.readyState === 4 ? this._buf : null;
     if (this.responseType === 'blob') {
       if (this.readyState !== 4 || !this._buf) return null;
-      return new Blob([this._buf], { type: (this._resp && this._resp.get('content-type')) || '' });
+      return new Blob([this._buf], { type: this._mime || (this._resp && this._resp.get('content-type')) || '' });
     }
     if (this.responseType === 'json') {
       if (this.readyState !== 4) return null;
@@ -490,7 +508,11 @@ class XMLHttpRequest extends EventTarget {
     if (this._resp) this._resp.forEach(function (v, k) { s += k + ': ' + v + '\r\n'; });
     return s;
   }
-  overrideMimeType() {}
+  // its charset (when it has one) decodes the text, `charset=x-user-defined` keeps every byte
+  overrideMimeType(m) {
+    if (this.readyState === 3 || this.readyState === 4) throw new DOMException('The response is already loading', 'InvalidStateError');
+    hide(this, '_mime', String(m));
+  }
 }
 (function () {
   var states = { UNSENT: 0, OPENED: 1, HEADERS_RECEIVED: 2, LOADING: 3, DONE: 4 };
