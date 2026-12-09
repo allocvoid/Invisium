@@ -45,14 +45,18 @@ function describe(e) {
     return 'unprintable error';
   }
 }
-// The innermost frames of an error's stack, for the console: where it was thrown.
+// The innermost frames of an error's stack, for the console: where it was thrown. The engine's
+// own frames (`invisium:`) do not count towards the three, so an error the engine throws still
+// says which page code called it.
 function whereThrown(e) {
   try {
     if (!e || typeof e.stack !== 'string') return '';
-    var lines = e.stack.split(String.fromCharCode(10)), out = [];
-    for (var i = 0; i < lines.length && out.length < 3; i++) {
+    var lines = e.stack.split(String.fromCharCode(10)), out = [], page = 0;
+    for (var i = 0; i < lines.length && page < 3 && out.length < 8; i++) {
       var l = lines[i].trim();
-      if (l.slice(0, 3) === 'at ') out.push(l.slice(3));
+      if (l.slice(0, 3) !== 'at ') continue;
+      out.push(l.slice(3));
+      if (l.indexOf('invisium:') < 0) page++;
     }
     return out.length ? ' [at ' + out.join(' < ') + ']' : '';
   } catch (x) {

@@ -166,9 +166,24 @@ fn n_frame_same_origin(rt: &mut Runtime, cx: &Cx, args: &[Value]) -> NRes {
     let own = p.origin();
     let other = match &d {
         Dest::Up(k) => p.xdoc.above.get(*k as usize - 1).cloned(),
-        Dest::Down(path) => walk(p, path).map(|q| q.origin()),
+        Dest::Down(path) => walk(p, path).map(|q| q.origin()).or_else(|| initial_blank_origin(p, path)),
     };
     Ok(Value::Bool(own != "null" && other.as_deref() == Some(own.as_str())))
+}
+
+/// A frame of this document whose document is not there yet (script has just inserted it, or
+/// its address is still loading) shows the initial blank document, which has the origin of
+/// the document that made it unless a sandbox makes it opaque: what a browser gives script
+/// that reads the frame's window at once.
+fn initial_blank_origin(p: &Page, path: &[NodeId]) -> Option<String> {
+    use crate::page::frame_msgs::{parse_sandbox, sandbox_allows, sandbox_join, SB_SAME_ORIGIN};
+    let &[n] = path else { return None };
+    let doc = p.document();
+    if !doc.is_valid(n) || !doc.is_connected(n) || doc.tag(n) != crate::atom::a::IFRAME || p.frames.contains_key(&n) {
+        return None;
+    }
+    let sandbox = sandbox_join(p.xdoc.sandbox, doc.attr(n, crate::atom::Atom::new("sandbox")).map(parse_sandbox));
+    sandbox_allows(sandbox, SB_SAME_ORIGIN).then(|| p.origin())
 }
 
 /// `frameChild(path, i)`: the node id (in its own document) of the `i`-th frame, in tree

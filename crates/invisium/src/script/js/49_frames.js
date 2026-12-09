@@ -27,7 +27,7 @@ function windowTop() {
 }
 
 function standIn(up, path) {
-  var self, loc = null;
+  var self, loc = null, hist = null;
   // anything a cross-origin window does not offer: undefined where the origins are the same
   var deny = function (k) {
     if (n.frameSameOrigin(up, path)) return undefined;
@@ -86,6 +86,7 @@ function standIn(up, path) {
       if (k === Symbol.toStringTag) return 'Window';
       // what promise resolution and a few generic checks look for: nothing
       if (typeof k !== 'string' || k === 'then') return undefined;
+      if (k === 'history' && n.frameSameOrigin(up, path)) return hist || (hist = borrowedHistory());
       return deny(k);
     },
     set: function (t, k, v) {
@@ -107,6 +108,25 @@ function standIn(up, path) {
     preventExtensions: function () { return false; },
   });
   return self;
+}
+
+// The `history` of a window of the same origin. Pages take `pushState` and `replaceState` from
+// a fresh blank frame to have versions no other script has wrapped, and call them on their own
+// `history`: called so, they act on this document's history as a browser's would. Called on
+// the other window's history itself they do nothing (that history is in another engine).
+function borrowedHistory() {
+  var mine = function (h) { return h === g.history; };
+  var o = {
+    pushState: function pushState(state, title, url) { if (mine(this)) g.history.pushState(state, title, url); },
+    replaceState: function replaceState(state, title, url) { if (mine(this)) g.history.replaceState(state, title, url); },
+    back: function back() { if (mine(this)) g.history.back(); },
+    forward: function forward() { if (mine(this)) g.history.forward(); },
+    go: function go(d) { if (mine(this)) g.history.go(d); },
+  };
+  Object.defineProperty(o, 'length', { get: function () { return 1; }, enumerable: true });
+  Object.defineProperty(o, 'state', { get: function () { return null; }, enumerable: true });
+  o.scrollRestoration = 'auto';
+  return o;
 }
 
 function upWindow(k) {

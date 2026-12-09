@@ -75,3 +75,35 @@ fn data_frame_addresses_are_held_within_a_tab_budget() {
     run(&mut t, 3, 2);
     assert_eq!(t.p.blob.share.data_frames.get(), 0);
 }
+
+/// A frame script has just inserted shows the initial blank document of the page's own origin
+/// at once (a sandboxed one an opaque origin), and a same-origin window lends its history
+/// functions: called on the page's own history they act on it, as a page that takes them from
+/// a fresh frame (to have versions nobody wrapped) expects.
+#[test]
+fn a_new_frame_is_of_its_creators_origin_at_once_and_lends_its_history() {
+    let mut t = T::new("<body><script>
+        function frame(attrs) {
+          var f = document.createElement('iframe');
+          for (var k in attrs) f.setAttribute(k, attrs[k]);
+          document.body.appendChild(f);
+          return f.contentWindow;
+        }
+        var w = frame({}), out = [];
+        try { out.push('history ' + typeof w.history + ', document ' + typeof w.document); } catch (e) { out.push('same ' + e.name); }
+        var h = w.history;
+        h.pushState.call(history, { a: 1 }, '', '/pushed?x=1');
+        out.push(location.pathname + location.search + ' ' + history.state.a);
+        h.replaceState({ b: 2 }, '', '/other');
+        out.push(location.pathname + ' ' + history.state.a + ' ' + (w.history === h));
+        try { frame({ sandbox: 'allow-scripts' }).history; out.push('sandboxed read'); } catch (e) { out.push('sandboxed ' + e.name); }
+        try { frame({ src: 'https://widget.test/w.html' }).history; out.push('loading read'); } catch (e) { out.push('loading ' + e.name); }
+        console.log(out.join(' | '));
+        </script>");
+    run(&mut t, 1, 2);
+    assert!(
+        has(&t, "log: history object, document undefined | /pushed?x=1 1 | /pushed 1 true | sandboxed SecurityError | loading read"),
+        "{:#?}",
+        t.log
+    );
+}
