@@ -7,6 +7,7 @@
 pub use invisium_draw as draw;
 pub use wgpu;
 
+mod decode_gate;
 mod gl;
 pub mod images;
 pub mod svg;
