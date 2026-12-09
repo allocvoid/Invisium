@@ -97,6 +97,87 @@ const MAX_WEB_FACES_PER_SCOPE: usize = 64;
 pub const MAX_LIVE_WEB_FACES: usize = MAX_WEB_FACES_PER_SCOPE * 4;
 /// Web font bytes the whole process may hold; a new font over it fails, old ones stay.
 pub const MAX_WEB_PROCESS: usize = 512 << 20;
+/// Tables one WOFF2 file may list (real fonts have a few dozen).
+const MAX_WOFF2_TABLES: u16 = 512;
+
+/// What a WOFF2 file's own header and table directory promise, read before the decoder runs.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Woff2Plan {
+    /// Where the brotli stream lies in the file (header offset 20, totalCompressedSize).
+    stream: std::ops::Range<usize>,
+    /// Bytes the stream must expand to: the sum of the tables' stored lengths. Read by the
+    /// tests only for now: a capped decompression that checks it needs a brotli reader this
+    /// crate cannot reach without a new dependency line.
+    #[allow(dead_code)]
+    decoded: u64,
+}
+
+/// Read and bound a WOFF2 file's header and table directory, the way the decoder crate reads
+/// them (it sizes its buffer by `decoded` before decompressing). None if the file is malformed,
+/// a collection (`ttcf`, which the crate reads through another directory), or promises more
+/// than `MAX_WEB_DECODED`. Never panics, whatever the input.
+fn woff2_precheck(data: &[u8]) -> Option<Woff2Plan> {
+    let u16_at = |o: usize| data.get(o..o + 2).map(|b| u16::from_be_bytes([b[0], b[1]]));
+    let u32_at = |o: usize| data.get(o..o + 4).map(|b| u32::from_be_bytes([b[0], b[1], b[2], b[3]]));
+    if !data.starts_with(b"wOF2") || data.len() < 48 {
+        return None;
+    }
+    let flavor = data.get(4..8)?;
+    if flavor != [0, 1, 0, 0] && flavor != b"OTTO" && flavor != b"true" {
+        return None;
+    }
+    let num_tables = u16_at(12)?;
+    let total_sfnt = u32_at(16)? as u64;
+    let compressed = u32_at(20)? as usize;
+    if num_tables == 0 || num_tables > MAX_WOFF2_TABLES || total_sfnt > MAX_WEB_DECODED as u64 || compressed == 0 {
+        return None;
+    }
+    // UIntBase128 as the crate reads it: at most 5 bytes, no leading zero byte, no overflow
+    fn base128(data: &[u8], pos: &mut usize) -> Option<u32> {
+        let mut acc = 0u32;
+        for i in 0..5 {
+            let b = *data.get(*pos)?;
+            *pos += 1;
+            if (i == 0 && b == 0x80) || acc >> 25 != 0 {
+                return None;
+            }
+            acc = (acc << 7) | (b & 0x7f) as u32;
+            if b & 0x80 == 0 {
+                return Some(acc);
+            }
+        }
+        None
+    }
+    let (mut pos, mut stored, mut original) = (48usize, 0u64, 0u64);
+    for _ in 0..num_tables {
+        let flags = *data.get(pos)?;
+        pos += 1;
+        let tag: [u8; 4] = match flags & 0x3f {
+            0x3f => {
+                let t = data.get(pos..pos + 4)?;
+                pos += 4;
+                [t[0], t[1], t[2], t[3]]
+            }
+            10 => *b"glyf",
+            11 => *b"loca",
+            _ => [0; 4],
+        };
+        let orig = base128(data, &mut pos)? as u64;
+        // glyf and loca: version 3 is the null transform; every other table: version 0
+        let transformed = if &tag == b"glyf" || &tag == b"loca" { flags & 0xc0 != 0xc0 } else { flags & 0xc0 != 0 };
+        let len = if transformed { base128(data, &mut pos)? as u64 } else { orig };
+        stored += len;
+        original += orig;
+        if stored > MAX_WEB_DECODED as u64 || original > MAX_WEB_DECODED as u64 {
+            return None;
+        }
+    }
+    let end = pos.checked_add(compressed)?;
+    if end > data.len() {
+        return None;
+    }
+    Some(Woff2Plan { stream: pos..end, decoded: stored })
+}
 /// Slots a font system's faces may keep retired and not yet reclaimed by the window: a page
 /// that cycles frames with web fonts faster than the window reclaims fails its own new fonts,
 /// not other tabs'.
@@ -794,13 +875,10 @@ impl FontSystem {
             return false;
         }
         let ttf: Vec<u8> = if data.starts_with(b"wOF2") {
-            // totalSfntSize (header offset 16) bounds the decoded size before decoding
-            let total = data.get(16..20).map(|b| u32::from_be_bytes([b[0], b[1], b[2], b[3]]) as usize);
-            if total.is_none_or(|t| t > MAX_WEB_DECODED) {
-                return false;
-            }
+            // the file's own header and table directory must promise a small result first
+            let Some(plan) = woff2_precheck(data) else { return false };
             let decoded = std::panic::catch_unwind(|| {
-                let mut input: &[u8] = data;
+                let mut input: &[u8] = &data[..plan.stream.end];
                 woff2_patched::convert_woff2_to_ttf(&mut input).ok()
             });
             match decoded {
@@ -1217,6 +1295,10 @@ impl invisium_draw::TextShaper for FontSystem {
         FontSystem::shape(self, font, size, text, 0.0, out)
     }
 }
+
+#[cfg(test)]
+#[path = "text_woff2_tests.rs"]
+mod woff2_tests;
 
 #[cfg(test)]
 mod tests {
