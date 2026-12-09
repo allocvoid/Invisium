@@ -679,8 +679,14 @@ impl Page {
                 PageAction::Notice("Cannot open an object address yet".to_string())
             }
             // a page never opens a `data:` document in a tab (as browsers refuse it): it would
-            // be a document of no origin that the user did not ask for; the tab stays
-            PageAction::Navigate { url, .. } | PageAction::Submit { url, .. } if url.trim_start().get(..5).is_some_and(|s| s.eq_ignore_ascii_case("data:")) => {
+            // be a document of no origin that the user did not ask for; the tab stays. A
+            // `data:` document the user opened may reload its own address (`location.reload()`),
+            // but not submit a form to it (an empty action names it too). (Targets come resolved
+            // by the embedder's URL parser, so this sees its normal form.)
+            PageAction::Navigate { url, .. } | PageAction::Submit { url, .. }
+                if url.trim_start().get(..5).is_some_and(|s| s.eq_ignore_ascii_case("data:"))
+                    && !matches!(&a, PageAction::Navigate { url: u, new_tab: false } if *u == self.url) =>
+            {
                 let shown: String = url.trim_start().chars().take(60).collect();
                 let text = format!("Navigation to {shown}... refused: a page may not open a data: address in a tab");
                 if self.console.len() < 5000 {

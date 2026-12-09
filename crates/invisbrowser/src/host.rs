@@ -407,7 +407,7 @@ impl PageHost {
         page.set_fonts(self.env.fonts.clone());
         page.set_stop_handle(self.stop.clone());
         if scripting {
-            page.set_cookie_access(loader::cookie_access(self.env.net.clone()));
+            page.set_cookie_access(loader::cookie_access(self.env.net.clone(), &d.url));
             page.set_script_stack(loader::SCRIPT_STACK);
             if let Some(dev) = &self.env.gl {
                 page.set_gl_device(dev.clone());

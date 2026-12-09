@@ -400,19 +400,20 @@ pub fn address_of(input: &str) -> Option<String> {
 /// actions (changing settings, choosing a proxy), so only those pages themselves may link to
 /// them; a web page asking for one is refused. Typed addresses do not pass through here.
 pub fn page_may_open(from: &str, to: &str) -> bool {
-    let is_internal = |u: &str| {
-        let t = u.trim_start_matches(|c: char| c.is_whitespace() || c.is_control());
-        t.len() >= 6 && t[..6].eq_ignore_ascii_case("invis:")
-    };
     !is_internal(to) || is_internal(from)
+}
+
+/// Is `scheme` the scheme of this address as the URL parser reads it (`invisium_net::scheme_of`:
+/// spaces and control characters around it, tabs and newlines inside it, do not count)?
+fn scheme_is(url: &str, scheme: &str) -> bool {
+    invisium_net::scheme_of(url).is_some_and(|s| s == scheme)
 }
 
 /// Is this a `blob:` address? Those name bytes inside a page, never anything on the network;
 /// the engine answers them itself and refuses to navigate to them, and the browser refuses
 /// them too, wherever an address would otherwise be fetched.
 pub fn is_object_address(url: &str) -> bool {
-    let t = url.trim_start_matches(|c: char| c.is_whitespace() || c.is_control());
-    t.as_bytes().get(..5).is_some_and(|b| b.eq_ignore_ascii_case(b"blob:"))
+    scheme_is(url, "blob")
 }
 
 /// Value of a query parameter, form-decoded.
@@ -434,7 +435,11 @@ pub type FormBody = (Vec<u8>, Option<String>);
 /// Fetch the document of a navigation. With `downloads` on, a response that is not something
 /// a tab shows (an attachment, an archive, a PDF, ...) is written to the Downloads folder
 /// instead and reported as `NetEvent::Download`; the tab then never gets a `Document`.
-pub fn fetch_document(net: &NetService, sink: &Sink, tab: u64, nav: u64, url: Url, body: Option<FormBody>, referrer: Option<Url>, downloads: bool) -> RequestHandle {
+/// `by`: the document that started the navigation (its address, and whether it was served
+/// from a local address), for a navigation page content asked for; `None` for the user's own
+/// (see `page_navigation`).
+#[allow(clippy::too_many_arguments)]
+pub fn fetch_document(net: &NetService, sink: &Sink, tab: u64, nav: u64, url: Url, body: Option<FormBody>, by: Option<(&str, bool)>, downloads: bool) -> RequestHandle {
     // `Browser::navigate` refuses object addresses before this, and the network stack's
     // policy blocks any scheme but http(s) and data
     let mut req = Request::get(url, ResourceKind::Document);
@@ -443,7 +448,7 @@ pub fn fetch_document(net: &NetService, sink: &Sink, tab: u64, nav: u64, url: Ur
         req.headers.push(("Content-Type".to_string(), content_type.unwrap_or_else(|| "application/x-www-form-urlencoded".to_string())));
         req.body = Some(b);
     }
-    req.referrer = referrer;
+    page_navigation(&mut req, by);
     // a data: address's own text is no file name: the window names it (`save_image.rs`)
     let data = req.url.scheme().eq_ignore_ascii_case("data");
     // 0 until the response has become a download, then that download's id
@@ -472,6 +477,21 @@ pub fn fetch_document(net: &NetService, sink: &Sink, tab: u64, nav: u64, url: Ur
             }
         },
     )
+}
+
+/// A tab navigation that page content started (a link, a form, a script, a new-tab link, a
+/// download that goes through navigation) names the document that started it: the network
+/// stack then decides SameSite cookies and `Sec-Fetch-Site` by it, keeps a public one from
+/// sending the tab to a local address, and sends a referrer as the referrer policy allows. A
+/// document without a web address is of no origin (cross-site to everything, no referrer).
+/// The user's own navigations (`by` is `None`: typed, a bookmark, history, Back / Forward /
+/// Reload, the browser's own pages) carry none of it.
+pub(crate) fn page_navigation(req: &mut Request, by: Option<(&str, bool)>) {
+    let Some((from, local)) = by else { return };
+    let from = Url::parse(from).ok().filter(Url::is_http);
+    req.referrer = from.clone();
+    req.navigated_by = Some(from.map_or(invisium_net::NavInitiator::Opaque, invisium_net::NavInitiator::Origin));
+    req.initiator_local = local;
 }
 
 /// A decoded image is on the GPU as `id`: tell the page (its elements then hear `load`). Its
@@ -736,8 +756,7 @@ fn fetch_for(net: &NetService, sink: &Sink, tab: u64, nav: u64, page: &mut Page,
 
 /// A `data:` address (which a page never opens in a tab).
 pub fn is_data_address(url: &str) -> bool {
-    let t = url.trim_start_matches(|c: char| c.is_whitespace() || c.is_control());
-    t.get(..5).is_some_and(|s| s.eq_ignore_ascii_case("data:"))
+    scheme_is(url, "data")
 }
 
 /// The request of a download a page asked for, stamped with who asked (`None`: one of the
@@ -752,8 +771,7 @@ pub(crate) fn download_request(url: Url, asker: Option<&Asker>) -> Request {
 
 /// An address of the browser's own pages (`invis:`).
 pub(crate) fn is_internal(url: &str) -> bool {
-    let t = url.trim_start_matches(|c: char| c.is_whitespace() || c.is_control());
-    t.get(..6).is_some_and(|s| s.eq_ignore_ascii_case("invis:"))
+    scheme_is(url, "invis")
 }
 
 /// The address that names a document of no origin to the network stack.
@@ -907,18 +925,25 @@ pub fn fetch_result(result: Result<Response, NetError>) -> Option<FetchResult> {
 }
 
 /// `document.cookie` backed by the network stack's jar (which never shows `HttpOnly` cookies
-/// to script and applies the cookie policy and partitioning).
-pub fn cookie_access(net: Arc<NetService>) -> CookieAccess {
+/// to script and applies the cookie policy and partitioning) for the documents of the tab
+/// whose document is at `tab_doc` (the hooks are handed down to its frames). Each document is
+/// judged as its network requests are (`tab_top`): a frame of another site is third party
+/// under the tab's document, so under the default policy it reads "" and its writes are
+/// dropped, and where partitioned cookies are allowed it sees the partition of (the tab's
+/// site, its own). The browser's own pages have none.
+pub fn cookie_access(net: Arc<NetService>, tab_doc: &str) -> CookieAccess {
     let reader = net.clone();
+    let top = Rc::new(tab_top(tab_doc));
+    let writer_top = top.clone();
     (
-        Rc::new(move |doc: &str| match Url::parse(doc) {
-            Ok(u) if u.is_http() => reader.script_cookies(&u, &u),
+        Rc::new(move |doc: &str| match (Url::parse(doc), top.as_ref()) {
+            (Ok(u), Some(top)) if u.is_http() => reader.script_cookies(&u, top),
             _ => String::new(),
         }),
         Rc::new(move |doc: &str, cookie: &str| {
-            if let Ok(u) = Url::parse(doc) {
+            if let (Ok(u), Some(top)) = (Url::parse(doc), writer_top.as_ref()) {
                 if u.is_http() {
-                    net.set_script_cookie(&u, &u, cookie);
+                    net.set_script_cookie(&u, top, cookie);
                 }
             }
         }),
@@ -1011,6 +1036,13 @@ pub fn error_html(err: &NetError, url: &str) -> String {
         NetError::Blocked(BlockReason::ThirdParty) => ("Blocked by your third-party policy", "Your settings do not allow this request.".into(), false),
         NetError::Blocked(BlockReason::Scheme) => ("Unsupported address", "InvisBrowser only opens http, https and data addresses.".into(), false),
         NetError::Blocked(BlockReason::MixedContent) => ("Blocked: insecure content", "A secure page tried to load this over plain HTTP.".into(), false),
+        // only a page's own navigation is ever refused this way (the user's are free): no retry
+        // button, the address stays as text to copy and type in if it was meant
+        NetError::Blocked(BlockReason::PrivateNetwork) => (
+            "A page tried to open an address on your local network",
+            "A web page tried to send this tab to a device on your local network (a router, a printer, this computer). InvisBrowser refused it. If you meant to go there, copy the address below and type or paste it into the address bar yourself.".into(),
+            false,
+        ),
         // reasons the network stack adds later (cross-origin and local-network protection)
         #[allow(unreachable_patterns)]
         NetError::Blocked(_) => ("Blocked by a protection", "InvisBrowser refused this request to protect another site's data or your local network.".into(), false),

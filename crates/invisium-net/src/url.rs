@@ -83,6 +83,14 @@ fn is_opaque_scheme(s: &str) -> bool {
     matches!(s, "data" | "about" | "invis" | "javascript" | "mailto" | "blob")
 }
 
+/// The scheme of `input` as `Url::parse` reads it, lowercase: after the same cleaning (control
+/// characters and spaces around it, tabs and newlines anywhere, do not count). `None` if it has
+/// none. The one test of "is this a `data:` (`blob:`, ...) address" for text not parsed yet.
+pub fn scheme_of(input: &str) -> Option<String> {
+    let s = clean(input);
+    scheme_end(&s).map(|end| s[..end].to_ascii_lowercase())
+}
+
 fn clean(input: &str) -> String {
     input
         .trim_matches(|c: char| c <= ' ')

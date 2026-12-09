@@ -2,7 +2,7 @@
 //! or link-local targets. Pure classification of hosts and addresses; `service.rs` applies it
 //! to every hop and `connect.rs` to the addresses a name resolved to (DNS rebinding).
 
-use crate::types::{BlockReason, NetError};
+use crate::types::{BlockReason, NavInitiator, NetError};
 use crate::url::Url;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 
@@ -158,6 +158,18 @@ pub(crate) fn guards_for(
 ) -> bool {
     let guarded = |page: &Url, local: bool| !local && guards(Some(page));
     top_level.is_some_and(|top| guarded(top, top_local) || initiator.is_some_and(|i| guarded(i, initiator_local)))
+}
+
+/// `guards` for a top-level navigation that a document started (`by`, `local` as for
+/// `guards_for`): a public document may not send the tab to a local address. A document of no
+/// origin is local only by its flag.
+pub(crate) fn guards_navigation(by: Option<&NavInitiator>, local: bool) -> bool {
+    match by {
+        None => false,
+        Some(_) if local => false,
+        Some(NavInitiator::Origin(page)) => guards(Some(page)),
+        Some(NavInitiator::Opaque) => true,
+    }
 }
 
 fn refused() -> NetError {

@@ -224,3 +224,32 @@ fn a_frame_that_navigates_itself_asks_as_itself() {
     assert_eq!(referer, format!("{base}/frame"), "{next}");
 }
 
+
+#[test]
+fn document_cookie_of_a_frame_is_judged_under_the_tabs_document() {
+    use invisium_net::{CookiePolicy, ThirdPartyPolicy};
+    let at = |u: &str| Url::parse(u).unwrap();
+    let (tab, frame) = ("https://example.test/page", "https://w.test/x");
+    for (cookies, third_party) in [(CookiePolicy::FirstPartyOnly, ThirdPartyPolicy::BlockCookies), (CookiePolicy::AllowPartitioned, ThirdPartyPolicy::Allow)] {
+        let net = Arc::new(NetService::new(invisium_net::NetConfig { https_only: false, cookies, third_party, ..Default::default() }));
+        // the frame's site has a cookie of its own, set when it was the tab's document
+        net.set_script_cookie(&at(frame), &at(frame), "own=1");
+        let (get, set) = cookie_access(net.clone(), tab);
+        set(tab, "t=1");
+        // (a document embedded cross-site may only plant SameSite=None cookies)
+        set(frame, "f=1; SameSite=None; Secure");
+        let (in_tab, in_frame) = (get(tab), get(frame));
+        assert_eq!(in_tab, "t=1", "{cookies:?}");
+        if cookies == CookiePolicy::FirstPartyOnly {
+            // default: a frame of another site is third party, reads nothing, writes nothing
+            assert_eq!(in_frame, "", "{cookies:?}");
+        } else {
+            // partitioned: the partition of (the tab's site, the frame's), never its own
+            assert_eq!(in_frame, "f=1", "{cookies:?}");
+        }
+        assert_eq!(net.script_cookies(&at(frame), &at(frame)), "own=1", "{cookies:?}: its own partition is untouched");
+        // the browser's own pages have no cookies for anything framed in them
+        let (get, _) = cookie_access(net.clone(), "invis://settings/");
+        assert_eq!(get(tab), "");
+    }
+}

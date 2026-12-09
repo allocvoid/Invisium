@@ -49,6 +49,10 @@ fn cookie_access_is_a_question_of_each_documents_own_origin() {
     let inner = d.page.take_frame_requests().pop().expect("the web frame inside");
     d.page.frame_loaded(inner.node, &inner.url, "<script>console.log('web [' + document.cookie + ']');</script>", false);
     run(&mut t, 3, 2);
+    // The engine's part only: an opaque document never asks, a web document asks the jar for
+    // its own address (this stand-in jar answers every address). What a web frame of another
+    // site than the tab's is then told is the embedder's jar, under the tab's document:
+    // `invisbrowser` `loader::cookie_access` (nothing by default, its partition where allowed).
     assert!(has(&t, "log: data []") && has(&t, "log: web [k=v]"), "{:#?}", t.log);
 }
 
@@ -72,4 +76,22 @@ fn a_blob_document_made_by_an_opaque_document_is_opaque() {
     t.p.for_each_page(&mut |p| origins.push((p.frame_depth, p.url.get(..5).unwrap_or("").to_string(), p.origin())));
     let blob = origins.iter().find(|o| o.0 == 2).unwrap_or_else(|| panic!("{origins:?}"));
     assert_eq!((blob.1.as_str(), blob.2.as_str()), ("blob:", "null"));
+}
+
+#[test]
+fn a_data_document_the_user_opened_may_reload_itself_and_nothing_more() {
+    let me = "data:text/html,<form id=f></form>";
+    let mut t = T::new("");
+    t.p = Page::new(me, "<body><form id=f></form>", super::tests::join(), (800.0, 600.0), crate::page::PageConfig { scripting: true, ..Default::default() });
+    run(&mut t, 1, 1);
+    t.p.eval("location.reload();");
+    run(&mut t, 2, 1);
+    assert_eq!(t.p.take_action(), Some(crate::page::PageAction::Navigate { url: me.to_string(), new_tab: false }));
+    // another data: address, and a form with no action (which names the document itself)
+    for code in ["location.href = 'data:text/html,other';", "document.getElementById('f').submit();"] {
+        t.p.eval(code);
+        run(&mut t, 3, 1);
+        let a = t.p.take_action();
+        assert!(matches!(a, None | Some(crate::page::PageAction::None)), "{code}: {a:?}");
+    }
 }

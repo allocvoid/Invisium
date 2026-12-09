@@ -79,11 +79,6 @@ impl Tab {
         self.docs.iter().rev().find(|d| d.0 == nav).map(|d| d.1.as_str())
     }
 
-    /// The network stack said the tab's current document came from a local address.
-    pub(crate) fn doc_local(&self) -> bool {
-        self.docs.back().is_some_and(|d| d.2)
-    }
-
     /// The window sent the tab a user gesture within `GESTURE_FOR`.
     pub(crate) fn recent_gesture(&self) -> bool {
         self.gesture.is_some_and(|t| t.elapsed() < GESTURE_FOR)
@@ -356,6 +351,11 @@ impl Browser {
     }
 
     pub fn new_tab(&mut self, url: &str) -> usize {
+        self.new_tab_by(url, None)
+    }
+
+    /// `new_tab` for page content (`by`: see `navigate_by`).
+    pub(crate) fn new_tab_by(&mut self, url: &str, by: Option<(&str, bool)>) -> usize {
         let id = self.next_tab;
         self.next_tab += 1;
         let pages = self.make_pages(id);
@@ -384,7 +384,7 @@ impl Browser {
             keep_view: None,
         });
         let idx = self.tabs.len() - 1;
-        self.navigate(idx, url, true, None);
+        self.navigate_by(idx, url, true, None, by);
         idx
     }
 
@@ -532,6 +532,15 @@ impl Browser {
 
     /// Go to `input` (an address, search terms, or an `invis://` page).
     pub fn navigate(&mut self, idx: usize, input: &str, push: bool, body: Option<loader::FormBody>) {
+        self.navigate_by(idx, input, push, body, None)
+    }
+
+    /// `navigate` for page content: `by` is the document that asked (its address and whether
+    /// it was served from a local address; see `loader::page_navigation`). Every navigation
+    /// the user makes goes through `navigate` with nobody named. That includes Back / Forward /
+    /// Reload of an entry page content once created: the user chose it again, so it is sent as
+    /// theirs (SameSite=Strict cookies too), as browsers do.
+    pub(crate) fn navigate_by(&mut self, idx: usize, input: &str, push: bool, body: Option<loader::FormBody>, by: Option<(&str, bool)>) {
         // the engine refuses these itself; this is the browser's own guard (a typed address,
         // a new tab, anything that got past it)
         if loader::is_object_address(input) {
@@ -600,8 +609,7 @@ impl Browser {
         }
         match Url::parse(&url) {
             Ok(parsed) => {
-                let referrer = None; // typed and link navigations start clean; the policy layer adds what is allowed
-                let h = loader::fetch_document(&self.net, &self.sink, self.tabs[idx].id, nav, parsed, body, referrer, true);
+                let h = loader::fetch_document(&self.net, &self.sink, self.tabs[idx].id, nav, parsed, body, by, true);
                 let tab = &mut self.tabs[idx];
                 tab.doc_handle = Some(h);
                 tab.doc_pending = true;

@@ -296,7 +296,7 @@ impl Browser {
                 self.navigate_from_page(idx, from, &url, None, new_tab && user);
             }
             Ask::Submit { url, body, content_type } => {
-                self.navigate_from_page(idx, from, &url, body.map(|b| (b, content_type)), false);
+                self.page_navigation(idx, from, &url, body.map(|b| (b, content_type)), false, true);
             }
             Ask::Download { url, name, mime, body, by, by_local } => self.download_from_page_by(idx, from, Some((&by, by_local)), &url, &name, body, &mime),
             Ask::Notice(text) => {
@@ -347,7 +347,7 @@ impl Browser {
             refuse(self, "Download refused: the object address names nothing");
             return;
         }
-        let data = url.trim_start().get(..5).is_some_and(|s| s.eq_ignore_ascii_case("data:"));
+        let data = loader::is_data_address(url);
         let page_made = body.is_some() || data;
         let size = body.map_or(if data { url.len() as u64 } else { 0 }, |b| b.1);
         if page_made {
@@ -380,7 +380,9 @@ impl Browser {
         let id = match Url::parse(url) {
             Ok(u) => {
                 // who asks: as for every other request of the page (the tab's document is the top)
-                let (tab_doc, tab_local) = self.tabs.get(idx).map_or((String::new(), false), |t| (t.url.clone(), t.doc_local()));
+                // (the committed document, not `url`: that is a pending target, or the address
+                // a navigation that became a download was shown at)
+                let (tab_doc, tab_local) = self.tabs.get(idx).and_then(|t| t.docs.back()).map_or((String::new(), false), |d| (d.1.clone(), d.2));
                 let from_origin = Url::parse(from).ok().filter(|f| f.is_http()).map_or_else(|| "null".to_string(), |f| f.origin());
                 let (by, by_local) = by.map_or((from_origin.as_str(), from == tab_doc && tab_local), |(o, l)| (o, l));
                 let asker = loader::download_asker(&tab_doc, tab_local, by, by_local);

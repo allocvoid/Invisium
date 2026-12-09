@@ -15,22 +15,33 @@ impl Browser {
     /// A navigation asked for by page content (a link, a form, a script) of the page at `from`.
     /// Returns the tab the navigation went to, or `None` if it was refused.
     pub fn navigate_from_page(&mut self, idx: usize, from: &str, url: &str, body: Option<loader::FormBody>, new_tab: bool) -> Option<usize> {
+        self.page_navigation(idx, from, url, body, new_tab, false)
+    }
+
+    /// `navigate_from_page`; `form`: a form submission (never to a `data:` address, not even
+    /// the document's own).
+    pub(crate) fn page_navigation(&mut self, idx: usize, from: &str, url: &str, body: Option<loader::FormBody>, new_tab: bool, form: bool) -> Option<usize> {
         if !loader::page_may_open(from, url) {
             self.status = Some("Blocked: a web page tried to open an internal browser page".into());
             self.changed = true;
             return None;
         }
         // (the engine refuses it already, with a console line: a page never opens a `data:`
-        // document in a tab, in this one or a new one)
-        if loader::is_data_address(url) {
+        // document in a tab, in this one or a new one; a `data:` document the user opened may
+        // reload its own address)
+        if loader::is_data_address(url) && (new_tab || form || url != from) {
             self.status = Some("Blocked: a web page tried to open a data: address".into());
             self.changed = true;
             return None;
         }
+        // who asks: the asking document as the tab knows it (its address space too); the
+        // browser's own pages navigate as the user
+        let local = self.tabs[idx].docs.iter().rev().find(|d| d.1 == from).is_some_and(|d| d.2);
+        let by = (!loader::is_internal(from)).then_some((from, local));
         if new_tab {
-            Some(self.new_tab(url))
+            Some(self.new_tab_by(url, by))
         } else {
-            self.navigate(idx, url, true, body);
+            self.navigate_by(idx, url, true, body, by);
             Some(idx)
         }
     }

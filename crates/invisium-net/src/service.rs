@@ -567,7 +567,12 @@ async fn run(inner: &Inner, req: Request, mut on_head: Option<OnHead>) -> Result
     if script && top.is_none() {
         return Err(NetError::Blocked(BlockReason::Cors));
     }
-    let guard_local = privnet::guards_for(top, req.top_local, req.initiator.as_ref(), req.initiator_local);
+    // A top-level navigation that page content started (a link, a form, a script): the
+    // document that started it decides its SameSite cookies, its `Sec-Fetch-*` and whether it
+    // may reach the local network. One the user made has no `navigated_by` and none of this.
+    let page_nav = top.is_none() && req.kind == ResourceKind::Document && req.navigated_by.is_some();
+    let guard_local = privnet::guards_for(top, req.top_local, req.initiator.as_ref(), req.initiator_local)
+        || (page_nav && privnet::guards_navigation(req.navigated_by.as_ref(), req.initiator_local));
     let mut url = req.url.clone();
     let mut method = req.method;
     let mut body = req.body.clone();
@@ -619,7 +624,9 @@ async fn run(inner: &Inner, req: Request, mut on_head: Option<OnHead>) -> Result
         let cookies_ok = hop.cookies && policy::cookies_allowed(&cfg, third || opaque_asker);
         let cross_site = third
             || opaque_asker
-            || (top.is_none() && req.referrer.as_ref().is_some_and(|r| !same_site(r, &url)));
+            || (top.is_none() && req.referrer.as_ref().is_some_and(|r| !same_site(r, &url)))
+            // (`site`: the farthest of every hop so far, 2 = cross-site; a chain with one such hop is)
+            || (page_nav && site == 2);
         let ctx = Ctx {
             partition: &partition,
             url: &url,
@@ -669,7 +676,7 @@ async fn run(inner: &Inner, req: Request, mut on_head: Option<OnHead>) -> Result
                 fetch_site: req
                     .navigated_by
                     .as_ref()
-                    .filter(|_| req.kind == ResourceKind::Frame && policy::trustworthy(&url))
+                    .filter(|_| (req.kind == ResourceKind::Frame || page_nav) && policy::trustworthy(&url))
                     .map(|_| policy::SITES[site]),
             },
         );

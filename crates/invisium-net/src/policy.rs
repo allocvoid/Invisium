@@ -243,8 +243,9 @@ pub(crate) fn build_request(cfg: &NetConfig, o: &Outgoing<'_>) -> Vec<u8> {
     // what every current browser says of a frame's document; servers that hand out content
     // only to be embedded (live code examples) decide by it
     // (all three or none: only where the relation is known and the address trustworthy)
-    if let (ResourceKind::Frame, Some(site)) = (o.kind, o.fetch_site) {
-        push("Sec-Fetch-Dest", "iframe");
+    // (and of a tab's document that page content navigated to)
+    if let (ResourceKind::Frame | ResourceKind::Document, Some(site)) = (o.kind, o.fetch_site) {
+        push("Sec-Fetch-Dest", if o.kind == ResourceKind::Frame { "iframe" } else { "document" });
         push("Sec-Fetch-Mode", "navigate");
         push("Sec-Fetch-Site", site);
     }

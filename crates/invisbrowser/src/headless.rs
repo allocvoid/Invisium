@@ -39,10 +39,20 @@ fn event_nav(e: &NetEvent) -> u64 {
     }
 }
 
+/// May headless mode follow a navigation that the page at `from` asked for (`form`: a form
+/// submission)? As the window: never to the browser's own pages, an object address or a
+/// `data:` document (a `data:` document may reload its own address, not submit a form to it).
+pub(crate) fn may_follow(from: &str, target: &str, form: bool) -> bool {
+    !target.is_empty()
+        && loader::page_may_open(from, target)
+        && !loader::is_object_address(target)
+        && !(loader::is_data_address(target) && (form || target != from))
+}
+
 /// Fetch the document at `url` (following internal redirects) and turn it into markup; `url`
 /// is updated to where the document really came from. `Err` is the process exit code.
 #[allow(clippy::too_many_arguments)]
-fn load_document(
+pub(crate) fn load_document(
     net: &NetService,
     sink: &Sink,
     rx: &mpsc::Receiver<NetEvent>,
@@ -52,6 +62,7 @@ fn load_document(
     nav: u64,
     deadline: Instant,
     dump: bool,
+    by: Option<(&str, bool)>,
 ) -> Result<(String, bool), i32> {
     let mut hops = 0;
     let mut body = body;
@@ -77,7 +88,7 @@ fn load_document(
                 return Err(1);
             }
         };
-        let _h = loader::fetch_document(net, sink, 1, nav, parsed, body.take(), None, false);
+        let _h = loader::fetch_document(net, sink, 1, nav, parsed, body.take(), by, false);
         loop {
             let left = deadline.saturating_duration_since(Instant::now());
             match rx.recv_timeout(left) {
@@ -157,7 +168,7 @@ pub fn run(args: &[String]) -> i32 {
     // ── the document ──
     let mut url = address;
     let mut nav: u64 = 1;
-    let (html, mut served_local) = match load_document(&net, &sink, &rx, &mut settings, &mut url, None, nav, deadline, dump) {
+    let (html, mut served_local) = match load_document(&net, &sink, &rx, &mut settings, &mut url, None, nav, deadline, dump, None) {
         Ok(h) => h,
         Err(code) => return code,
     };
@@ -165,7 +176,7 @@ pub fn run(args: &[String]) -> i32 {
     let mut page = Page::new(&url, &html, loader::url_join(), viewport, cfg.clone());
     page.set_fonts(fonts.clone());
     if scripting {
-        page.set_cookie_access(loader::cookie_access(net.clone()));
+        page.set_cookie_access(loader::cookie_access(net.clone(), &url));
         page.set_script_stack(loader::SCRIPT_STACK);
     }
     let mut renderer = match pollster::block_on(Renderer::new_headless(
@@ -210,17 +221,17 @@ pub fn run(args: &[String]) -> i32 {
             console.extend(page.take_console());
             workers.sync(&mut page, served_local);
             if let Some(action) = page.take_action() {
-                let (target, body) = match action {
-                    invisium::page::PageAction::Navigate { url, .. } => (url, None),
-                    invisium::page::PageAction::Submit { url, body, content_type } => (url, body.map(|b| (b, content_type))),
+                let (target, body, form) = match action {
+                    invisium::page::PageAction::Navigate { url, .. } => (url, None, false),
+                    invisium::page::PageAction::Submit { url, body, content_type } => (url, body.map(|b| (b, content_type)), true),
                     invisium::page::PageAction::Download { url, .. } => {
                         // headless mode never writes downloads
                         eprintln!("page asked to download {url}; not saved in headless mode");
                         continue;
                     }
-                    _ => (String::new(), None),
+                    _ => (String::new(), None, false),
                 };
-                if target.is_empty() || script_hops >= 4 || !loader::page_may_open(&page.url, &target) || loader::is_object_address(&target) || loader::is_data_address(&target) {
+                if script_hops >= 4 || !may_follow(&page.url, &target, form) {
                     eprintln!("script asked to navigate to {target}; not followed");
                 } else {
                     // leave this page: results still in flight for it are ignored from here on
@@ -230,7 +241,9 @@ pub fn run(args: &[String]) -> i32 {
                         eprintln!("script navigated to {target}");
                     }
                     url = target;
-                    let (html, local) = match load_document(&net, &sink, &rx, &mut settings, &mut url, body, nav, deadline, dump) {
+                    // (asked for by the page: sent as its navigation, see `loader::page_navigation`)
+                    let by = Some((page.url.as_str(), served_local));
+                    let (html, local) = match load_document(&net, &sink, &rx, &mut settings, &mut url, body, nav, deadline, dump, by) {
                         Ok(h) => h,
                         Err(code) => return code,
                     };
@@ -240,7 +253,7 @@ pub fn run(args: &[String]) -> i32 {
                     handles.clear();
                     counts.outstanding = 0;
                     page = Page::new(&url, &html, loader::url_join(), viewport, cfg.clone());
-                    page.set_cookie_access(loader::cookie_access(net.clone()));
+                    page.set_cookie_access(loader::cookie_access(net.clone(), &url));
                     page.set_fonts(fonts.clone());
                     page.set_script_stack(loader::SCRIPT_STACK);
                     page.set_gl_device(renderer.gl_device());

@@ -36,7 +36,7 @@ pub use filename::sanitize_file_name;
 pub use psl::{registrable_domain, same_site};
 pub use service::{NetService, RequestHandle};
 pub use types::*;
-pub use url::{form_urlencode, parse_data_url, percent_decode, Url, UrlError};
+pub use url::{form_urlencode, parse_data_url, percent_decode, scheme_of, Url, UrlError};
 pub use ws::WsHandle;
 
 #[cfg(test)]
@@ -91,6 +91,8 @@ mod tests_h2wire;
 mod tests_http;
 #[cfg(test)]
 mod tests_m2;
+#[cfg(test)]
+mod tests_page_nav;
 #[cfg(test)]
 mod tests_policy;
 #[cfg(test)]
