@@ -314,7 +314,7 @@ impl Browser {
             tabs: self
                 .tabs
                 .iter()
-                .map(|t| TabInfo { id: t.id, title: t.title.clone(), url: t.url.clone(), loading: t.loading(), security: self.security(&t.url), blocked: t.blocked })
+                .map(|t| TabInfo { id: t.id, title: t.title.clone(), url: t.address().to_string(), loading: t.loading(), security: self.security(t.address()), blocked: t.blocked })
                 .collect(),
             active: self.active,
             can_back: active.is_some() && self.back_target(self.active).is_some(),

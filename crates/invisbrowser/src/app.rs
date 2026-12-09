@@ -93,6 +93,15 @@ impl Tab {
     pub fn loading(&self) -> bool {
         self.doc_pending || self.state.loading
     }
+
+    /// The address to show for the tab: a navigation page content asked shows nothing of its
+    /// target until its document is shown; the address is the document's still on screen.
+    pub fn address(&self) -> &str {
+        match self.pending.base() {
+            Some(s) if self.pending.by_page => &s.url,
+            _ => &self.url,
+        }
+    }
 }
 
 /// A file being saved, or one that was.
@@ -622,6 +631,7 @@ impl Browser {
         }
         // (an entry it does not add is made again by it once its document is put there: `install`)
         tab.pending.asked = Some((nav, by.clone()));
+        tab.pending.by_page = by.is_some();
         tab.url = url.clone();
         if let Some(html) = internal_html {
             self.install(idx, nav, url, html, true, false);

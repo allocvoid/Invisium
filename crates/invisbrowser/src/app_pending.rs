@@ -46,6 +46,9 @@ pub(crate) struct Pending {
     /// The latest navigation, and who asked for it (`nav_by.rs`): its document makes the
     /// entry it is put in that asker's (`Browser::install_doc`).
     pub(crate) asked: Option<(u64, Option<crate::nav_by::NavBy>)>,
+    /// The latest navigation was asked by page content: until it commits, the address shown
+    /// stays that of the document still on screen (`Tab::address`).
+    pub(crate) by_page: bool,
 }
 
 const MAX_INSTALLED: usize = 4;

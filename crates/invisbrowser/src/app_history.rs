@@ -300,7 +300,8 @@ impl Browser {
             return;
         }
         let d = &t.same_doc;
-        if !d.activated(nav) {
+        let script = !d.activated(nav);
+        if script {
             let undoes = d.user_move.is_some_and(|(at, dir)| at.elapsed() < UNDO_FOR && dir == -delta.signum());
             if delta > 0 || undoes {
                 return;
@@ -315,17 +316,31 @@ impl Browser {
         if self.traverse_same_doc(idx, to) {
             return;
         }
-        self.go_to_entry(idx, to);
+        // a move no user asked for loads an entry the user asked for as the document that
+        // moved (the page may have rewritten its address: `replaceState`)
+        let asker = script.then(|| {
+            let t = &self.tabs[idx];
+            let d = t.docs.iter().rev().find(|d| d.0 == nav);
+            let from = d.map_or(t.url.as_str(), |d| d.1.as_str());
+            crate::nav_by::NavBy::document(from, d.is_some_and(|d| d.2), None, Some((t.id, nav)))
+        });
+        self.go_to_entry_as(idx, to, asker);
     }
 
     /// Load history entry `to` of tab `idx` (Back / Forward / `history.go` to another
     /// document).
     pub(crate) fn go_to_entry(&mut self, idx: usize, to: usize) {
+        self.go_to_entry_as(idx, to, None);
+    }
+
+    /// `go_to_entry`; an entry the user asked for is loaded as `asker` if one is given (a
+    /// script's move).
+    fn go_to_entry_as(&mut self, idx: usize, to: usize, asker: Option<crate::nav_by::NavBy>) {
         self.nav_begins(idx);
         let nav = self.tabs[idx].nav;
         let url = self.tabs[idx].history[to].clone();
         // (as whoever asked for that entry: `nav_by.rs`)
-        let by = self.tabs[idx].history.by(to).cloned();
+        let by = self.tabs[idx].history.by(to).cloned().or(asker);
         self.tabs[idx].pos = to;
         self.navigate_by(idx, &url, false, None, by);
         self.unless_started(idx, nav);

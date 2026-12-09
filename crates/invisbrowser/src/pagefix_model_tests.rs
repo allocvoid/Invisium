@@ -877,3 +877,81 @@ fn random_sequences_keep_the_history_invariants() {
     let a = &all;
     assert!(a.hand_backs > 100 && a.commits > 100 && a.restarts > 10 && a.refused > 10 && a.early_shown > 0 && a.stop_gap_calls > 0 && a.path_changes > 10 && a.cross_origin_refused > 10 && a.at_cap > 100 && a.page_replays > 10, "{all:?}");
 }
+
+// ---------------------------------------------------------------- NAVFIX: the address shown
+
+/// The address bar and lock of tab `idx` as the chrome shows them.
+fn shown_address(b: &Browser, idx: usize) -> (String, invis_chrome::Security) {
+    let id = b.tabs[idx].id;
+    let s = b.chrome_state();
+    let t = s.tabs.iter().find(|t| t.id == id).expect("tab");
+    (t.url.clone(), t.security.clone())
+}
+
+/// A tab showing `url`, committed (nothing fetched: `no_network`).
+fn committed_tab(b: &mut Browser, url: &str) -> usize {
+    b.no_network = true;
+    let idx = b.new_tab("invis://newtab");
+    b.active = idx;
+    b.navigate(idx, url, true, None);
+    shown_now(b, idx, url, "<body>a");
+    let nav = b.tabs[idx].nav;
+    b.from_page(idx, FromPage::Committed { nav });
+    assert!(!b.tabs[idx].pending.under_way());
+    idx
+}
+
+#[test]
+fn a_page_asked_navigation_shows_its_target_only_once_committed() {
+    use invis_chrome::Security;
+    let old = "http://a.test/a";
+    let to = "https://bank.test:8443/";
+    for end in ["commit", "stop"] {
+        let (mut b, _rx) = browser();
+        let idx = committed_tab(&mut b, old);
+        b.navigate_by(idx, to, true, None, Some(NavBy::unknown()));
+        assert!(b.tabs[idx].pending.under_way(), "{end}");
+        assert_eq!(shown_address(&b, idx), (old.to_string(), Security::Insecure), "{end}: while the asker is on screen");
+        assert_eq!(b.tabs[idx].address(), old, "{end}");
+        if end == "commit" {
+            shown_now(&mut b, idx, to, "<body>bank");
+            let nav = b.tabs[idx].nav;
+            b.from_page(idx, FromPage::Committed { nav });
+            assert_eq!(shown_address(&b, idx), (to.to_string(), Security::Secure));
+        } else {
+            b.stop(idx);
+            assert_eq!(shown_address(&b, idx), (old.to_string(), Security::Insecure));
+            assert_eq!(b.tabs[idx].url, old);
+        }
+    }
+}
+
+#[test]
+fn a_navigation_the_user_asked_for_shows_its_target_at_once() {
+    use invis_chrome::Security;
+    let (mut b, _rx) = browser();
+    let idx = committed_tab(&mut b, "http://a.test/a");
+    b.navigate(idx, "https://bank.test:8443/", true, None);
+    assert!(b.tabs[idx].pending.under_way());
+    assert_eq!(shown_address(&b, idx), ("https://bank.test:8443/".to_string(), Security::Secure));
+    b.stop(idx);
+    assert_eq!(shown_address(&b, idx), ("http://a.test/a".to_string(), Security::Insecure));
+}
+
+#[test]
+fn a_scripts_back_to_an_entry_the_user_asked_for_asks_as_the_page() {
+    let (mut b, _rx) = browser();
+    let idx = web_tab(&mut b, &["a", "b"]);
+    assert_eq!(b.tabs[idx].history.by(1), None, "the user asked for a");
+    let shown = b.tabs[idx].state.nav;
+    b.from_page(idx, FromPage::HistoryGo { nav: shown, delta: -1 });
+    let t = &b.tabs[idx];
+    assert_eq!(t.pos, 1);
+    let by = t.pending.asked.as_ref().and_then(|a| a.1.clone()).expect("asked as the page");
+    assert_eq!(by.from, "https://a.test/b");
+    // the user's own Back is the user's
+    let (mut b, _rx) = browser();
+    let idx = web_tab(&mut b, &["a", "b"]);
+    b.back(idx);
+    assert_eq!(b.tabs[idx].pending.asked.as_ref().map(|a| a.1.clone()), Some(None));
+}

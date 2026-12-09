@@ -198,10 +198,10 @@ impl App {
     fn sync(&mut self) {
         self.state = self.browser.chrome_state();
         if let Some(tab) = self.browser.tabs.get(self.browser.active) {
-            if tab.id != self.shown_tab || tab.url != self.shown_address {
+            if tab.id != self.shown_tab || tab.address() != self.shown_address {
                 self.shown_tab = tab.id;
-                self.shown_address = tab.url.clone();
-                let shown = if tab.url == "invis://newtab" { "" } else { tab.url.as_str() };
+                self.shown_address = tab.address().to_string();
+                let shown = if tab.address() == "invis://newtab" { "" } else { tab.address() };
                 self.chrome.set_address(shown);
             }
             if let Some(w) = &self.window {
