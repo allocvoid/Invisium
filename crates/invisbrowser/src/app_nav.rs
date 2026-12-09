@@ -43,6 +43,11 @@ impl Browser {
             self.changed = true;
             return None;
         }
+        // never the address bar's fix-up or its search: not an address a tab goes to, nothing
+        // happens (`page_target.rs`)
+        if !crate::page_target::page_may_go(from, url) {
+            return None;
+        }
         // (the engine refuses it already, with a console line: a page never opens a `data:`
         // document in a tab, in this one or a new one; a `data:` document the user opened may
         // reload its own address)

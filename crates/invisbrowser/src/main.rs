@@ -73,6 +73,9 @@ mod host_redraw;
 mod pagefix_tests;
 #[cfg(test)]
 mod pagefix_model_tests;
+mod page_target;
+#[cfg(test)]
+mod page_target_tests;
 
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();

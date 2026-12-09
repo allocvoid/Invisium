@@ -558,6 +558,10 @@ impl Browser {
             self.notice = Some(("Cannot open an object address yet".into(), Some(Instant::now() + NOTICE_STAYS)));
             return;
         }
+        // a page's (a replay of its entry too) is never the address bar's fix-up or search
+        if by.as_ref().is_some_and(|b| !crate::page_target::page_may_go(&b.from, input)) {
+            return;
+        }
         let mut url = loader::fix_url(input, &self.settings.search);
         // what to go back to if it ends without a document (`app_pending.rs`)
         self.nav_begins(idx);

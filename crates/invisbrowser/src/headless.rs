@@ -45,6 +45,7 @@ fn event_nav(e: &NetEvent) -> u64 {
 pub(crate) fn may_follow(from: &str, target: &str, form: bool) -> bool {
     !target.is_empty()
         && loader::page_may_open(from, target)
+        && crate::page_target::page_may_go(from, target)
         && !loader::is_object_address(target)
         && !(loader::is_data_address(target) && (form || target != from))
 }
