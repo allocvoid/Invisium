@@ -10,6 +10,8 @@ mod flex;
 mod grid;
 mod inline;
 mod overflow;
+pub mod relayout;
+pub(crate) mod relayout_check;
 pub mod reuse;
 pub(crate) mod reuse_check;
 mod table;
@@ -169,6 +171,9 @@ pub struct LayoutTree {
     /// by the page, `page_scroll.rs`; painting shifts their content, sticky boxes stick in
     /// them): box -> (x, y, `INNER_BAR_X` | `INNER_BAR_Y` for the scrollbars shown).
     pub inner_scroll: HashMap<BoxId, (f32, f32, u8)>,
+    /// Static position (where normal flow put it) of every out-of-flow box, in box order: the
+    /// positioned pass reads it from the box, a partial layout gives it back (`relayout.rs`).
+    pub statics: Vec<(BoxId, f32, f32)>,
 }
 
 pub const INNER_BAR_X: u8 = 1;
@@ -184,7 +189,7 @@ pub struct StickyBox {
 
 impl LayoutTree {
     pub fn empty() -> LayoutTree {
-        LayoutTree { boxes: Vec::new(), fragments: Vec::new(), glyphs: Vec::new(), glyph_base: 0, glyph_src: Vec::new(), gen_text: Vec::new(), root: NO_BOX, width: 0.0, height: 0.0, sticky: Vec::new(), scroll_sizes: HashMap::new(), user_scroll: (true, true), inner_scroll: HashMap::new() }
+        LayoutTree { boxes: Vec::new(), fragments: Vec::new(), glyphs: Vec::new(), glyph_base: 0, glyph_src: Vec::new(), gen_text: Vec::new(), root: NO_BOX, width: 0.0, height: 0.0, sticky: Vec::new(), scroll_sizes: HashMap::new(), user_scroll: (true, true), inner_scroll: HashMap::new(), statics: Vec::new() }
     }
 
     pub fn children(&self, id: BoxId) -> BoxChildren<'_> {
@@ -427,6 +432,11 @@ struct FRect {
 pub(crate) struct FloatCtx {
     left: Vec<FRect>,
     right: Vec<FRect>,
+    /// The highest y any question about floats asked at (`layout_box` resets it around a box:
+    /// what a box laid out only below its top cannot be changed by floats that end above it).
+    low: std::cell::Cell<f32>,
+    /// The lowest bottom edge of the floats.
+    deepest: f32,
 }
 
 impl FloatCtx {
@@ -434,8 +444,14 @@ impl FloatCtx {
         self.left.is_empty() && self.right.is_empty()
     }
 
+    /// Note a question about floats at `y` (one not asked through the methods here).
+    pub fn note(&self, y: f32) {
+        self.low.set(self.low.get().min(y));
+    }
+
     /// Horizontal range free of floats for the vertical span `[y, y + h)` within `[x0, x1]`.
     pub fn band(&self, y: f32, h: f32, x0: f32, x1: f32) -> (f32, f32) {
+        self.note(y);
         let (mut l, mut r) = (x0, x1);
         let y2 = y + h.max(0.01);
         for f in &self.left {
@@ -453,6 +469,7 @@ impl FloatCtx {
 
     /// The next y below `y` at which some float ends (where more room may open up).
     pub fn next_edge(&self, y: f32) -> Option<f32> {
+        self.note(y);
         self.left.iter().chain(self.right.iter()).map(|f| f.y1).filter(|&b| b > y + 0.01).fold(None, |acc, b| {
             Some(match acc {
                 Some(a) if a <= b => a,
@@ -462,7 +479,17 @@ impl FloatCtx {
     }
 
     /// Place a float with margin-box size `w` x `h` at or below `y`. Returns its margin-box origin.
-    pub fn place(&mut self, left: bool, w: f32, h: f32, mut y: f32, x0: f32, x1: f32) -> (f32, f32) {
+    pub fn place(&mut self, left: bool, w: f32, h: f32, y: f32, x0: f32, x1: f32) -> (f32, f32) {
+        self.note(y);
+        let (x, y) = self.place_float(left, w, h, y, x0, x1);
+        // (the float's rectangle ends at y + h)
+        if self.left.len() + self.right.len() == 1 || y + h > self.deepest {
+            self.deepest = y + h;
+        }
+        (x, y)
+    }
+
+    fn place_float(&mut self, left: bool, w: f32, h: f32, mut y: f32, x0: f32, x1: f32) -> (f32, f32) {
         // floats may not be placed above earlier floats
         for f in self.left.iter().chain(self.right.iter()) {
             if f.y0 > y {
@@ -510,6 +537,12 @@ impl FloatCtx {
 
     pub fn bottom(&self) -> f32 {
         self.clear_y(Clear::Both)
+    }
+
+    /// True if every float ends at or above `y` (none at all: true). A box at `y` that asks
+    /// about floats only at or below its top is then laid out as if there were none.
+    pub fn all_above(&self, y: f32) -> bool {
+        self.is_empty() || self.deepest <= y
     }
 }
 
@@ -932,7 +965,8 @@ impl<'a> Layout<'a> {
         let kind = self.bx(id).kind;
         let flags = self.bx(id).flags;
         let is_bfc = flags & F_BFC != 0 || !matches!(kind, BoxKind::Block);
-        let shares_floats = !is_bfc && fc.as_ref().map_or(false, |f| !f.is_empty());
+        // (floats that all end above this box do not count: see `reach` below)
+        let shares_floats = !is_bfc && fc.as_ref().map_or(false, |f| !f.all_above(top));
 
         // Re-layout with identical inputs is a no-op (flex/table measure-then-place passes).
         let mode_key = match mode {
@@ -944,6 +978,10 @@ impl<'a> Layout<'a> {
         if !shares_floats {
             let b = self.bx(id);
             if b.key_w == key.0 && b.key_h == key.1 && b.key_fh == key.2 && b.key_mode == key.3 {
+                if let Some(f) = fc.as_ref().filter(|_| !is_bfc) {
+                    // (a kept box asked about floats only at or below its top)
+                    f.note(top);
+                }
                 return;
             }
         }
@@ -951,6 +989,9 @@ impl<'a> Layout<'a> {
         let st = self.st(id);
         let mut e = self.edges(&st, cb_w);
         let parent = self.bx(id).parent;
+        // laid out around floats of the enclosing context, or adding floats to it: the result
+        // depends on more than `key`, so it is not kept for a later call (`relayout.rs`)
+        let mut float_bound = shares_floats;
 
         match kind {
             BoxKind::Replaced => {
@@ -1041,16 +1082,38 @@ impl<'a> Layout<'a> {
                     b.baseline = f32::NAN;
                 }
                 let mut own_fc = FloatCtx::default();
+                let shared = fc.is_some() && !is_bfc;
                 let (fcr, ox, oy): (&mut FloatCtx, f32, f32) = match fc {
                     Some(f) if !is_bfc => (f, cb_x + e.margin[3], top),
                     _ => (&mut own_fc, 0.0, 0.0),
                 };
+                let floats_before = fcr.left.len() + fcr.right.len();
+                let low_before = fcr.low.replace(f32::INFINITY);
+                if flags & F_IFC != 0 {
+                    // inline content has no position of its own: what `shift_contents` moved
+                    // after an earlier layout of this box starts from 0 again
+                    let mut c = self.tree.boxes[id as usize].first_child;
+                    while c != NO_BOX {
+                        let b = &mut self.tree.boxes[c as usize];
+                        if matches!(b.kind, BoxKind::Text | BoxKind::Inline | BoxKind::Break) {
+                            b.y = 0.0;
+                        }
+                        c = b.next;
+                    }
+                }
                 let mut content_h = match kind {
                     BoxKind::Flex => flex::layout_flex(self, id, content_w, definite_h, &e, cb_h),
                     BoxKind::Grid => grid::layout_grid(self, id, content_w, definite_h, &e),
                     _ if flags & F_IFC != 0 => inline::layout_inline(self, id, content_w, &e, fcr, ox, oy),
                     _ => self.layout_block_children(id, content_w, definite_h, &e, fcr, ox, oy),
                 };
+                float_bound |= shared && fcr.left.len() + fcr.right.len() != floats_before;
+                // `reach`: the highest y this box's layout asked about floats at. Only a box that
+                // asked nothing above its own top is kept: laid out again with floats that all end
+                // above it, it asks the same questions and floats change none of the answers.
+                let reach = fcr.low.get();
+                fcr.low.set(low_before.min(reach));
+                float_bound |= !is_bfc && reach < oy;
                 if is_bfc && matches!(kind, BoxKind::Block | BoxKind::TableCell | BoxKind::TableCaption) {
                     // a BFC root grows to contain its floats
                     let fb = own_fc.bottom() - (e.border[0] + e.pad[0]);
@@ -1098,7 +1161,7 @@ impl<'a> Layout<'a> {
             }
             b.margin = e.margin;
         }
-        b.key_w = key.0;
+        b.key_w = if float_bound { f32::NAN } else { key.0 };
         b.key_h = key.1;
         b.key_fh = key.2;
         b.key_mode = key.3;
@@ -1235,6 +1298,7 @@ impl<'a> Layout<'a> {
                 y + collapse_margins(prev_mb, mt)
             };
             if cst.clear != Clear::None {
+                fc.note(oy + cy + top);
                 let clear_y = fc.clear_y(cst.clear) - (oy + cy);
                 if clear_y > top {
                     top = clear_y;
@@ -1242,6 +1306,9 @@ impl<'a> Layout<'a> {
             }
             let child_bfc = flags & F_BFC != 0 || kind != BoxKind::Block;
             let (mut ax, mut aw) = (0.0f32, content_w);
+            if child_bfc {
+                fc.note(oy + cy + top);
+            }
             if child_bfc && !fc.is_empty() {
                 // a new formatting context sits beside floats instead of under them
                 let mut ty = oy + cy + top;
@@ -1249,6 +1316,11 @@ impl<'a> Layout<'a> {
                 loop {
                     let (l, r) = fc.band(ty, 1.0, ox + cx, ox + cx + content_w);
                     let need = if cst.width.is_auto() { 40.0f32.min(content_w) } else { cst.width.resolve(content_w).unwrap_or(0.0).min(content_w) };
+                    if guard == 0 && l == ox + cx && r == ox + cx + content_w {
+                        // no float beside it: the numbers it has with none (not rounded through
+                        // the context's coordinates)
+                        break;
+                    }
                     if r - l >= need || guard > 50 {
                         ax = l - (ox + cx);
                         aw = r - l;
@@ -1260,7 +1332,9 @@ impl<'a> Layout<'a> {
                     }
                     guard += 1;
                 }
-                top = ty - (oy + cy);
+                if guard > 0 || aw != content_w || ax != 0.0 {
+                    top = ty - (oy + cy);
+                }
             }
             self.layout_box(c, aw, content_h, WidthMode::Stretch, None, Some(&mut *fc), ox + cx + ax, oy + cy + top);
             let (bh, base) = {
@@ -1320,6 +1394,8 @@ impl<'a> Layout<'a> {
                 (b.next, b.flags, b.kind)
             };
             if flags & F_OUT_OF_FLOW != 0 {
+                // its static position: normal flow (also inside an out-of-flow box) is laid out
+                relayout::note_static(&mut self.tree, c);
                 let st = self.st(c);
                 let fixed = st.position == Position::Fixed;
                 // containing block rectangle, relative to the cb box origin (or the viewport)
@@ -1448,6 +1524,11 @@ impl<'a> Layout<'a> {
                 out.extend_from_slice(&self.tree.fragments[b.r0 as usize..b.r1 as usize]);
                 b.r0 = start;
                 b.r1 = out.len() as u32;
+            } else if b.flags & F_IFC != 0 {
+                // an empty range is numbered by where the box is, not by when it was laid out
+                // (a partial layout lays boxes out in another order)
+                b.r0 = out.len() as u32;
+                b.r1 = b.r0;
             }
         }
         out.shrink_to_fit();
@@ -1476,6 +1557,14 @@ pub fn layout_document(input: LayoutInput) -> LayoutTree {
         l.tree.height = 0.0;
         return l.tree;
     }
+    lay_out_built(&mut l);
+    l.tree
+}
+
+/// Lay out a built box tree (with a root) and measure it; boxes that kept their geometry from
+/// an earlier layout (`relayout.rs`) return at once where their inputs are the same.
+pub(crate) fn lay_out_built(l: &mut Layout) {
+    let root = l.tree.root;
     let (vw, vh) = (l.vw, l.vh);
     l.layout_box(root, vw, Some(vh), WidthMode::Stretch, None, None, 0.0, 0.0);
     {
@@ -1486,8 +1575,11 @@ pub fn layout_document(input: LayoutInput) -> LayoutTree {
         b.y = mt;
     }
     let (rx, ry) = (l.bx(root).x, l.bx(root).y);
+    l.tree.statics.clear();
     l.positioned_pass(root, root, 0.0, 0.0, rx, ry);
+    relayout::note_statics(&mut l.tree);
     l.compact_fragments();
+    relayout::compact_glyphs(&mut l.tree);
     overflow::compute(&mut l.tree, l.styles, l.doc, vw);
     l.tree.boxes.shrink_to_fit();
     l.tree.glyph_base = l.tree.glyphs.len() as u32;
@@ -1499,7 +1591,6 @@ pub fn layout_document(input: LayoutInput) -> LayoutTree {
             l.tree.sticky.push(StickyBox { id: i as BoxId, base_x: b.x, base_y: b.y });
         }
     }
-    l.tree
 }
 
 pub(crate) fn new_box(kind: BoxKind, node: NodeId, style: StyleId, flags: u16) -> LBox {

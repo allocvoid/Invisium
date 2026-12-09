@@ -273,7 +273,9 @@ impl Page {
             for (p, _) in now_list.iter().chain(old_list.iter()) {
                 if value_in(now_list, *p) != value_in(old_list, *p) {
                     full |= interp::inherited(*p);
-                    layout |= !interp::paint_only(*p);
+                    // (with layout reuse on, `reuse_anim` below decides, and asks for a layout of
+                    // only the animated element where it can: page_relayout.rs)
+                    layout |= !interp::paint_only(*p) && !crate::layout::reuse::reuse_on();
                 }
             }
         }

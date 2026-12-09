@@ -525,6 +525,19 @@ pub fn run(args: &[String]) -> i32 {
             run_ms / run.max(1) as f64,
             if invisium::layout::reuse::check_enabled() { ", each skip compared with a full layout (INVIS_LAYOUT_CHECK)" } else { "" }
         );
+        {
+            use invisium::layout::relayout::{full_reasons, partial_stats};
+            let (part, part_ms, boxes, reused) = partial_stats();
+            eprintln!(
+                "layouts run: {} full, {part} partial ({:.2} ms each, {:.1}% of their boxes reused){}",
+                run.saturating_sub(part),
+                part_ms / part.max(1) as f64,
+                reused as f64 * 100.0 / boxes.max(1) as f64,
+                if invisium::layout::reuse::check_enabled() { ", each partial compared with a full layout" } else { "" }
+            );
+            let why: Vec<String> = full_reasons().iter().map(|(w, n)| format!("{n} {w}")).collect();
+            eprintln!("full layouts because: {}", if why.is_empty() { "-".to_string() } else { why.join(", ") });
+        }
         let r = invisium::layout::reuse::layout_reasons();
         eprintln!(
             "layouts because: {} first layout, {} viewport size, {} explicit request (image, font, canvas, script text, layout property animated), {} tree or text, {} attribute, {} style property, {} generated content / slots / shown or hidden{}",

@@ -369,14 +369,23 @@ pub(super) fn needs_fragment(st: &ComputedStyle) -> bool {
 
 impl Builder<'_, '_, '_> {
     fn update_band(&mut self) {
+        // (also with no floats: `layout_box` keeps a result only if no line was above the box)
+        self.fc.note(self.oy + self.cy + self.y);
         if self.fc.is_empty() {
             self.x0 = 0.0;
             self.avail = self.content_w;
         } else {
             let left = self.ox + self.cx;
             let (a, b) = self.fc.band(self.oy + self.cy + self.y, self.strut_above + self.strut_below, left, left + self.content_w);
-            self.x0 = a - left;
-            self.avail = b - a;
+            if a == left && b == left + self.content_w {
+                // no float beside this line: the same numbers as with none (not rounded through
+                // the context's coordinates, so a kept layout of the box is the same anywhere)
+                self.x0 = 0.0;
+                self.avail = self.content_w;
+            } else {
+                self.x0 = a - left;
+                self.avail = b - a;
+            }
         }
     }
 

@@ -133,7 +133,7 @@ pub(crate) fn store_change(old: &StyleStore, new: &StyleStore) -> Result<bool, (
 /// the style comparison sees. Everything else (`src`, `width`, `height`, `value`, `type`,
 /// `colspan`, `rowspan`, `start`, `viewbox`, `controls`, `slot`, ... and names not known here)
 /// counts as layout input.
-fn style_only_attr(name: &str) -> bool {
+pub(crate) fn style_only_attr(name: &str) -> bool {
     matches!(
         name,
         "class" | "id" | "style" | "title" | "role" | "tabindex" | "lang" | "dir" | "hidden" | "href" | "target" | "rel"

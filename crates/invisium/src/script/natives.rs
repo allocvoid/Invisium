@@ -509,7 +509,8 @@ fn n_set_text(rt: &mut Runtime, cx: &Cx, args: &[Value]) -> NRes {
     if set {
         // a comment's data is never rendered
         if connected && st.page.doc.text(n).is_some() {
-            st.fx.dirty_layout = true;
+            // (no `dirty_layout`: the change log notes the parent, and the style pass that
+            // follows asks for a layout of what changed, page_reuse.rs / page_relayout.rs)
             // `:empty` and `:dir()` of `dir=auto` read text (an incremental pass restyles only that)
             st.fx.dirty_style = true;
             let p = st.page.doc.parent(n);

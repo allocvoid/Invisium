@@ -414,7 +414,7 @@ impl Page {
                     // what it showed goes; an address decoded before comes back at once
                     self.images.remove(&n);
                     self.image_sizes.remove(&n);
-                    self.dirty_layout = true;
+                    self.relayout_node(n);
                     self.discover_node(n, false);
                 }
                 (a::SCRIPT, a::SRC) => self.discover_node(n, false),

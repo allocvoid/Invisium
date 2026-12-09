@@ -1,7 +1,7 @@
 //! Layout reuse: what lays out and what only repaints, and that a kept layout paints, hits and
 //! answers scripts like a fresh one.
 
-use crate::layout::reuse::{self, classify, layout_stats, R_ATTR, R_EXPLICIT, R_STYLE, R_TREE};
+use crate::layout::reuse::{self, classify, layout_stats, R_ATTR, R_STYLE, R_TREE};
 use crate::layout::reuse_check::{check_kept, first_difference, CheckInput};
 use crate::page::{Page, PageConfig, UrlJoin};
 use crate::style::ComputedStyle;
@@ -126,7 +126,8 @@ fn geometry_changes_lay_out() {
         ("g('s').style.backgroundColor='red'", R_STYLE, "background / border / outline of an inline box (shown or gone)"),
         ("g('c').setAttribute('colspan','2')", R_ATTR, "colspan"),
         ("g('b').setAttribute('data-n','x')", R_ATTR, "data-n"),
-        ("g('a').firstChild.data='bye '", R_EXPLICIT, ""),
+        // (text a script sets reaches layout through the change log: page_relayout.rs)
+        ("g('a').firstChild.data='bye '", R_TREE, ""),
         ("g('b').appendChild(document.createElement('i'))", R_TREE, ""),
     ] {
         let before = reuse::layout_reasons();

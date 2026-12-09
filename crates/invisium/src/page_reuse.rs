@@ -22,7 +22,7 @@ use std::rc::Rc;
 #[derive(Default)]
 pub(crate) struct ReuseState {
     /// Why the next layout runs, when this module asked for it.
-    why: Option<(usize, &'static str)>,
+    pub(crate) why: Option<(usize, &'static str)>,
     /// Parents whose child lists or text changed since the last style pass.
     parents: Vec<NodeId>,
     /// Styles changed and the tree was kept: `reuse_keep` brings it up to date.
@@ -32,9 +32,9 @@ pub(crate) struct ReuseState {
     /// A transform changed value: the scrollable overflow moves.
     moved: bool,
     /// The viewport the tree was laid out for.
-    vp: (f32, f32),
+    pub(crate) vp: (f32, f32),
     /// A layout ran on this page.
-    ever: bool,
+    pub(crate) ever: bool,
     /// A style pass ran since the tree's style ids were set (`relink`'s `same_store`).
     restyled: bool,
 }
@@ -44,13 +44,13 @@ impl Page {
     /// has to follow styles an animation changed (`reuse_keep`). Whatever reads geometry, boxes
     /// or hits brings it up to date first.
     pub(crate) fn layout_stale(&self) -> bool {
-        self.dirty_style || self.dirty_layout || self.reuse.pending
+        self.dirty_style || self.dirty_layout || self.reuse.pending || self.relayout.pending
     }
 
     /// Animations just laid new values over styles (`frame`): bring a kept tree up to date now,
     /// so that animation events, frame callbacks and hit tests in this frame see them.
     pub(super) fn reuse_now(&mut self) {
-        if !self.reuse.pending || self.dirty_style || self.dirty_layout {
+        if !(self.reuse.pending || self.relayout.pending) || self.dirty_style || self.dirty_layout {
             return;
         }
         if let Some(f) = self.fonts.clone() {
@@ -62,6 +62,8 @@ impl Page {
 
     /// The style pass is about to take `log`: note what in it layout reads.
     pub(super) fn reuse_dom(&mut self, log: &ChangeLog) {
+        // (what of it a partial layout needs: page_relayout.rs)
+        self.relayout_log(log);
         if self.dirty_layout || self.reuse.why.is_some() || !reuse::reuse_on() {
             return;
         }
@@ -77,13 +79,18 @@ impl Page {
         if self.dirty_layout {
             return;
         }
+        // `partial`: a layout of only what changed may do (page_relayout.rs)
+        let mut partial = true;
         let why = if !reuse::reuse_on() {
+            partial = false;
             Some((R_EXPLICIT, "layout reuse switched off"))
         } else if let Some(w) = self.reuse.why.take() {
             Some(w)
         } else if !self.reuse.ever || !self.laid_out || self.tree.root == NO_BOX {
+            partial = false;
             Some((R_FIRST, "no layout to keep"))
         } else if self.viewport != self.reuse.vp {
+            partial = false;
             Some((R_VIEWPORT, "viewport size"))
         } else if reuse::tree_change(&self.doc, &parents, old, &self.styles) {
             Some((R_TREE, "children or text"))
@@ -101,7 +108,9 @@ impl Page {
         };
         if let Some(w) = why {
             self.reuse.why = Some(w);
-            self.dirty_layout = true;
+            if !(partial && self.relayout_styled(old)) {
+                self.dirty_layout = true;
+            }
         }
     }
 
@@ -121,7 +130,8 @@ impl Page {
                 if self.reuse.ever && !self.dirty_layout && self.reuse.why.is_none() {
                     self.reuse.why = Some((R_STYLE, w));
                 }
-                true
+                // a layout of this element and what depends on it, if possible (page_relayout.rs)
+                !self.relayout_restyled(node)
             }
             Ok(moved) => {
                 self.reuse.pending = true;
@@ -134,9 +144,18 @@ impl Page {
 
     /// No layout is due: bring a kept tree up to date with the styles changed since.
     pub(super) fn reuse_keep(&mut self, fonts: &mut FontSystem) {
+        if self.relayout.pending {
+            // a partial layout is due (page_relayout.rs); if it cannot be done, a full one
+            if !self.relayout_run(fonts) {
+                self.dirty_layout = true;
+            }
+            return;
+        }
         if !std::mem::take(&mut self.reuse.pending) {
             return;
         }
+        // nothing that changed since the last layout matters to it
+        self.relayout_forget();
         let relinked = std::mem::take(&mut self.reuse.relink);
         let same_store = !std::mem::take(&mut self.reuse.restyled);
         if relinked && !reuse::relink(&mut self.tree, &mut self.styles, same_store) {
@@ -182,8 +201,16 @@ impl Page {
         }
     }
 
-    /// A layout just ran.
+    /// A full layout just ran.
     pub(super) fn reuse_laid_out(&mut self) {
+        self.relayout_count_full();
+        self.reuse_done();
+    }
+
+    /// A full or partial layout just ran.
+    pub(super) fn reuse_done(&mut self) {
+        self.relayout_forget();
+        self.relayout_laid_out();
         let (why, what) = self.reuse.why.take().unwrap_or(if self.reuse.ever { (R_EXPLICIT, "") } else { (R_FIRST, "") });
         let r = &mut self.reuse;
         r.ever = true;

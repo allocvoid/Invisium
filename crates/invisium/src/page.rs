@@ -78,6 +78,8 @@ pub use context::ContextInfo;
 pub(crate) mod reuse;
 #[path = "page_lazy.rs"]
 pub(crate) mod lazy;
+#[path = "page_relayout.rs"]
+pub(crate) mod relayout;
 
 /// Resolves a reference against a base URL: `(base, reference) -> absolute`.
 pub type UrlJoin = Rc<dyn Fn(&str, &str) -> Option<String>>;
@@ -476,6 +478,8 @@ pub struct Page {
     pub(crate) reuse: reuse::ReuseState,
     /// Loads waiting until their element comes near the viewport (see `page_lazy.rs`).
     pub(crate) lazy: lazy::LazyState,
+    /// What changed since the last layout, for a partial layout (see `page_relayout.rs`).
+    pub(crate) relayout: relayout::RelayoutState,
 }
 
 /// Decode a document's bytes to text. `charset` is the HTTP `Content-Type` charset, if any;
@@ -753,6 +757,7 @@ impl Page {
             find: find::FindState::default(),
             reuse: reuse::ReuseState::default(),
             lazy: lazy::LazyState::default(),
+            relayout: relayout::RelayoutState::default(),
         };
         // one set of budgets for this document and the documents framed in it
         let share = p.blob.share.clone();
@@ -862,7 +867,7 @@ impl Page {
             if let Some(img) = self.bg_images.get(&url).copied() {
                 self.images.insert(node, img);
                 self.image_sizes.insert(node, (img.width, img.height));
-                self.dirty_layout = true;
+                self.relayout_node(node);
             }
         }
         if self.requested_images.insert(url.clone()) {
@@ -1082,7 +1087,10 @@ impl Page {
                     self.image_sizes.insert(n, (image.width, image.height));
                 }
             }
-            self.dirty_layout = true;
+            // (only these elements: a partial layout, page_relayout.rs)
+            for n in self.image_nodes.get(url).cloned().unwrap_or_default() {
+                self.relayout_node(n);
+            }
         }
         self.bg_images.insert(url.to_string(), image);
         self.dirty_paint = true;
@@ -1176,9 +1184,12 @@ impl Page {
 
     /// Bring style, layout and the display list up to date. Returns true if the picture changed.
     pub fn update(&mut self, fonts: &mut FontSystem) -> bool {
+        // (check mode: a tree no layout touched must still be right, page_relayout.rs)
+        let runs = self.relayout_idle_start();
         if !self.needs_update() {
             // scrolling alone may bring `loading=lazy` elements near (page_lazy.rs)
             self.lazy_check();
+            self.relayout_idle_check(fonts, runs);
             return false;
         }
         fonts.set_scope(self.font_scope);
@@ -1187,6 +1198,7 @@ impl Page {
             self.edit.drop_line_caches();
         }
         self.update_style_layout(fonts);
+        self.relayout_idle_check(fonts, runs);
         self.lazy_check();
         if !self.frames.is_empty() {
             // a frame is laid out at the size this page's layout gives its element
