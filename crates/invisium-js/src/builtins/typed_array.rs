@@ -154,15 +154,50 @@ fn set(rt: &mut Runtime, this: Value, a: &[Value]) -> JsResult<Value> {
     if offset + n as f64 > view.length as f64 {
         return Err(rt.range_error("offset is out of bounds"));
     }
-    // read everything first: source and target may share one buffer
-    let mut items = Vec::with_capacity(n as usize);
-    for i in 0..n {
-        tick(rt, i)?;
-        items.push(rt.get_idx(src, i)?);
+    let (offset, n) = (offset as usize, n as usize);
+    // n <= view.length here, so every temporary below is at most the target's own size
+    if let (Value::Object(so), Some(sv)) = (src, rt.typed_view(src)) {
+        if sv.kind.is_big() != view.kind.is_big() {
+            return Err(rt.type_error("Cannot mix BigInt and other types, use explicit conversions"));
+        }
+        let sz = sv.kind.size();
+        if sv.kind == view.kind {
+            // same element type: copy the bytes (a charged copy, so overlap is harmless)
+            rt.check_alloc(n * sz).map_err(|t| rt.thrown_to_exc(t))?;
+            let bytes = rt.view_bytes(&sv, n * sz);
+            let at = view.offset + offset * sz;
+            rt.with_buf_mut(view.buffer, |b| b.get_mut(at..at + bytes.len()).map(|d| d.copy_from_slice(&bytes)));
+            return Ok(Value::Undefined);
+        }
+        // another element type: element by element; a shared buffer is cloned first (charged)
+        let from = if sv.buffer == view.buffer {
+            let tmp = rt.typed_alloc(sv.kind, n, None)?;
+            rt.scratch.push(Value::Object(tmp));
+            let bytes = rt.view_bytes(&sv, n * sz);
+            if let Some(tv) = rt.typed_view(Value::Object(tmp)) {
+                rt.with_buf_mut(tv.buffer, |b| b.get_mut(..bytes.len()).map(|d| d.copy_from_slice(&bytes)));
+            }
+            tmp
+        } else {
+            so
+        };
+        for i in 0..n {
+            tick(rt, i as u64)?;
+            let x = rt.typed_value(from, i).unwrap_or(Value::Number(0.0));
+            rt.typed_store(o, offset + i, x)?;
+        }
+        return Ok(Value::Undefined);
     }
-    rt.scratch.extend_from_slice(&items);
-    for (i, v) in items.into_iter().enumerate() {
-        rt.typed_store(o, offset as usize + i, v)?;
+    // an array-like: Get then store, one element at a time in index order (as the spec does);
+    // a getter that detaches or shrinks the target only makes the later stores no-ops
+    for i in 0..n {
+        tick(rt, i as u64)?;
+        let v = rt.get_idx(src, i as u64)?;
+        let mark = rt.scratch.len();
+        rt.scratch.push(v);
+        let r = rt.typed_store(o, offset + i, v);
+        rt.scratch.truncate(mark);
+        r?;
     }
     Ok(Value::Undefined)
 }
@@ -306,6 +341,8 @@ fn sort(rt: &mut Runtime, this: Value, a: &[Value]) -> JsResult<Value> {
         let signed = v.kind == TypedKind::BigInt64;
         rt.steps = rt.steps.saturating_add(v.length as u64 / 4);
         rt.safepoint_counted()?;
+        // the raw copy plus the i128 working list (8 + 16 bytes per element)
+        rt.check_alloc(v.length.saturating_mul(24)).map_err(|t| rt.thrown_to_exc(t))?;
         let bytes = rt.view_bytes(&v, v.length * 8);
         let mut vals: Vec<i128> = bytes
             .chunks_exact(8)
@@ -324,6 +361,26 @@ fn sort(rt: &mut Runtime, this: Value, a: &[Value]) -> JsResult<Value> {
     // default order is numeric: -0 before +0, NaN last
     rt.steps = rt.steps.saturating_add(v.length as u64 / 4);
     rt.safepoint_counted()?;
+    if v.kind.size() == 1 {
+        // 8-bit kinds: a counting sort in place, no per-element temporary
+        let signed = v.kind == TypedKind::Int8;
+        let len = v.length;
+        rt.with_buf_mut(v.buffer, |b| {
+            let Some(s) = b.get_mut(v.offset..v.offset.saturating_add(len)) else { return };
+            let mut counts = [0usize; 256];
+            for &x in s.iter() {
+                counts[(if signed { x ^ 0x80 } else { x }) as usize] += 1;
+            }
+            let mut at = 0;
+            for (k, &c) in counts.iter().enumerate() {
+                let byte = if signed { k as u8 ^ 0x80 } else { k as u8 };
+                s[at..at + c].fill(byte);
+                at += c;
+            }
+        });
+        return Ok(this);
+    }
+    rt.check_alloc(v.length.saturating_mul(8)).map_err(|t| rt.thrown_to_exc(t))?;
     let mut nums: Vec<f64> = (0..v.length).map(|i| rt.typed_get(o, i).map(|x| if x.is_nan() { f64::NAN } else { x }).unwrap_or(0.0)).collect();
     super::array_fn::sort_checked(rt, &mut nums, |x, y| x.total_cmp(y))?;
     for (i, n) in nums.into_iter().enumerate() {
