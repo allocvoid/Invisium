@@ -526,6 +526,35 @@ fn n_special(rt: &mut Runtime, cx: &Cx, args: &[Value]) -> NRes {
     Ok(wrap(rt, cx, n))
 }
 
+/// The largest request body script may send (fetch, XMLHttpRequest, multipart FormData). The
+/// network stack has no limit of its own for what it sends, so this is the one: a body is
+/// built in memory, and without a total a page could ask for any amount by naming one buffer
+/// or file range many times. 256 MiB is far above what pages upload in one request.
+pub(crate) const MAX_REQUEST_BODY: usize = 256 << 20;
+/// The most bytes of header names and values one script request may carry (servers refuse far
+/// less, commonly 8 to 64 KiB).
+pub(crate) const MAX_REQUEST_HEADERS: usize = 1 << 20;
+
+#[cfg(test)]
+thread_local! {
+    /// Tests lower the cap here so they can prove it without allocating hundreds of MiB.
+    pub(crate) static TEST_BODY_CAP: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
+}
+
+fn request_body_cap() -> usize {
+    #[cfg(test)]
+    if let Some(c) = TEST_BODY_CAP.with(|c| c.get()) {
+        return c;
+    }
+    MAX_REQUEST_BODY
+}
+
+/// Whether `more` bytes still fit in a body under `cap`; reserves room for them (a refused
+/// reservation counts as not fitting, so it never aborts the process).
+fn body_fits(out: &mut Vec<u8>, more: usize, cap: usize) -> bool {
+    out.len().checked_add(more).map_or(false, |t| t <= cap) && out.try_reserve(more).is_ok()
+}
+
 /// fetch(method, url, [name, value, ...], body|null, sameOriginOnly, credentials) -> request id.
 /// credentials: 0 = omit, 1 = same-origin, 2 = include.
 fn n_fetch(rt: &mut Runtime, cx: &Cx, args: &[Value]) -> NRes {
@@ -538,12 +567,18 @@ fn n_fetch(rt: &mut Runtime, cx: &Cx, args: &[Value]) -> NRes {
     };
     let len = if len.is_finite() { (len.max(0.0) as u32).min(512) } else { 0 };
     let mut headers: Vec<(String, String)> = Vec::new();
+    // the same large string named in many headers must not be copied without a total either
+    let mut header_bytes = 0usize;
     let mut i = 0;
     while i + 1 < len {
         let k = rt.get_index(list, i).unwrap_or(Value::Undefined);
         let k = rt.to_string_lossy(k);
         let v = rt.get_index(list, i + 1).unwrap_or(Value::Undefined);
         let v = rt.to_string_lossy(v);
+        header_bytes = header_bytes.saturating_add(k.len() + v.len());
+        if header_bytes > MAX_REQUEST_HEADERS {
+            return Err(rt.throw_error("TypeError", "Failed to fetch: request headers too large"));
+        }
         headers.push((k, v));
         i += 2;
     }
@@ -552,6 +587,11 @@ fn n_fetch(rt: &mut Runtime, cx: &Cx, args: &[Value]) -> NRes {
     // numbers `file id, start, end` for a range of a picked file, which is copied straight from
     // the page's copy of the file.
     let in_parts = rt.to_boolean(arg(args, 6));
+    // Every size is checked against `request_body_cap()` BEFORE the bytes are copied, so a page
+    // that names the same large buffer or file range many times gets a TypeError, not an
+    // allocation failure that would end the whole browser.
+    let cap = request_body_cap();
+    let too_large = |rt: &mut Runtime| Err(rt.throw_error("TypeError", "Failed to fetch: request body too large"));
     let body = match arg(args, 3) {
         Value::Null | Value::Undefined => None,
         v if in_parts => {
@@ -572,23 +612,43 @@ fn n_fetch(rt: &mut Runtime, cx: &Cx, args: &[Value]) -> NRes {
                         let len = f.bytes.len();
                         let a = (start.max(0.0) as usize).min(len);
                         let b = (end.max(0.0) as usize).clamp(a, len);
+                        if !body_fits(&mut out, b - a, cap) {
+                            drop(st);
+                            return too_large(rt);
+                        }
                         out.extend_from_slice(&f.bytes[a..b]);
                     }
                     continue;
                 }
-                if let Some(bytes) = rt.buffer_bytes(part) {
-                    out.extend_from_slice(&bytes);
+                if let Some(len) = rt.buffer_len(part) {
+                    if !body_fits(&mut out, len, cap) {
+                        return too_large(rt);
+                    }
+                    out.extend_from_slice(&rt.buffer_bytes(part).unwrap_or_default());
                 } else {
-                    out.extend_from_slice(rt.to_string_lossy(part).as_bytes());
+                    // one copy of a string script already holds; the total is checked before
+                    // it is added
+                    let s = rt.to_string_lossy(part);
+                    if !body_fits(&mut out, s.len(), cap) {
+                        return too_large(rt);
+                    }
+                    out.extend_from_slice(s.as_bytes());
                 }
                 i += 1;
             }
             Some(out)
         }
-        v => Some(match rt.buffer_bytes(v) {
-            Some(bytes) => bytes,
-            None => rt.to_string_lossy(v).into_bytes(),
-        }),
+        v => {
+            let bytes = match rt.buffer_len(v) {
+                Some(len) if len > cap => return too_large(rt),
+                Some(_) => rt.buffer_bytes(v).unwrap_or_default(),
+                None => rt.to_string_lossy(v).into_bytes(),
+            };
+            if bytes.len() > cap {
+                return too_large(rt);
+            }
+            Some(bytes)
+        }
     };
     let same_origin = rt.to_boolean(arg(args, 4));
     let credentials = (rt.to_number(arg(args, 5)) as i32).clamp(0, 2) as u8;

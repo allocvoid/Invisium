@@ -137,6 +137,8 @@ mod tests_pagefix;
 mod natives_history;
 #[cfg(test)]
 mod tests_referrer;
+#[cfg(test)]
+mod tests_bodycap;
 
 pub use host::{ConsoleLevel, ConsoleMessage};
 pub use stop::StopHandle;

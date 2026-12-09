@@ -4,12 +4,16 @@
 // A failure is always reported to script as the same opaque error, whatever its cause.
 
 var pendingFetches = Object.create(null);
+// the engine's MAX_REQUEST_BODY (natives_env.rs)
+var MAX_REQUEST_BODY = 256 * 1024 * 1024;
 // `body` is a string, an ArrayBuffer, null, or (with `inParts`) a list of multipart pieces.
 // `policy`: the request's own referrer policy ('' = the document's); it may only send less.
 function startFetch(method, url, headers, body, sameOrigin, credentials, done, inParts, policy) {
   var flat = [];
   headers.forEach(function (v, k) { flat.push(k, v); });
   if (NET_TRACE && body !== null && !inParts) netTrace('request', method, url, 0, headers, body);
+  // the engine checks the exact size before it copies anything; this stops the obvious case early
+  if (body !== null && bodySize(body, inParts) > MAX_REQUEST_BODY) throw new TypeError('Failed to fetch: request body too large');
   var id = n.fetch(method, url, flat, body, sameOrigin, credentials, !!inParts, policy || '');
   pendingFetches[id] = done;
   return id;

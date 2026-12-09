@@ -323,6 +323,18 @@ impl Runtime {
             _ => None,
         }
     }
+
+    /// How many bytes `buffer_bytes` would return, without copying them (at most that many:
+    /// a view past its buffer's end gives less); `None` for anything else (embedding API).
+    pub fn buffer_len(&self, v: Value) -> Option<usize> {
+        let Value::Object(o) = v else { return None };
+        match &self.obj(o).kind {
+            ObjKind::ArrayBuffer(_) => Some(self.buf_len(o).unwrap_or(0)),
+            ObjKind::TypedArray(vd) => Some(vd.length.saturating_mul(vd.kind.size())),
+            ObjKind::DataView(vd) => Some(vd.length),
+            _ => None,
+        }
+    }
 }
 
 fn this_buffer(rt: &mut Runtime, this: Value) -> JsResult<ObjId> {
