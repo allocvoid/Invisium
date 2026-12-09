@@ -31,6 +31,11 @@ fn exhausted(m: &str) -> Trap {
 impl Store {
     /// Calls `f`. Argument types are checked: wrong ones are a `Host` trap, not a panic.
     pub fn invoke(&mut self, f: FuncId, args: &[Value], host: &mut dyn Host) -> Result<Vec<Value>, Trap> {
+        if let Some(top) = self.loop_top.take() {
+            // Called back from a host function the loop called: only the slots below its
+            // stack pointer are live, so the call is measured from there.
+            self.stack.truncate(top);
+        }
         let ty = match self.funcs.get(f.0 as usize) {
             Some(fi) => fi.ty().clone(),
             None => return Err(trap(TrapKind::Misuse, "unknown function")),
@@ -202,13 +207,19 @@ impl Store {
         };
         let mut results = self.pool.pop().unwrap_or_default();
         results.clear();
+        // A call back in measures the stack from the real stack pointer (the arguments
+        // popped), not from the room the running frames keep (`invoke` cuts it there);
+        // that room is restored afterwards.
+        let room = stack.len();
         self.stack = std::mem::take(stack);
+        self.loop_top = Some(start);
         let mut r = host.call(self, id, &args, &mut results);
+        self.loop_top = None;
         *stack = std::mem::take(&mut self.stack);
         if r.is_ok() {
             r = self.check_host_results(fid, &results, start);
         }
-        let need = start + 2 * results.len();
+        let need = room.max(start + 2 * results.len());
         if r.is_ok() && need > stack.len() {
             r = grow_stack(stack, need);
         }

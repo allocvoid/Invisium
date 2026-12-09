@@ -179,6 +179,9 @@ pub struct Store {
     pub(crate) marks: Vec<(Arc<Module>, Vec<u64>)>,
     pub(crate) mark_of: HashMap<usize, u32>,
     empty_type: FuncType,
+    /// While the loop calls a host function: the real stack pointer, below the room the
+    /// running frames keep; a call back in cuts the stack there first.
+    pub(crate) loop_top: Option<usize>,
 }
 
 impl Store {
@@ -207,6 +210,7 @@ impl Store {
             marks: Vec::new(),
             mark_of: HashMap::new(),
             empty_type: FuncType::default(),
+            loop_top: None,
         }
     }
 
