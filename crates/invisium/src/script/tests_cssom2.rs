@@ -158,3 +158,48 @@ fn inline_style_limits_and_invalid_values() {
     assert_eq!(logs[2], "1 true true");
     assert_eq!(logs[3], "300 --p0 --p250 --p299 true --p299");
 }
+
+/// A script that sets a couple of thousand custom properties on one element, one by one (a
+/// theme applied at start-up): before, every set read and wrote the whole block again and the
+/// script ran into the time limit. The block's text and what reads it stay as before.
+#[test]
+fn many_inline_custom_properties_set_one_by_one() {
+    let logs = run("<body><div id=d>x</div><script>
+        var el = document.getElementById('d'), s = el.style;
+        for (var i = 0; i < 2000; i++) s.setProperty('--v' + i, i + 'px');
+        for (var i = 0; i < 2000; i += 2) s.setProperty('--v' + i, 'calc(' + i + 'px + 1em)');
+        console.log(s.length, s.getPropertyValue('--v0'), s.getPropertyValue('--v1999'), s[1999], s.getPropertyValue('--none') === '');
+        console.log(s.cssText === el.getAttribute('style'), s.cssText.indexOf('--v0: calc(0px + 1em); --v1: 1px; --v2: ') === 0);
+        </script>");
+    assert_eq!(logs[0], "2000 calc(0px + 1em) 1999px --v1999 true");
+    assert_eq!(logs[1], "true true");
+}
+
+/// Setting one declaration of a block keeps what the block said: priorities, shorthands that
+/// come and go, names written twice, and text the page wrote itself.
+#[test]
+fn setting_one_inline_property_keeps_the_rest_of_the_block() {
+    let logs = run("<body><div id=d style='--a: 1; color: red'>x</div><script>
+        var el = document.getElementById('d'), s = el.style;
+        s.setProperty('--b', '2', 'important');
+        s.setProperty('--a', '3');
+        console.log(el.getAttribute('style'), s.getPropertyPriority('--b'));
+        s.margin = '1px 2px';
+        s.setProperty('--d', '4');
+        console.log(s.cssText);
+        el.setAttribute('style', '--x: 9; width: 5px');
+        s.setProperty('--y', '8');
+        console.log(s.cssText, s.getPropertyValue('--x'), s.width, s.length);
+        s.removeProperty('--x');
+        s.setProperty('--y', '7');
+        console.log(el.getAttribute('style'), s.getPropertyValue('--x') === '', s[1]);
+        el.style.cssText = '--p: 1; --p: 2';
+        s.setProperty('--q', '3');
+        console.log(s.cssText, s.length);
+        </script>");
+    assert_eq!(logs[0], "--a: 3; color: red; --b: 2 !important; important");
+    assert_eq!(logs[1], "--a: 3; color: red; --b: 2 !important; margin: 1px 2px; --d: 4;");
+    assert_eq!(logs[2], "--x: 9; width: 5px; --y: 8; 9 5px 3");
+    assert_eq!(logs[3], "width: 5px; --y: 7; true --y");
+    assert_eq!(logs[4], "--p: 2; --q: 3; 2");
+}

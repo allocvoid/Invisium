@@ -51,10 +51,35 @@ function cssName(prop) {
   return out;
 }
 
+// A declaration is "plain" when its own text, `name: value;`, reads back as exactly itself and
+// no shorthand is involved: a block of plain declarations with distinct names is then the
+// pieces joined with spaces (what `serializeDecls` writes for it). Setting one property of such
+// a block changes one piece instead of reading and writing the whole block again, so a page
+// that sets hundreds of custom properties one by one is not quadratic in the block's size.
+var SH_MEMBER = null;
+function declPiece(d) { return d[0] + ': ' + d[1] + (d[2] ? ' !important' : '') + ';'; }
+function plainDecl(d) {
+  if (!SH_MEMBER) {
+    SH_MEMBER = Object.create(null);
+    for (var i = 0; i < SH_ORDER.length; i++) {
+      SH_MEMBER[SH_ORDER[i]] = true;
+      var longs = shLonghands(SH_ORDER[i]);
+      for (var j = 0; j < longs.length; j++) SH_MEMBER[longs[j]] = true;
+    }
+  }
+  if (SH_MEMBER[d[0]] || shLonghands(d[0])) return false;
+  var back = parseDecls(declPiece(d));
+  return back.length === 1 && back[0][0] === d[0] && back[0][1] === d[1] && back[0][2] === d[2];
+}
+
 class CSSStyleDeclaration {
-  constructor(el) { hide(this, '_el', el); hide(this, '_src', null); hide(this, '_decls', null); }
+  constructor(el) {
+    hide(this, '_el', el); hide(this, '_src', null); hide(this, '_decls', null);
+    // when every declaration is plain: their pieces and where each name is (else null)
+    hide(this, '_pieces', null); hide(this, '_at', null);
+  }
   // The declarations of the `style` attribute: validated, shorthands split (see 21_style.js).
-  // Parsed again only when the attribute text changed.
+  // Parsed again only when the attribute text changed. Callers must not change the result.
   _list() {
     var src = n.getAttr(this._el, 'style') || '';
     if (src !== this._src) {
@@ -66,17 +91,53 @@ class CSSStyleDeclaration {
       for (j = 0; j < out.length; j++) if (last[out[j][0]] === j) list.push(out[j]);
       this._src = src;
       this._decls = list;
+      this._index(src);
       styleIndexUpTo(list.length);
     }
-    return this._decls.map(function (d) { return d.slice(); });
+    return this._decls;
   }
+  // Note the pieces of a block whose declarations are all plain and whose text is theirs.
+  _index(src) {
+    var l = this._decls, pieces = [], at = Object.create(null), i;
+    this._pieces = null; this._at = null;
+    for (i = 0; i < l.length; i++) {
+      if (!plainDecl(l[i])) return;
+      pieces.push(declPiece(l[i]));
+      at[l[i][0]] = i;
+    }
+    if (pieces.join(' ') !== src) return;
+    this._pieces = pieces; this._at = at;
+  }
+  // (the next read parses what was written: `list` may repeat a name or exceed the cap)
   _store(list) {
     if (list.length) n.setAttr(this._el, 'style', serializeDecls(list));
     else n.removeAttr(this._el, 'style');
   }
+  // Set one plain declaration in a plain block; false if either is not plain.
+  _setPlain(d) {
+    if (!this._pieces || !plainDecl(d)) return false;
+    var i = this._at[d[0]], piece = declPiece(d);
+    if (i === undefined) {
+      i = this._decls.length;
+      this._at[d[0]] = i;
+      this._decls.push(d);
+      this._pieces.push(piece);
+      styleIndexUpTo(i + 1);
+    } else {
+      this._decls[i] = d;
+      this._pieces[i] = piece;
+    }
+    var text = this._pieces.join(' ');
+    n.setAttr(this._el, 'style', text);
+    // (past the cap the next read parses the text, which cuts it)
+    this._src = text.length > CSS_TEXT_CAP ? null : text;
+    return true;
+  }
   getPropertyValue(name) {
     name = cssName(String(name));
     var l = this._list(), i;
+    // (a plain block has no shorthand to compose)
+    if (this._at) { i = this._at[name]; return i === undefined ? '' : l[i][1]; }
     for (i = l.length - 1; i >= 0; i--) if (l[i][0] === name) return l[i][1];
     if (shLonghands(name)) {
       var map = {};
@@ -104,6 +165,7 @@ class CSSStyleDeclaration {
     styleNormalize(name, value, priority === 'important', add);
     if (!add.length) return;
     var l = this._list(), names = {}, i;
+    if (add.length === 1 && add[0][0] === name && this._setPlain(add[0])) return;
     for (i = 0; i < add.length; i++) names[add[i][0]] = add[i];
     var longs = shLonghands(name);
     // a shorthand kept as written replaces its longhands, and the other way round
@@ -126,11 +188,15 @@ class CSSStyleDeclaration {
     if (kept.length !== l.length) this._store(kept);
     return old;
   }
-  get cssText() { return serializeDecls(this._list()); }
+  get cssText() { var l = this._list(); return this._pieces ? this._src : serializeDecls(l); }
   set cssText(v) {
     var raw = parseDecls(String(v)), out = [];
     for (var i = 0; i < raw.length; i++) styleNormalize(raw[i][0], raw[i][1], raw[i][2], out);
-    this._store(out);
+    // a later declaration of the same property replaces the earlier one
+    var last = {}, list = [];
+    for (i = 0; i < out.length; i++) last[out[i][0]] = i;
+    for (i = 0; i < out.length; i++) if (last[out[i][0]] === i) list.push(out[i]);
+    this._store(list);
   }
   get length() { return this._list().length; }
   item(i) { var l = this._list(); i = Number(i) >>> 0; return i < l.length ? l[i][0] : ''; }
