@@ -572,7 +572,8 @@ impl Page {
                 (ResKind::Image, None) => self.image_failed(&r.url),
                 (ResKind::Stylesheet, Some(e)) => {
                     let css = decode_text(e.bytes(), Some(charset(&e.mime).unwrap_or("utf-8")));
-                    self.stylesheet_loaded(r.id, &css);
+                    // (a blob this document made has its origin: its scripts may read the sheet)
+                    self.stylesheet_loaded_at(r.id, &css, Some(&r.url));
                 }
                 (ResKind::Script, Some(e)) => {
                     let js = decode_text(e.bytes(), Some(charset(&e.mime).unwrap_or("utf-8")));

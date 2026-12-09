@@ -243,6 +243,7 @@ fn note_inserted(st: &mut HostState, parent: NodeId, n: NodeId) {
     st.queue_ce_subtree(n, true);
     if st.page.doc.tag(parent) == a::STYLE || has_sheet_owner(st, n) {
         st.fx.sheets_changed = true;
+        st.page.cssom.epoch += 1;
     }
     if matches!(st.page.doc.tag(parent), a::STYLE | a::TITLE | a::SCRIPT | a::TEXTAREA | a::OPTION) {
         st.fx.text_changed.push(parent);
@@ -258,6 +259,9 @@ fn note_removing(st: &mut HostState, n: NodeId) {
     st.tree_changed();
     if st.page.doc.tag(parent) == a::STYLE || has_sheet_owner(st, n) {
         st.fx.sheets_changed = true;
+        st.page.cssom.epoch += 1;
+        // (a sheet's text kept for scripts goes with its element)
+        st.page.forget_sheet_text(n, true);
     }
     st.queue_ce_subtree(n, false);
     if matches!(st.page.doc.tag(parent), a::STYLE | a::TITLE | a::SCRIPT | a::TEXTAREA | a::OPTION) {
@@ -519,6 +523,7 @@ fn n_set_text(rt: &mut Runtime, cx: &Cx, args: &[Value]) -> NRes {
             }
             if st.page.doc.tag(p) == a::STYLE {
                 st.fx.sheets_changed = true;
+                st.page.cssom.epoch += 1;
             }
         }
     } else if can_have_children(st, n) && n != DOCUMENT_NODE {
@@ -538,6 +543,7 @@ fn n_set_text(rt: &mut Runtime, cx: &Cx, args: &[Value]) -> NRes {
             st.fx.text_changed.push(n);
             if st.page.doc.tag(n) == a::STYLE {
                 st.fx.sheets_changed = true;
+                st.page.cssom.epoch += 1;
             }
         }
     }
@@ -582,6 +588,10 @@ fn attr_effects(st: &mut HostState, n: NodeId, name: Atom) {
     let tag = st.page.doc.tag(n);
     if matches!(tag, a::LINK | a::STYLE) {
         st.fx.sheets_changed = true;
+        st.page.cssom.epoch += 1;
+        if tag == a::LINK && matches!(name, a::HREF | a::REL | a::MEDIA | a::DISABLED) {
+            st.page.forget_sheet_text(n, false);
+        }
     }
     if matches!(name, a::SRC | a::SRCSET | a::HREF | a::VALUE | a::CHECKED) || tag == a::BASE || (tag == a::IFRAME && name.as_str() == "srcdoc") {
         st.fx.attr_changed.push((n, name));

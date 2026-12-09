@@ -115,6 +115,7 @@ methods(Node.prototype, {
     elementFromPoint: function (x, y) { return hitFor(this, n.elementAt(+x || 0, +y || 0)); },
     elementsFromPoint: function (x, y) { return hitsFor(this, n.elementAt(+x || 0, +y || 0)); }
   });
+  getter(SR, 'styleSheets', function () { return styleSheetList(this); });
   getter(SR, 'adoptedStyleSheets', function () { return adoptedOf(this); }, function (v) { adopt(this, v); });
   getter(Document.prototype, 'adoptedStyleSheets', function () { return adoptedOf(this); }, function (v) { adopt(this, v); });
 })();
@@ -136,13 +137,16 @@ function adopt(scope, list) {
     for (var j = 0; j < s._holders.length; j++) if (s._holders[j].scope === scope) h = s._holders[j].el;
     if (!h) {
       h = n.createElement('style');
-      n.setText(h, s._text());
       s._holders.push({ scope: scope, el: h });
     }
+    // (a holder not adopted meanwhile missed the sheet's changes: it takes the text as it is now)
+    n.setText(h, s._text());
     if (holders.indexOf(h) < 0) holders.push(h);
   }
   ADOPTED.set(scope, sheets);
   n.adopt(scope, holders);
+  // a disabled sheet is disabled in every tree that adopts it
+  for (i = 0; i < sheets.length; i++) if (sheets[i]._off) for (j = 0; j < sheets[i]._holders.length; j++) n.sheetDisabled(sheets[i]._holders[j].el, true);
 }
 
 // ── slots ──

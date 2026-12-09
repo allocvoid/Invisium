@@ -94,6 +94,8 @@ pub use history::{may_rewrite, SameDocNav};
 mod dropdown;
 pub(crate) use dropdown::list_box_rows;
 pub use dropdown::{DropdownAsk, MAX_OPTIONS, MAX_OPTION_LABEL};
+#[path = "page_cssom.rs"]
+pub(crate) mod cssom;
 
 /// Resolves a reference against a base URL: `(base, reference) -> absolute`.
 pub type UrlJoin = Rc<dyn Fn(&str, &str) -> Option<String>>;
@@ -304,6 +306,15 @@ pub(crate) struct Slot {
     /// Hash of what the owner contributes; a different key means the sheet is rebuilt.
     key: u64,
     state: SlotState,
+    /// The key without script edits (`page_cssom.rs`): what the sheet object scripts hold is
+    /// tied to; it changes only when the element's text, address or media does.
+    base: u64,
+    /// Identity of this slot (imported sheets are found by it).
+    sid: u32,
+    /// For an imported sheet: (the importing slot's `sid`, which of its `@import` rules).
+    import_of: Option<(u32, u32)>,
+    /// The address it is loaded from (empty for an element's own `<style>` text).
+    url: String,
 }
 
 /// A `<script type="module">` waiting to run.
@@ -346,6 +357,8 @@ pub struct Page {
     hits: std::cell::RefCell<HitList>,
     hits_valid: std::cell::Cell<bool>,
     pub(crate) slots: Vec<Slot>,
+    /// What scripts did to and see of the style sheets (`page_cssom.rs`); empty unless asked.
+    pub(crate) cssom: cssom::Cssom,
     /// request id -> URL of that stylesheet (its own base for relative URLs)
     pub(crate) sheet_urls: HashMap<u32, String>,
     pub(crate) requests: Vec<ResourceRequest>,
@@ -691,6 +704,7 @@ impl Page {
             hits: Default::default(),
             hits_valid: Default::default(),
             slots: Vec::new(),
+            cssom: Default::default(),
             sheet_urls: HashMap::new(),
             requests: Vec::new(),
             next_req: 1,
@@ -904,28 +918,51 @@ impl Page {
         }
     }
 
-    fn add_inline_sheet(&mut self, css: &str, sheet_url: &str, media: MediaQueryList, at: Option<usize>, owner: NodeId, key: u64) {
+    /// `ids`: (base key, slot id, what it imports from) of the new slot (see `Slot`).
+    fn add_inline_sheet(&mut self, css: &str, sheet_url: &str, media: MediaQueryList, at: Option<usize>, owner: NodeId, key: u64, ids: (u64, u32, Option<(u32, u32)>)) {
+        let (base_key, sid, import_of) = ids;
         let join = self.join.clone();
         let base = sheet_url.to_string();
         let sheet = parse_stylesheet(css, Origin::Author, &|u| join(&base, u));
-        // @import rules load before the sheet that imports them
-        let mut imports: Vec<(String, MediaQueryList)> = Vec::new();
-        for r in &sheet.rules {
-            if let Rule::Import { url, media } = r {
-                imports.push((url.clone(), media.clone()));
+        // @import rules load before the sheet that imports them. They are numbered as scripts
+        // count them: every top-level `@import` of the text, an address that does not resolve
+        // included (`page_cssom.rs`).
+        let mut imports: Vec<(u32, String, MediaQueryList)> = Vec::new();
+        if sheet.rules.iter().any(|r| matches!(r, Rule::Import { .. })) {
+            for (nth, text) in cssom::rule_texts(css).iter().filter(|t| cssom::is_import(t)).enumerate() {
+                let one = parse_stylesheet(text, Origin::Author, &|u| join(&base, u));
+                if let Some(Rule::Import { url, media }) = one.rules.into_iter().next() {
+                    imports.push((nth as u32, url, media));
+                }
             }
         }
+        // a sheet rebuilt after a script's edit keeps the imports it had (no new request)
+        let mut reuse = if import_of.is_none() { self.cssom.reuse.remove(&owner) } else { None };
         let mut pos = at.unwrap_or(self.slots.len());
-        for (url, m) in imports {
-            if self.sheet_urls.len() > 64 {
-                break; // import bombs
+        for (nth, url, m) in imports {
+            if let Some((direct, kept)) = reuse.as_mut().and_then(|(old_top, slots)| cssom::take_import(slots, *old_top, &url)) {
+                for mut k in kept {
+                    if k.sid == direct {
+                        k.import_of = Some((sid, nth));
+                    }
+                    k.key = key;
+                    self.slots.insert(pos, k);
+                    pos += 1;
+                }
+                continue;
+            }
+            // (import bombs: a bound on the imports alive in the document at once)
+            if self.slots.iter().filter(|s| s.import_of.is_some()).count() >= 64 {
+                break;
             }
             let id = self.request(url.clone(), ResKind::Stylesheet);
-            self.sheet_urls.insert(id, url);
-            self.slots.insert(pos, Slot { owner, key, state: SlotState::Pending { id, media: m } });
+            self.sheet_urls.insert(id, url.clone());
+            let child = self.cssom.next_sid();
+            self.slots.insert(pos, Slot { owner, key, state: SlotState::Pending { id, media: m }, base: base_key, sid: child, import_of: Some((sid, nth)), url });
             pos += 1;
         }
-        let slot = Slot { owner, key, state: SlotState::Loaded { sheet: Rc::new(sheet), media } };
+        let url = if import_of.is_some() || self.doc.tag(owner) == a::LINK { sheet_url.to_string() } else { String::new() };
+        let slot = Slot { owner, key, state: SlotState::Loaded { sheet: Rc::new(sheet), media }, base: base_key, sid, import_of, url };
         if pos >= self.slots.len() {
             self.slots.push(slot);
         } else {
@@ -965,8 +1002,9 @@ impl Page {
         self.title = t.map(|n| self.doc.text_content(n).split_whitespace().collect::<Vec<_>>().join(" ")).unwrap_or_default();
     }
 
-    /// The stylesheet elements of the document, in order: (element, content key).
-    fn sheet_owners(&self) -> Vec<(NodeId, u64)> {
+    /// The stylesheet elements of the document, in order: (element, content key, base key);
+    /// the content key is the base key changed by any script edits of the sheet.
+    fn sheet_owners(&self) -> Vec<(NodeId, u64, u64)> {
         use std::hash::{Hash, Hasher};
         let mut out = Vec::new();
         // shadow trees have sheets of their own, and so do adopted constructed sheets
@@ -990,35 +1028,59 @@ impl Page {
                 _ => continue,
             }
             self.doc.attr(n, a::MEDIA).unwrap_or("").hash(&mut h);
-            out.push((n, h.finish()));
+            let base = h.finish();
+            out.push((n, self.cssom.key_for(n, base), base));
         }
         out
     }
 
     /// Bring the stylesheet list in line with the document's `<style>` and `<link>` elements:
     /// drop sheets whose element is gone or changed, load new ones, keep document order.
-    fn sync_sheets(&mut self) {
+    pub(crate) fn sync_sheets(&mut self) {
         let owners = self.sheet_owners();
+        self.cssom.forget_stale(&owners);
         let before = self.slots.len();
-        self.slots.retain(|s| owners.iter().any(|o| o.0 == s.owner && o.1 == s.key));
+        let (keep, gone): (Vec<Slot>, Vec<Slot>) = std::mem::take(&mut self.slots).into_iter().partition(|s| owners.iter().any(|o| o.0 == s.owner && o.1 == s.key));
+        self.slots = keep;
         let mut changed = self.slots.len() != before;
-        for &(n, key) in &owners {
+        // the imports of a sheet that changed only by a script's edit are kept for its rebuild
+        for s in gone {
+            if !owners.iter().any(|o| o.0 == s.owner && o.2 == s.base) {
+                continue;
+            }
+            let entry = self.cssom.reuse.entry(s.owner).or_insert((0, Vec::new()));
+            if s.import_of.is_none() {
+                entry.0 = s.sid;
+            } else {
+                entry.1.push(s);
+            }
+        }
+        for &(n, key, base_key) in &owners {
             if self.slots.iter().any(|s| s.owner == n) {
                 continue;
             }
             changed = true;
             let media = self.doc.attr(n, a::MEDIA).map(|m| crate::css::parser::parse_media_query_list(&tokenize_value(m))).unwrap_or_default();
-            if self.doc.tag(n) == a::STYLE {
+            let sid = self.cssom.next_sid();
+            if let Some(css) = self.cssom.edited_text(n) {
+                // a sheet scripts changed is built from its rules as they are now
+                let url = self.cssom.link_src.get(&n).map_or_else(|| self.base_url.clone(), |s| s.url.clone());
+                self.add_inline_sheet(&css, &url, media, None, n, key, (base_key, sid, None));
+            } else if self.doc.tag(n) == a::STYLE {
                 let css = self.doc.text_content(n);
                 let base = self.base_url.clone();
-                self.add_inline_sheet(&css, &base, media, None, n, key);
+                self.add_inline_sheet(&css, &base, media, None, n, key, (base_key, sid, None));
             } else if let Some(abs) = self.doc.attr(n, a::HREF).and_then(|h| self.resolve(h)) {
                 let id = self.request(abs.clone(), ResKind::Stylesheet);
-                self.sheet_urls.insert(id, abs);
-                self.slots.push(Slot { owner: n, key, state: SlotState::Pending { id, media } });
+                self.sheet_urls.insert(id, abs.clone());
+                self.slots.push(Slot { owner: n, key, state: SlotState::Pending { id, media }, base: base_key, sid, import_of: None, url: abs });
             }
         }
+        self.cssom.reuse.clear();
         if changed {
+            let slots = &self.slots;
+            self.cssom.import_src.retain(|sid, _| slots.iter().any(|s| s.sid == *sid));
+            self.cssom.epoch += 1;
             let order: HashMap<NodeId, usize> = owners.iter().enumerate().map(|(i, o)| (o.0, i)).collect();
             self.slots.sort_by_key(|s| order.get(&s.owner).copied().unwrap_or(usize::MAX));
             self.sheets_dirty = true;
@@ -1070,18 +1132,41 @@ impl Page {
         self.slots.iter().filter(|s| matches!(s.state, SlotState::Pending { .. })).count()
     }
 
+    /// A style sheet arrived from an address the embedder does not name: scripts are never
+    /// shown its rules (see `stylesheet_loaded_at`).
     pub fn stylesheet_loaded(&mut self, id: u32, css: &str) {
+        self.stylesheet_loaded_at(id, css, None);
+    }
+
+    /// A style sheet arrived; `final_url` is the address the response came from after any
+    /// redirects. Only a sheet from this document's origin can be read by its scripts
+    /// (`cssRules`); one from elsewhere, or from an address not given, cannot.
+    pub fn stylesheet_loaded_at(&mut self, id: u32, css: &str, final_url: Option<&str>) {
         let Some(pos) = self.slots.iter().position(|s| matches!(s.state, SlotState::Pending { id: i, .. } if i == id)) else { return };
         let slot = self.slots.remove(pos);
         let media = match slot.state {
             SlotState::Pending { media, .. } => media,
             _ => MediaQueryList::default(),
         };
-        let url = self.sheet_urls.get(&id).cloned().unwrap_or_else(|| self.base_url.clone());
-        self.add_inline_sheet(css, &url, media, Some(pos), slot.owner, slot.key);
-        if self.script.is_some() && self.doc.tag(slot.owner) == a::LINK {
-            self.resource_event(slot.owner, true);
+        self.sheet_urls.remove(&id);
+        let url = if slot.url.is_empty() { self.base_url.clone() } else { slot.url.clone() };
+        self.cssom.epoch += 1;
+        self.keep_sheet_source((slot.owner, slot.base, slot.sid, slot.import_of), &url, css, final_url);
+        self.add_inline_sheet(css, &url, media, Some(pos), slot.owner, slot.key, (slot.base, slot.sid, slot.import_of));
+        self.sheet_settled(slot.owner);
+    }
+
+    /// A `<link>`'s sheet or one of its imports finished: once nothing of it is loading any
+    /// more, the element says how it went (`load` once, not once per import).
+    fn sheet_settled(&mut self, owner: NodeId) {
+        if self.script.is_none() || self.doc.tag(owner) != a::LINK {
+            return;
         }
+        if self.slots.iter().any(|s| s.owner == owner && matches!(s.state, SlotState::Pending { .. })) {
+            return;
+        }
+        let loaded = self.slots.iter().any(|s| s.owner == owner && s.import_of.is_none() && matches!(s.state, SlotState::Loaded { .. }));
+        self.resource_event(owner, loaded);
     }
 
     pub fn resource_failed(&mut self, id: u32) {
@@ -1094,12 +1179,12 @@ impl Page {
         }
         if let Some(pos) = self.slots.iter().position(|s| matches!(s.state, SlotState::Pending { id: i, .. } if i == id)) {
             self.slots[pos].state = SlotState::Failed;
+            self.sheet_urls.remove(&id);
+            self.cssom.epoch += 1;
             // a stylesheet that failed no longer blocks anything
             self.dirty_style = true;
             let owner = self.slots[pos].owner;
-            if self.script.is_some() && self.doc.tag(owner) == a::LINK {
-                self.resource_event(owner, false);
-            }
+            self.sheet_settled(owner);
         }
         self.script_failed(id);
     }
@@ -1301,6 +1386,10 @@ impl Page {
                 self.stylist.sheets.clear();
                 self.font_rules.clear();
                 for s in &self.slots {
+                    // (a sheet a script disabled stays listed but does not apply)
+                    if self.cssom.disabled.get(&s.owner) == Some(&s.base) {
+                        continue;
+                    }
                     if let SlotState::Loaded { sheet, media } = &s.state {
                         self.stylist.sheets.push(SheetEntry { sheet: sheet.clone(), media: media.clone(), scope: self.doc.sheet_scope(s.owner) });
                         collect_font_rules(&sheet.rules, &mut self.font_rules);

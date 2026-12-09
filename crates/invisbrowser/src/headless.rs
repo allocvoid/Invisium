@@ -489,6 +489,10 @@ pub fn run(args: &[String]) -> i32 {
         );
         eprintln!("network: {} requests, {} blocked, {} KB received", n.requests, n.blocked, n.bytes_received / 1024);
         eprintln!("web fonts: {} loaded, {} KB", c.web_fonts, fonts.borrow().web_font_bytes() / 1024);
+        // (the text of same-origin linked sheets, kept so that `cssRules` can be read)
+        let mut sheet_text = 0usize;
+        page.for_each_page(&mut |p| sheet_text += p.script_sheet_text_bytes());
+        eprintln!("sheet text kept for scripts: {} KB", sheet_text / 1024);
         let fs = FontSystem::face_stats();
         eprintln!(
             "font faces: {} in the process ({} web, {} dropped), web {} KB, files mapped {} KB",
@@ -643,7 +647,8 @@ impl Counts {
                 match result {
                     Ok(resp) if resp.status < 400 => {
                         self.sheets += 1;
-                        page.stylesheet_loaded(req, &invisium::page::decode_text(&resp.body, resp.charset.as_deref()));
+                        // (the address it came from after redirects decides whether scripts may read it)
+                        page.stylesheet_loaded_at(req, &invisium::page::decode_text(&resp.body, resp.charset.as_deref()), Some(resp.url.as_str()));
                     }
                     Ok(resp) => {
                         self.failed += 1;

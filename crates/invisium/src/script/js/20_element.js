@@ -80,8 +80,12 @@ class CSSStyleDeclaration {
   }
   // The declarations of the `style` attribute: validated, shorthands split (see 21_style.js).
   // Parsed again only when the attribute text changed. Callers must not change the result.
+  // Where the block's text lives: the `style` attribute here; a style sheet rule's own text in
+  // `RuleStyle` (31_cssom.js). `_write('')` empties the block.
+  _read() { return n.getAttr(this._el, 'style') || ''; }
+  _write(text) { if (text) n.setAttr(this._el, 'style', text); else n.removeAttr(this._el, 'style'); }
   _list() {
-    var src = n.getAttr(this._el, 'style') || '';
+    var src = this._read();
     if (src !== this._src) {
       var raw = parseDecls(src), out = [], i, j;
       for (i = 0; i < raw.length; i++) styleNormalize(raw[i][0], raw[i][1], raw[i][2], out);
@@ -109,10 +113,7 @@ class CSSStyleDeclaration {
     this._pieces = pieces; this._at = at;
   }
   // (the next read parses what was written: `list` may repeat a name or exceed the cap)
-  _store(list) {
-    if (list.length) n.setAttr(this._el, 'style', serializeDecls(list));
-    else n.removeAttr(this._el, 'style');
-  }
+  _store(list) { this._write(list.length ? serializeDecls(list) : ''); }
   // Set one plain declaration in a plain block; false if either is not plain.
   _setPlain(d) {
     if (!this._pieces || !plainDecl(d)) return false;
@@ -128,7 +129,7 @@ class CSSStyleDeclaration {
       this._pieces[i] = piece;
     }
     var text = this._pieces.join(' ');
-    n.setAttr(this._el, 'style', text);
+    this._write(text);
     // (past the cap the next read parses the text, which cuts it)
     this._src = text.length > CSS_TEXT_CAP ? null : text;
     return true;

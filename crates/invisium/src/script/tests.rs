@@ -32,8 +32,13 @@ pub(super) struct T {
 
 impl T {
     pub(super) fn new(html: &str) -> T {
+        T::at("https://example.test/dir/page?q=1", html)
+    }
+
+    /// A page at another address.
+    pub(super) fn at(url: &str, html: &str) -> T {
         let cfg = PageConfig { scripting: true, ..PageConfig::default() };
-        let mut p = Page::new("https://example.test/dir/page?q=1", html, join(), (800.0, 600.0), cfg);
+        let mut p = Page::new(url, html, join(), (800.0, 600.0), cfg);
         let fonts = Rc::new(RefCell::new(FontSystem::new()));
         p.set_fonts(fonts.clone());
         let mut t = T { p, fonts, log: Vec::new() };

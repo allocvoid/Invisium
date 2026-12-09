@@ -26,6 +26,7 @@ mod natives_scroll;
 mod natives_env;
 mod natives_owner;
 mod natives_shadow;
+mod natives_sheets;
 mod natives_ns;
 pub(crate) mod natives_worker;
 mod natives_text;
@@ -97,6 +98,10 @@ mod tests_ports2;
 #[cfg(test)]
 mod tests_cssom;
 #[cfg(test)]
+mod tests_sheets;
+#[cfg(test)]
+mod tests_sheets2;
+#[cfg(test)]
 mod tests_cssom2;
 mod canvas_reclaim;
 mod natives_compress;
@@ -156,6 +161,7 @@ const BOOTSTRAP: &str = concat!(
     include_str!("js/20_element.js"),
     include_str!("js/21_style.js"),
     include_str!("js/30_html.js"),
+    include_str!("js/31_cssom.js"),
     include_str!("js/35_mutation.js"),
     include_str!("js/40_document.js"),
     include_str!("js/43_shadow.js"),
@@ -382,6 +388,7 @@ impl ScriptEngine {
             natives_select::install(&mut rt, n, &cx);
             natives_scroll::install(&mut rt, n, &cx);
             natives_shadow::install(&mut rt, n, &cx);
+            natives_sheets::install(&mut rt, n, &cx);
             natives_ns::install(&mut rt, n, &cx);
             natives_xpath::install(&mut rt, n, &cx);
             natives_compress::install(&mut rt, n, &cx);

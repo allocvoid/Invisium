@@ -229,7 +229,7 @@ impl PageHost {
                 self.done_one();
                 if let Some(p) = self.page_in(nav, page) {
                     match result {
-                        Ok(resp) if resp.status < 400 => p.stylesheet_loaded(req, &decode_text(&resp.body, resp.charset.as_deref())),
+                        Ok(resp) if resp.status < 400 => p.stylesheet_loaded_at(req, &decode_text(&resp.body, resp.charset.as_deref()), Some(resp.url.as_str())),
                         Ok(_) => p.resource_failed(req),
                         Err(e) => {
                             blocked = loader::is_blocked(&e);

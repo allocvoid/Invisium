@@ -291,7 +291,7 @@ class Document extends Node {
   get images() { return nodeList(n.byTag(this, 'img')); }
   get forms() { return namedList(n.byTag(this, 'form')); }
   get links() { return nodeList(n.query(this, 'a[href], area[href]', 1)); }
-  get styleSheets() { return []; }
+  get styleSheets() { return styleSheetList(this); }
   get scrollingElement() { return n.special(0); }
   get fullscreenElement() { return null; }
   get pictureInPictureElement() { return null; }

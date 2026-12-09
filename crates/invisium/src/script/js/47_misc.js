@@ -379,9 +379,6 @@ class Screen {}
 class DOMImplementation {}
 class Selection {}
 class MediaQueryList extends EventTarget {}
-class CSSRule {}
-class CSSStyleRule extends CSSRule {}
-class StyleSheet {}
 
 // IndexedDB. This browser keeps nothing on disk and has no in-memory database yet, so the
 // interfaces exist (libraries wrap their prototypes when they load) and opening a database

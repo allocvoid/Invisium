@@ -533,65 +533,13 @@ bools(HTMLScriptElement.prototype, 'async defer noModule');
 
 class HTMLLinkElement extends HTMLElement {
   get relList() { return new DOMTokenList(this, 'rel'); }
-  get sheet() { return null; }
 }
 reflectUrl(HTMLLinkElement.prototype, 'href', 'href');
 strs(HTMLLinkElement.prototype, 'rel media type as crossOrigin integrity hreflang sizes referrerPolicy');
 bools(HTMLLinkElement.prototype, 'disabled');
 
-var SHEET = Symbol('sheet');
-// Just enough CSSOM for libraries that add rules one by one: rules live in the element's text.
-class CSSStyleSheet {
-  // `new CSSStyleSheet()` from a page makes a constructed sheet: its text lives in detached
-  // `<style>` holders, one for each tree that adopted it (`adoptedStyleSheets`, 43_shadow.js)
-  constructor(owner) {
-    var made = !(owner instanceof Node);
-    hide(this, '_owner', made ? null : owner); hide(this, '_rules', []); this.disabled = false;
-    hide(this, '_holders', made ? [] : null);
-  }
-  get ownerNode() { return this._owner; }
-  get cssRules() { return this._rules; }
-  get rules() { return this._rules; }
-  _text() {
-    var s = '';
-    for (var i = 0; i < this._rules.length; i++) s += this._rules[i].cssText + '\n';
-    return s;
-  }
-  _flush() {
-    var s = this._text();
-    if (this._owner) { n.setText(this._owner, s); return; }
-    for (var i = 0; i < this._holders.length; i++) { n.setText(this._holders[i].el, s); n.adoptedChanged(this._holders[i].el); }
-  }
-  replace(text) {
-    try { this.replaceSync(text); } catch (e) { return Promise.reject(e); }
-    return Promise.resolve(this);
-  }
-  insertRule(text, index) {
-    index = index === undefined ? 0 : index;
-    if (index < 0 || index > this._rules.length) throw new DOMException('Index out of range', 'IndexSizeError');
-    this._rules.splice(index, 0, { cssText: String(text), type: 1, style: {}, selectorText: '' });
-    this._flush();
-    return index;
-  }
-  deleteRule(index) {
-    if (index < 0 || index >= this._rules.length) throw new DOMException('Index out of range', 'IndexSizeError');
-    this._rules.splice(index, 1);
-    this._flush();
-  }
-  addRule(sel, style, index) { return this.insertRule(sel + '{' + style + '}', index === undefined ? this._rules.length : index); }
-  removeRule(index) { this.deleteRule(index === undefined ? 0 : index); }
-  replaceSync(text) { this._rules.length = 0; this._rules.push({ cssText: String(text), type: 1 }); this._flush(); }
-}
-class HTMLStyleElement extends HTMLElement {
-  get sheet() {
-    if (!this[SHEET]) {
-      var sh = new CSSStyleSheet(this), text = n.text(this);
-      if (text) sh._rules.push({ cssText: text, type: 1 });
-      hide(this, SHEET, sh);
-    }
-    return this[SHEET];
-  }
-}
+// (its `sheet`: 31_cssom.js)
+class HTMLStyleElement extends HTMLElement {}
 strs(HTMLStyleElement.prototype, 'media type');
 bools(HTMLStyleElement.prototype, 'disabled');
 

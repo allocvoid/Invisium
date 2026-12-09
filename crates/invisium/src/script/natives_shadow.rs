@@ -113,6 +113,7 @@ fn n_adopt(rt: &mut Runtime, cx: &Cx, args: &[Value]) -> NRes {
             st.page.doc.shadow.adopted.insert(scope, holders);
         }
         st.fx.sheets_changed = true;
+        st.page.cssom.epoch += 1;
         st.fx.dirty_style = true;
     }
     Ok(Value::Undefined)
@@ -124,6 +125,7 @@ fn n_adopted_changed(rt: &mut Runtime, cx: &Cx, args: &[Value]) -> NRes {
     let mut st = cx.st.borrow_mut();
     if st.page.doc.shadow.adopted.values().any(|l| l.contains(&n)) {
         st.fx.sheets_changed = true;
+        st.page.cssom.epoch += 1;
         st.fx.dirty_style = true;
     }
     Ok(Value::Undefined)
