@@ -2465,6 +2465,9 @@ dependencies = [
 [[package]]
 name = "invisium-media"
 version = "0.1.0"
+dependencies = [
+ "windows 0.58.0",
+]
 
 [[package]]
 name = "invisium-net"
