@@ -155,6 +155,20 @@ fn e8_proxies_carry_the_socket_and_never_fall_back() {
     assert!(http_log.lock().unwrap()[0].starts_with(&format!("CONNECT proxied.test:{p} HTTP/1.1")));
     assert_eq!(*socks_log.lock().unwrap(), ["domain:proxied.test"]);
     assert_eq!(srv.conns.load(Ordering::SeqCst), 2, "every connection came through a proxy");
+    // behind a proxy a public page reaches no local kind of name (the proxy may resolve it on
+    // the user's network)
+    let svc = service(NetConfig { proxy: ProxyConfig::Http { host: "127.0.0.1".into(), port: http_port, auth: None }, ..local_cfg() });
+    for host in ["intranet", "printer.local"] {
+        refused(&svc, ws_request(&format!("ws://{host}:{p}/"), PAGE));
+    }
+    assert_eq!(srv.conns.load(Ordering::SeqCst), 2);
+    // a page on such a name is a local page: it reaches its own server
+    for host in ["intranet", "printer.local"] {
+        let (ws, rx) = open(&svc, ws_request(&format!("ws://{host}:{p}/"), &format!("http://{host}:{p}/page")));
+        opened(&rx);
+        ws.close(Some(1000), "");
+    }
+    assert_eq!(srv.conns.load(Ordering::SeqCst), 4);
     // A dead proxy: the socket fails, nothing goes direct.
     let dead = TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
     let svc = service(NetConfig {
@@ -163,5 +177,5 @@ fn e8_proxies_carry_the_socket_and_never_fall_back() {
     });
     svc.map_host("proxied.test", LOCAL);
     refused(&svc, ws_request(&url, PAGE));
-    assert_eq!(srv.conns.load(Ordering::SeqCst), 2);
+    assert_eq!(srv.conns.load(Ordering::SeqCst), 4);
 }

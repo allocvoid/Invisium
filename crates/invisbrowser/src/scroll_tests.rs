@@ -58,6 +58,7 @@ fn shown(html: &str) -> (PageThread, PageState) {
         dark: false,
         load_images: false,
         show_now: true,
+        referrer_policy: None,
     })));
     // (the host says its state only when it changes: keep the latest one seen, reading
     // every batch to its end)

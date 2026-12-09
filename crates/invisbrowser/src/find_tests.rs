@@ -52,6 +52,7 @@ fn thread(html: &str) -> PageThread {
         dark: false,
         load_images: false,
         show_now: true,
+        referrer_policy: None,
     })));
     wait_for(&mut t, |m| matches!(m, FromPage::Shown { .. }).then_some(()));
     t.send(ToPage::Tick { now_ms: 0.0, frame: true, active: true, force: true });

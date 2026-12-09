@@ -143,11 +143,11 @@ fn a_tab_document_of_no_web_address_asks_as_a_document_of_no_origin() {
 
 #[test]
 fn a_download_asks_as_the_document_that_asked() {
-    let own = download_asker("https://top.test/p", false, "https://top.test", false).expect("asks");
+    let own = download_asker(None, "https://top.test/p", false, "https://top.test", false, false).expect("asks");
     assert_eq!((own.top_level.as_str(), own.initiator.as_ref().map(Url::as_str), own.opaque), ("https://top.test/p", Some("https://top.test/p"), false));
-    let framed = download_asker("https://top.test/p", false, "null", false).expect("asks");
+    let framed = download_asker(None, "https://top.test/p", false, "null", false, false).expect("asks");
     assert_eq!((framed.top_level.as_str(), framed.initiator.as_ref().map(|u| u.scheme()), framed.opaque), ("https://top.test/p", Some("data"), true));
-    assert!(download_asker("invis://downloads", false, "null", false).is_none());
+    assert!(download_asker(None, "invis://downloads", false, "null", false, false).is_none());
     // a public page's download of an address on this machine is refused, redirects included
     let (port, heads) = serve();
     let req = download_request(Url::parse(&format!("http://127.0.0.1:{port}/f.bin")).unwrap(), Some(&own));
@@ -304,7 +304,7 @@ fn what_a_page_loads_carries_the_referrer_its_policies_allow() {
     p.pump(1.0);
     let _h = fetch_subresources(&net, &sink, 1, 2, &mut p, true);
     assert_eq!(referers(&heads, &["/meta.png", "/inline.png", "/f3"]), vec![None, None, None]);
-    // the document's header (put in as the first meta), and a meta of its own after it
+    // the document's header (handed to its page with it), and a meta of its own that replaces it
     let mut h = invisium_net::Headers::new();
     h.push("Referrer-Policy", "unsafe-url, same-origin");
     let served = |path: &str, body: String| invisium_net::Response {
@@ -319,11 +319,17 @@ fn what_a_page_loads_carries_the_referrer_its_policies_allow() {
         via: invisium_net::Route::Direct,
         served_local: true,
     };
-    let header = document_html(&served("/h", format!("<!doctype html><img src={cross}/header.png><img src=/header-own.png>")));
-    let mut p = page(&format!("{base}/h"), &header);
+    let with_header = |path: &str, body: String| {
+        let resp = served(path, body);
+        let html = document_html(&resp);
+        assert!(!html.contains("referrer\""), "nothing is put in the markup: {html}");
+        let mut p = page(&format!("{base}{path}"), &html);
+        p.set_header_referrer_policy(document_referrer_policy(&resp));
+        p
+    };
+    let mut p = with_header("/h", format!("<!doctype html><img src={cross}/header.png><img src=/header-own.png>"));
     let _h = fetch_subresources(&net, &sink, 1, 3, &mut p, true);
-    let later = document_html(&served("/l?x", "<meta name=referrer content=origin><img src=/later.png>".into()));
-    let mut p = page(&format!("{base}/l?x"), &later);
+    let mut p = with_header("/l?x", "<meta name=referrer content=origin><img src=/later.png>".into());
     let _h = fetch_subresources(&net, &sink, 1, 4, &mut p, true);
     assert_eq!(referers(&other_heads, &["/header.png"]), vec![None]);
     assert_eq!(referers(&heads, &["/header-own.png", "/later.png"]), vec![Some(format!("{base}/h")), Some(format!("{base}/"))]);
@@ -341,34 +347,49 @@ fn a_tab_navigation_carries_the_referrer_its_document_allows() {
     let sink: Sink = Arc::new(|_| {});
     let base = format!("http://127.0.0.1:{port}");
     let from = format!("{base}/from?secret=1");
-    let go = |path: &str, tab: u64, choice: Option<invisium::page::RefChoice>| {
-        let _ = fetch_document_as(&net, &sink, tab, 1, Url::parse(&format!("{base}{path}")).unwrap(), None, Some((&from, true)), choice, false);
+    let go = |path: &str, from: &str, choice: Option<invisium::page::RefChoice>| {
+        let by = crate::nav_by::NavBy::document(from, true, choice, Some((1, 1)));
+        let _ = fetch_document_by(&net, &sink, 1, 1, Url::parse(&format!("{base}{path}")).unwrap(), None, Some(&by), false);
     };
-    // the document's policy as its page last told the loader
-    crate::nav_referrer::note_tab_document(901, &from, Some(invisium::page::ReferrerPolicy::NoReferrer));
-    go("/told-none", 901, None);
-    crate::nav_referrer::note_tab_document(902, &from, None);
-    go("/told-default", 902, None);
+    // a page that did not say: the document's policy as its page last told the loader
+    let (none, plain) = (format!("{base}/from-none"), format!("{base}/from-plain"));
+    crate::doc_facts::note((1, 1), &none, &base, false, Some(invisium_net::RefPolicy::NoReferrer), false);
+    go("/told-none", &none, None);
+    crate::doc_facts::note((1, 1), &plain, &base, false, None, false);
+    go("/told-default", &plain, None);
     // nothing told about that document: nothing sent
-    go("/unknown", 903, None);
+    go("/unknown", &from, None);
     // the page's own choice, carried with the navigation (a link's `referrerpolicy`)
-    go("/chosen", 903, Some(invisium::page::RefChoice { policy: Some(invisium::page::ReferrerPolicy::Origin) }));
-    assert_eq!(referers(&heads, &["/told-none", "/told-default", "/unknown", "/chosen"]), vec![None, Some(from.clone()), None, Some(format!("{base}/"))]);
+    go("/chosen", &from, Some(invisium::page::RefChoice { policy: Some(invisium::page::ReferrerPolicy::Origin) }));
+    assert_eq!(referers(&heads, &["/told-none", "/told-default", "/unknown", "/chosen"]), vec![None, Some(plain.clone()), None, Some(format!("{base}/"))]);
 }
 
 #[test]
-fn a_documents_referrer_policy_header_goes_in_after_its_prologue() {
+fn a_documents_referrer_policy_header_is_read_as_a_policy_name_only() {
+    use invisium::page::ReferrerPolicy;
     let mut h = invisium_net::Headers::new();
-    assert_eq!(crate::nav_referrer::with_header_policy("<p>x".into(), &h), "<p>x");
+    assert_eq!(crate::nav_referrer::header_policy(&h), None);
     h.push("referrer-policy", "bogus\"><script>");
-    assert_eq!(crate::nav_referrer::with_header_policy("<p>x".into(), &h), "<p>x", "an unknown value is ignored, never echoed");
+    assert_eq!(crate::nav_referrer::header_policy(&h), None, "an unknown value is ignored");
     h.push("Referrer-Policy", "NO-REFERRER");
-    let meta = "<meta name=\"referrer\" content=\"no-referrer\">";
-    assert_eq!(crate::nav_referrer::with_header_policy("<p>x".into(), &h), format!("{meta}<p>x"));
-    assert_eq!(
-        crate::nav_referrer::with_header_policy("\u{feff} <?xml version=\"1.0\"?><!-- a --><!DOCTYPE html><html>".into(), &h),
-        format!("\u{feff} <?xml version=\"1.0\"?><!-- a --><!DOCTYPE html>{meta}<html>")
-    );
+    assert_eq!(crate::nav_referrer::header_policy(&h), Some(ReferrerPolicy::NoReferrer));
+    // a framed document's: the header until a meta of its own, which replaces it
+    let mut p = page("http://example.test/", "<iframe src=/f></iframe>");
+    p.pump(1.0);
+    let n = p.take_frame_requests()[0].node;
+    let policy_of = |p: &mut Page, url: &str| {
+        let mut seen = None;
+        p.for_each_page(&mut |q| {
+            if q.url == url {
+                seen = Some(q.referrer_policy());
+            }
+        });
+        seen.expect("the framed document")
+    };
+    p.frame_loaded_as(n, "http://example.test/f", "<p>x", false, Some(ReferrerPolicy::Origin));
+    assert_eq!(policy_of(&mut p, "http://example.test/f"), Some(ReferrerPolicy::Origin));
+    p.frame_loaded_as(n, "http://example.test/g", "<meta name=referrer content=same-origin>", false, Some(ReferrerPolicy::Origin));
+    assert_eq!(policy_of(&mut p, "http://example.test/g"), Some(ReferrerPolicy::SameOrigin));
 }
 
 #[test]
@@ -454,9 +475,9 @@ fn what_a_frame_of_another_site_or_one_below_it_asks_for_is_cross_site() {
     assert_eq!(crate::workers::owner_facts(&mut p, &format!("{base}/inner")), (Some(invisium_net::RefPolicy::NoReferrer), true));
     assert_eq!(crate::workers::owner_facts(&mut p, &top), (None, false));
     // a download a framed document of another site asks for, and its sockets: cross-site too
-    let framed = download_asker(&top, true, "http://w.test", true).expect("asks");
+    let framed = download_asker(Some((1, 1)), &top, true, "http://w.test", true, false).expect("asks");
     assert!(framed.foreign_ancestor);
-    assert!(!download_asker(&top, true, &base, true).expect("asks").foreign_ancestor, "the tab's own");
+    assert!(!download_asker(Some((1, 1)), &top, true, &base, true, false).expect("asks").foreign_ancestor, "the tab's own");
     // below a document of no origin, of another site, or only of its own
     let at_a = |above: &[&str]| crate::doc_facts::foreign_above("http://a.test", &above.iter().map(|s| s.to_string()).collect::<Vec<_>>());
     assert!(at_a(&["null"]) && at_a(&["http://www.a.test", "http://b.test"]) && !at_a(&["http://www.a.test", "https://a.test"]) && !at_a(&[]));
@@ -493,9 +514,9 @@ fn a_scripts_fetch_and_a_download_send_no_more_referrer_than_their_document_allo
     // a download the document asks for carries its policy (as its page last told the loader)
     let none = format!("{base}/none");
     run(&none, "<meta name=referrer content=no-referrer>");
-    let asker = download_asker(&none, true, &base, true).expect("asks");
+    let asker = download_asker(Some((1, 1)), &none, true, &base, true, false).expect("asks");
     assert_eq!(asker.referrer_policy, Some(invisium_net::RefPolicy::NoReferrer));
-    assert_eq!(download_asker(&plain, true, &base, true).expect("asks").referrer_policy, None);
+    assert_eq!(download_asker(Some((1, 1)), &plain, true, &base, true, false).expect("asks").referrer_policy, None);
 }
 
 #[test]

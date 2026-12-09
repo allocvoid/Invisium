@@ -64,6 +64,7 @@ impl Rig {
             dark: false,
             load_images: false,
             show_now: true,
+            referrer_policy: None,
         })));
     }
 

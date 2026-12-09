@@ -59,6 +59,8 @@ pub struct LoadDoc {
     pub load_images: bool,
     /// Show it at once instead of waiting for its stylesheets.
     pub show_now: bool,
+    /// Its response's `Referrer-Policy` (the page's policy until a meta of its own replaces it).
+    pub referrer_policy: Option<invisium::page::ReferrerPolicy>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -214,8 +216,9 @@ pub enum Ask {
     Submit { url: String, body: Option<Vec<u8>>, content_type: Option<String> },
     /// Save `url` as a file. `body`: the page's own bytes (key, length), held by the host
     /// until the browser answers `ToPage::TakeBody`.
-    /// `by`, `by_local`: the asking document's origin and address space (a frame's own).
-    Download { url: String, name: String, mime: String, body: Option<(u64, u64)>, by: String, by_local: bool },
+    /// `by`, `by_local`: the asking document's origin and address space (a frame's own);
+    /// `foreign`: a document above it is of another site or of no origin.
+    Download { url: String, name: String, mime: String, body: Option<(u64, u64)>, by: String, by_local: bool, foreign: bool },
     Notice(String),
     PickFiles { control: NodeId, multiple: bool, accept: String },
 }
@@ -307,6 +310,9 @@ pub enum FromPage {
     Committed { nav: u64 },
     /// The host dropped document `nav` before showing it (`ToPage::CancelLoads`, or a newer one).
     Dropped { nav: u64 },
+    /// What document `nav` says of the navigation it asks for in the `Action` that follows
+    /// (`nav_by.rs`): the page's word, about that document's own navigation only.
+    AskFacts { nav: u64, facts: Box<crate::nav_by::AskFacts> },
 }
 
 const _: fn() = || {

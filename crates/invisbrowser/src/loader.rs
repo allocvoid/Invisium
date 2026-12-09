@@ -440,15 +440,15 @@ pub type FormBody = (Vec<u8>, Option<String>);
 /// (see `page_navigation`).
 #[allow(clippy::too_many_arguments)]
 pub fn fetch_document(net: &NetService, sink: &Sink, tab: u64, nav: u64, url: Url, body: Option<FormBody>, by: Option<(&str, bool)>, downloads: bool) -> RequestHandle {
-    fetch_document_as(net, sink, tab, nav, url, body, by, None, downloads)
+    // (the asking document's policy as its page last told the loader: `nav_by.rs`)
+    let by = by.map(|(from, local)| crate::nav_by::NavBy::document(from, local, None, None));
+    fetch_document_by(net, sink, tab, nav, url, body, by.as_ref(), downloads)
 }
 
-/// `fetch_document` with the asking page's referrer choice for this navigation
-/// (`Page::take_nav_referrer`: its link's or form's policy, else its document's). Without one
-/// the asking document's policy is the one its page last told the loader, and if that is not
-/// known no referrer is sent (`nav_referrer::navigation_policy`).
+/// `fetch_document` asked for by `by` as the tab knows it (`nav_by.rs`: also its referrer
+/// choice and whether a document above it is foreign); `None`: the user's own.
 #[allow(clippy::too_many_arguments)]
-pub fn fetch_document_as(net: &NetService, sink: &Sink, tab: u64, nav: u64, url: Url, body: Option<FormBody>, by: Option<(&str, bool)>, choice: Option<invisium::page::RefChoice>, downloads: bool) -> RequestHandle {
+pub(crate) fn fetch_document_by(net: &NetService, sink: &Sink, tab: u64, nav: u64, url: Url, body: Option<FormBody>, by: Option<&crate::nav_by::NavBy>, downloads: bool) -> RequestHandle {
     // `Browser::navigate` refuses object addresses before this, and the network stack's
     // policy blocks any scheme but http(s) and data
     let mut req = Request::get(url, ResourceKind::Document);
@@ -457,8 +457,9 @@ pub fn fetch_document_as(net: &NetService, sink: &Sink, tab: u64, nav: u64, url:
         req.headers.push(("Content-Type".to_string(), content_type.unwrap_or_else(|| "application/x-www-form-urlencoded".to_string())));
         req.body = Some(b);
     }
-    let policy = by.and_then(|(from, _)| crate::nav_referrer::navigation_policy(tab, from, choice));
-    page_navigation(&mut req, by, policy);
+    if let Some(by) = by {
+        by.stamp(&mut req);
+    }
     // a data: address's own text is no file name: the window names it (`save_image.rs`)
     let data = req.url.scheme().eq_ignore_ascii_case("data");
     // 0 until the response has become a download, then that download's id
@@ -637,10 +638,7 @@ fn fetch_for(net: &NetService, sink: &Sink, tab: u64, nav: u64, page: &mut Page,
         a.foreign_ancestor = foreign;
     }
     if let Some(t) = top {
-        crate::doc_facts::note(t.as_str(), &page.origin(), framed, doc_policy, foreign);
-    }
-    if !framed {
-        crate::nav_referrer::note_tab_document(tab, &page.url, page.referrer_policy());
+        crate::doc_facts::note((tab, nav), t.as_str(), &page.origin(), framed, doc_policy, foreign);
     }
     let internal = !framed && is_internal(&page.url);
     let stamp = |req: &mut Request| -> bool { may_send(asker.as_ref(), internal, req) };
@@ -859,7 +857,9 @@ pub(crate) fn doc_asker(origin: &str, url: &str, local: bool, framed: bool, top:
 /// Who a download a page asked for comes from: the document that asked (origin `by`, address
 /// space `by_local`) inside the tab whose document is `tab_doc`. The browser's own pages ask as
 /// themselves (`None`).
-pub(crate) fn download_asker(tab_doc: &str, tab_local: bool, by: &str, by_local: bool) -> Option<Asker> {
+/// `foreign`: the page said a document above the asking one is foreign (`PageAction::Download`).
+/// `doc`: the tab's document (`doc_facts::Doc`), if known.
+pub(crate) fn download_asker(doc: Option<crate::doc_facts::Doc>, tab_doc: &str, tab_local: bool, by: &str, by_local: bool, foreign: bool) -> Option<Asker> {
     let top = tab_top(tab_doc)?;
     let top_local = top.is_http() && tab_local;
     // the tab's own document asks with its own address; another (a frame) with its origin
@@ -867,8 +867,8 @@ pub(crate) fn download_asker(tab_doc: &str, tab_local: bool, by: &str, by_local:
     let own = tab_origin.as_deref() == Some(by);
     let url = if own { tab_doc } else { by };
     // its referrer policy and the documents above it, as its page last told (`doc_facts.rs`)
-    let (referrer_policy, foreign_ancestor) = crate::doc_facts::facts(top.as_str(), by, own);
-    doc_asker(by, url, by_local, true, Some(&top), top_local).map(|a| Asker { referrer_policy, foreign_ancestor, ..a })
+    let (referrer_policy, foreign_ancestor) = crate::doc_facts::facts(doc, top.as_str(), by, own);
+    doc_asker(by, url, by_local, true, Some(&top), top_local).map(|a| Asker { referrer_policy, foreign_ancestor: foreign_ancestor || foreign, ..a })
 }
 
 /// Stamp `req` with who asks, or say it may not be sent. Without an asker only the browser's
@@ -1045,13 +1045,13 @@ fn broken_image_document(url: &str) -> String {
     )
 }
 
-/// The document to show for a successful response.
-pub fn document_html(resp: &Response) -> String {
-    crate::nav_referrer::with_header_policy(document_markup(resp), &resp.headers)
+/// The referrer policy a document's response names (`Referrer-Policy`), for its page.
+pub fn document_referrer_policy(resp: &Response) -> Option<invisium::page::ReferrerPolicy> {
+    crate::nav_referrer::header_policy(&resp.headers)
 }
 
-/// `document_html` before the document's `Referrer-Policy` header is put in.
-fn document_markup(resp: &Response) -> String {
+/// The document to show for a successful response.
+pub fn document_html(resp: &Response) -> String {
     let mime = resp.mime.as_str();
     let sniff_html = || {
         let head = String::from_utf8_lossy(&resp.body[..resp.body.len().min(512)]).to_ascii_lowercase();

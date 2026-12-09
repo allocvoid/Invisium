@@ -103,11 +103,11 @@ pub(crate) fn host_save_image(h: &mut PageHost, url: String) {
     let Some(lp) = h.page.as_ref() else { return };
     let nav = lp.nav;
     // The bytes are already here, so nothing is asked of the network: the asker is the document itself.
-    let (by, by_local) = (lp.page.origin(), lp.page.served_local);
+    let (by, by_local, lp_above) = (lp.page.origin(), lp.page.served_local, lp.page.above_origins().to_vec());
     match lp.page.blob_body(&url) {
         Some(body) => {
             let mime = body.mime().to_string();
-            h.ask(PageAction::Download { url, name: String::new(), bytes: Some(body), mime, by, by_local }, nav, true);
+            h.ask(PageAction::Download { url, name: String::new(), bytes: Some(body), mime, by, by_local, above: lp_above }, nav, true);
         }
         None => h.out.push(FromPage::Action { nav, ask: Ask::Notice("Save image: the picture's data is no longer there".into()), user: true }),
     }

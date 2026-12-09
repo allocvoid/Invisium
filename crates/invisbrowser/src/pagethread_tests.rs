@@ -127,6 +127,7 @@ fn load(nav: u64, html: &str) -> ToPage {
         dark: false,
         load_images: false,
         show_now: true,
+        referrer_policy: None,
     }))
 }
 

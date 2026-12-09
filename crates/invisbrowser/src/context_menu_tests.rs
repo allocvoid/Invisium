@@ -537,3 +537,29 @@ fn the_round_trip_through_a_page_thread_drops_stale_answers() {
     // and a menu opened before is no longer current
     assert!(!b.context_current(&s));
 }
+
+#[test]
+fn a_link_in_a_frame_opens_as_a_document_of_no_origin_never_as_the_tabs() {
+    let (mut b, _rx) = browser();
+    let inner = "<body style='margin:0'><a href='http://127.0.0.1:1/framed' style='display:block;width:200px;height:40px'>f</a>";
+    let idx = tab_with(
+        &mut b,
+        &format!("<style>body{{margin:0}}</style><a class=at href='http://127.0.0.1:1/top' style='position:absolute;top:0;left:0;width:200px;height:20px;display:block'>t</a><iframe style='position:absolute;top:50px;left:0;border:0;width:300px;height:100px' srcdoc=\"{inner}\"></iframe>"),
+    );
+    for _ in 0..6 {
+        b.frame_active();
+    }
+    let mut clip = Clip::memory();
+    let opened = |b: &Browser, url: &str| b.tabs.iter().find(|t| t.history.get(0).is_some_and(|h| h == url)).map(|t| t.history.by(0).cloned());
+    let s = right_click(&mut b, 10.0, 60.0, false).expect("a menu");
+    assert_eq!((s.info.in_frame, s.info.link.as_deref()), (true, Some("http://127.0.0.1:1/framed")));
+    pick(&mut b, &s, OPEN_LINK, &mut clip);
+    assert_eq!(opened(&b, "http://127.0.0.1:1/framed"), Some(Some(crate::nav_by::NavBy::unknown())));
+    // the tab's own document's link: that document asks
+    let s = right_click(&mut b, 10.0, 5.0, false).expect("a menu");
+    assert!(!s.info.in_frame);
+    pick(&mut b, &s, OPEN_LINK, &mut clip);
+    let by = opened(&b, "http://127.0.0.1:1/top").expect("opened").expect("named");
+    assert_eq!((by.from.as_str(), by.foreign), ("https://example.test/page", false));
+    let _ = idx;
+}

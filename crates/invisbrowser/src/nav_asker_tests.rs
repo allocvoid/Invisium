@@ -13,12 +13,12 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 /// A tab's document kept from `to`, a local address, as page content asked.
-fn refused(to: &str) -> NetError {
+pub(crate) fn refused(to: &str) -> NetError {
     NetError::LocalNetwork { to: to.into(), by_user: false }
 }
 
 /// A server on 127.0.0.1 answering every request with a small document; it records each head.
-fn serve() -> (u16, Arc<Mutex<Vec<String>>>) {
+pub(crate) fn serve() -> (u16, Arc<Mutex<Vec<String>>>) {
     let l = TcpListener::bind("127.0.0.1:0").expect("bind");
     let port = l.local_addr().unwrap().port();
     let heads = Arc::new(Mutex::new(Vec::new()));
@@ -53,12 +53,12 @@ fn serve() -> (u16, Arc<Mutex<Vec<String>>>) {
     (port, heads)
 }
 
-fn hdr(head: &str, name: &str) -> Option<String> {
+pub(crate) fn hdr(head: &str, name: &str) -> Option<String> {
     head.lines().find_map(|l| l.split_once(':').filter(|(n, _)| n.trim().eq_ignore_ascii_case(name)).map(|(_, v)| v.trim().to_string()))
 }
 
 /// A browser with default settings except plain HTTP allowed (the server speaks no TLS).
-fn browser() -> (Browser, Receiver<NetEvent>) {
+pub(crate) fn browser() -> (Browser, Receiver<NetEvent>) {
     // (never the user's Downloads folder, should anything become a download)
     loader::test_downloads();
     let (tx, rx) = channel();
@@ -75,7 +75,7 @@ fn browser() -> (Browser, Receiver<NetEvent>) {
 }
 
 /// A tab showing a document at `url` (served from a local address if `local`).
-fn tab_at(b: &mut Browser, url: &str, local: bool) -> usize {
+pub(crate) fn tab_at(b: &mut Browser, url: &str, local: bool) -> usize {
     let idx = b.new_tab("invis://newtab");
     b.active = idx;
     let nav = b.next_nav;
@@ -86,7 +86,7 @@ fn tab_at(b: &mut Browser, url: &str, local: bool) -> usize {
 }
 
 /// The outcome of tab `idx`'s pending document, applied to the browser.
-fn settle(b: &mut Browser, rx: &Receiver<NetEvent>, idx: usize) -> Result<(), NetError> {
+pub(crate) fn settle(b: &mut Browser, rx: &Receiver<NetEvent>, idx: usize) -> Result<(), NetError> {
     let (tab, nav) = (b.tabs[idx].id, b.tabs[idx].nav);
     loop {
         let ev = rx.recv_timeout(Duration::from_secs(20)).expect("a document answer");
@@ -110,8 +110,10 @@ fn a_public_page_never_sends_a_tab_to_a_local_address_and_the_user_may() {
     // a link or script, a form's POST, a new-tab link (the right-click menu's too)
     assert_eq!(b.navigate_from_page(idx, from, &target, None, false), Some(idx));
     assert_eq!(settle(&mut b, &rx, idx), Err(refused(&target)));
-    // the tab shows the browser's error page, at the address that was asked for
-    assert_eq!((b.tabs[idx].url.as_str(), b.tabs[idx].docs.back().map(|d| d.1.as_str())), (target.as_str(), Some("invis://internal")));
+    // the tab shows the browser's error page (which names the address), not the address; its
+    // entry keeps it, with who asked (`nav_by_tests.rs`)
+    assert_eq!((b.tabs[idx].url.as_str(), b.tabs[idx].docs.back().map(|d| d.1.as_str())), ("", Some("invis://internal")));
+    assert_eq!(b.tabs[idx].history[b.tabs[idx].pos], target);
     let idx = tab_at(&mut b, from, false);
     assert_eq!(b.navigate_from_page(idx, from, &target, Some((b"dns=1".to_vec(), None)), false), Some(idx));
     assert_eq!(settle(&mut b, &rx, idx), Err(refused(&target)));
@@ -141,7 +143,7 @@ fn a_page_navigation_says_who_asked_and_the_users_own_does_not() {
     let idx = tab_at(&mut b, &from, true);
     // (its page tells the loader its referrer policy on its first fetch round)
     let until = std::time::Instant::now() + Duration::from_secs(20);
-    while !crate::nav_referrer::told(b.tabs[idx].id, &from) {
+    while !crate::doc_facts::told((b.tabs[idx].id, b.tabs[idx].nav), &from, &format!("http://127.0.0.1:{port}")) {
         assert!(std::time::Instant::now() < until, "the page never told its policy");
         b.active = idx;
         b.frame_active();

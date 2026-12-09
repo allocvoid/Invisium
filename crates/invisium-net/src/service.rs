@@ -596,8 +596,11 @@ async fn run(inner: &Inner, req: Request, mut on_head: Option<OnHead>) -> Result
     // document that started it decides its SameSite cookies, its `Sec-Fetch-*` and whether it
     // may reach the local network. One the user made has no `navigated_by` and none of this.
     let page_nav = top.is_none() && req.kind == ResourceKind::Document && req.navigated_by.is_some();
-    let mut guard_local = privnet::guards_for(top, req.top_local, req.initiator.as_ref(), req.initiator_local)
-        || (page_nav && privnet::guards_navigation(req.navigated_by.as_ref(), req.initiator_local));
+    // (behind a proxy, names the proxy may resolve on the user's network count as local too:
+    // a page on one is a local page, and a public page may not reach one)
+    let proxied = cfg.proxy != crate::ProxyConfig::Direct;
+    let mut guard_local = privnet::guards_for(top, req.top_local, req.initiator.as_ref(), req.initiator_local, proxied)
+        || (page_nav && privnet::guards_navigation(req.navigated_by.as_ref(), req.initiator_local, proxied));
     // A tab's document, the user's own navigation included: the address asked for may be
     // local, and so may the next hop that a local server redirects to; once a public server
     // has redirected, no hop may be local (it must not send the browser into the user's router).
@@ -612,7 +615,7 @@ async fn run(inner: &Inner, req: Request, mut on_head: Option<OnHead>) -> Result
     let mut site = 0usize;
     loop {
         // Private-network protection comes first on every hop, in every mode.
-        privnet::check_host(guard_local, url.host()).map_err(|e| tab_refusal(e, tab_doc, &req, &url))?;
+        privnet::check_host_via(guard_local, url.host(), proxied).map_err(|e| tab_refusal(e, tab_doc, &req, &url))?;
         let upgraded = policy::check(&cfg, &mut url, top, req.kind)?;
         if let Some(by) = &req.navigated_by {
             site = site.max(policy::site_of(by, &url));
@@ -750,8 +753,9 @@ async fn run(inner: &Inner, req: Request, mut on_head: Option<OnHead>) -> Result
                     }
                 }
                 // (a hop is local by its address, or by the address actually connected to,
-                // whatever the route: a proxy between two local servers changes nothing)
-                if tab_doc && !(privnet::classify(url.host()) == Some(true) || local_peer) {
+                // whatever the route: a proxy between two local servers changes nothing; behind
+                // a proxy, also by a local kind of name)
+                if tab_doc && !(privnet::classify_via(url.host(), proxied) == Some(true) || local_peer) {
                     guard_local = true;
                 }
                 url = next;

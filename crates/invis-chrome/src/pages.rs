@@ -186,11 +186,12 @@ pub fn error_open(title: &str, detail: &str, url: &str, open: &str) -> String {
     document(title, "", &b)
 }
 
-/// `retry_url` becomes an `invis://retry?url=` link, so the page itself never links off-device.
+/// `retry_url` becomes an `invis://retry?url=...&again=1` link, so the page itself never links
+/// off-device (`again`: load the entry that failed again, as whoever asked for it).
 pub fn error(title: &str, detail: &str, url: &str, retry_url: Option<&str>) -> String {
     let mut b = format!("<div class=\"error\"><h1>{}</h1><p>{}</p><p><span class=\"error-url\">{}</span></p>", esc(title), esc(detail), esc(url));
     if let Some(r) = retry_url {
-        let _ = write!(b, "<p><a class=\"btn-primary\" href=\"invis://retry?url={}\">Try again</a></p>", enc(r));
+        let _ = write!(b, "<p><a class=\"btn-primary\" href=\"invis://retry?url={}&amp;again=1\">Try again</a></p>", enc(r));
     }
     b.push_str("</div>");
     document(title, "", &b)

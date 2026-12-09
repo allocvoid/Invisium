@@ -140,3 +140,22 @@ fn a_new_tab_a_framed_document_asks_for_names_that_document() {
     // taken once, and only for that address
     assert!(t.p.take_frame_opener("https://example.test/new").is_none());
 }
+
+#[test]
+fn a_new_tab_a_sandbox_refuses_leaves_no_asker_behind() {
+    for (sandbox, allowed) in ["allow-scripts", "allow-scripts allow-popups"].into_iter().zip([false, true]) {
+        let mut t = T::new("");
+        let cfg = crate::page::PageConfig { scripting: true, ..Default::default() };
+        let top = format!("<body style='margin:0'><iframe sandbox='{sandbox}' style='border:0' src='https://widget.test/f'></iframe>");
+        t.p = Page::new("https://example.test/", &top, super::tests::join(), (800.0, 600.0), cfg);
+        let r = t.p.take_frame_requests().pop().expect("the frame");
+        let link = "<body style='margin:0'><a target=_blank href='https://example.test/new' style='display:block;width:100px;height:20px'>n</a>";
+        t.p.frame_loaded(r.node, &r.url, link, false);
+        run(&mut t, 1, 2);
+        let a = t.p.click(10.0, 10.0, false);
+        let asked = a == crate::page::PageAction::Navigate { url: "https://example.test/new".into(), new_tab: true };
+        assert_eq!(asked, allowed, "{sandbox}: {a:?}");
+        // (named only for a new tab that is asked for: none waits for a later one)
+        assert_eq!(t.p.take_frame_opener("https://example.test/new").is_some(), allowed, "{sandbox}");
+    }
+}

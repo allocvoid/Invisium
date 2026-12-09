@@ -83,7 +83,7 @@ fn a_scroll_made_by_a_timer_asks_for_a_picture() {
 }
 
 fn doc(nav: u64, html: &str) -> crate::msg::LoadDoc {
-    crate::msg::LoadDoc { nav, url: "https://example.test/".into(), html: html.into(), internal: false, served_local: false, scripting: true, dark: false, load_images: true, show_now: true }
+    crate::msg::LoadDoc { nav, url: "https://example.test/".into(), html: html.into(), internal: false, served_local: false, scripting: true, dark: false, load_images: true, show_now: true, referrer_policy: None }
 }
 
 const SEE_SIZE: &str = "<body><script>document.title = innerWidth + 'x' + innerHeight + ' ' + document.documentElement.clientWidth + ' ' + matchMedia('(max-width: 600px)').matches;</script>";

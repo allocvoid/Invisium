@@ -291,7 +291,7 @@ impl PageHost {
                         Ok(resp) => {
                             let html = loader::document_html(&resp);
                             // what the network stack said about this very response, nothing else
-                            p.frame_loaded(node, resp.url.as_str(), &html, resp.served_local);
+                            p.frame_loaded_as(node, resp.url.as_str(), &html, resp.served_local, loader::document_referrer_policy(&resp));
                         }
                         Err(e) => {
                             blocked = loader::is_blocked(&e);

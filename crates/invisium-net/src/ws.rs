@@ -143,8 +143,9 @@ pub(crate) async fn handshake(inner: &Inner, req: &WsRequest) -> Result<Establis
         return Err(fail("invalid subprotocol list"));
     }
     let top = &req.top_level;
-    let guard_local = privnet::guards_for(Some(top), req.top_local, req.initiator.as_ref(), req.initiator_local);
-    privnet::check_host(guard_local, url.host())?;
+    let proxied = cfg.proxy != crate::ProxyConfig::Direct;
+    let guard_local = privnet::guards_for(Some(top), req.top_local, req.initiator.as_ref(), req.initiator_local, proxied);
+    privnet::check_host_via(guard_local, url.host(), proxied)?;
     // Scheme rules (HTTPS-only upgrades ws, mixed content), tracker list, third-party policy.
     let upgraded = policy::check(&cfg, &mut url, Some(top), ResourceKind::Xhr)?;
     // (a document of no origin is third party to every site, as for requests)

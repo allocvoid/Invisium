@@ -352,7 +352,11 @@ impl Browser {
         match id {
             OPEN_LINK | OPEN_IMAGE => {
                 if let Some(url) = if id == OPEN_LINK { i.link.as_deref() } else { i.image.as_deref() } {
-                    self.context_open(idx, &s.from, url);
+                    if i.in_frame {
+                        self.context_open_framed(idx, &s.from, url);
+                    } else {
+                        self.context_open(idx, &s.from, url);
+                    }
                 }
             }
             // (an internal action address is copied as its plain page: never the token)
@@ -368,6 +372,9 @@ impl Browser {
                     if crate::loader::is_object_address(url) {
                         // the page that owns the picture hands its bytes over (`save_image.rs`)
                         self.to_page(idx, ToPage::SaveImage { url: url.to_string() });
+                    } else if i.in_frame {
+                        // (a framed document the menu does not know: as one of no origin below another)
+                        self.download_from_page_by(idx, save_asker(&s), Some(("null", false, true)), url, "", None, "");
                     } else {
                         self.download_from_page(idx, save_asker(&s), url, "", None, "");
                     }
@@ -408,5 +415,13 @@ impl Browser {
         if is_web(url) || !crate::loader::page_may_open(from, url) {
             self.navigate_from_page(idx, from, url, None, true);
         }
+    }
+
+    /// `context_open` for a link or picture inside a frame. The menu does not know the framed
+    /// document: it asks as the least trusted one, of no origin below another (no referrer,
+    /// cross-site, not local), never as the tab's document at `from`.
+    pub(crate) fn context_open_framed(&mut self, idx: usize, from: &str, url: &str) {
+        let facts = crate::nav_by::AskFacts::untrusted(url);
+        self.page_navigation_as(idx, from, url, None, true, false, Some(&facts));
     }
 }

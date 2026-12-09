@@ -76,6 +76,9 @@ pub(crate) struct SameDocLog {
     pub(crate) page_nav: Option<PageNav>,
     /// That page navigation ends the one under way first (`Browser::may_restart`).
     pub(crate) restart: bool,
+    /// What a document said of the navigation it asks for next (`FromPage::AskFacts`): the
+    /// document, and its word.
+    pub(crate) ask_facts: Option<(u64, crate::nav_by::AskFacts)>,
 }
 
 /// What a page navigation does to the tab's history.
@@ -321,8 +324,10 @@ impl Browser {
         self.nav_begins(idx);
         let nav = self.tabs[idx].nav;
         let url = self.tabs[idx].history[to].clone();
+        // (as whoever asked for that entry: `nav_by.rs`)
+        let by = self.tabs[idx].history.by(to).cloned();
         self.tabs[idx].pos = to;
-        self.navigate(idx, &url, false, None);
+        self.navigate_by(idx, &url, false, None, by);
         self.unless_started(idx, nav);
     }
 
@@ -373,7 +378,7 @@ impl Browser {
     }
 
     /// Start a page navigation in tab `idx` the way `mode` says (none: an ordinary one).
-    pub(crate) fn page_nav_go(&mut self, idx: usize, url: &str, body: Option<crate::loader::FormBody>, by: Option<(&str, bool)>, mode: Option<PageNav>) {
+    pub(crate) fn page_nav_go(&mut self, idx: usize, url: &str, body: Option<crate::loader::FormBody>, by: Option<crate::nav_by::NavBy>, mode: Option<PageNav>) {
         if std::mem::take(&mut self.tabs[idx].same_doc.restart) {
             if crate::loader::is_object_address(url) {
                 return;

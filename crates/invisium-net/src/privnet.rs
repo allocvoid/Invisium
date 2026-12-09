@@ -134,6 +134,34 @@ pub(crate) fn classify(host: &str) -> Option<bool> {
     }
 }
 
+/// Behind a proxy (or Tor) no name is resolved here: the proxy resolves it, perhaps on the
+/// user's own network. There a name of the local network's own kinds counts as local too:
+/// `*.local` (multicast DNS) and a single label (no dot: the local network's search domains).
+/// IP literals are left to `classify`.
+pub(crate) fn proxied_name_is_local(host: &str) -> bool {
+    let h = host.strip_suffix('.').unwrap_or(host).to_ascii_lowercase();
+    if h.is_empty() || h.starts_with('[') || !matches!(loose_ipv4(&h), Loose::Name) {
+        return false;
+    }
+    h.ends_with(".local") || !h.contains('.')
+}
+
+/// `classify` for a request whose connections go through a proxy (`proxied`).
+pub(crate) fn classify_via(host: &str, proxied: bool) -> Option<bool> {
+    match classify(host) {
+        Some(false) if proxied && proxied_name_is_local(host) => Some(true),
+        c => c,
+    }
+}
+
+/// `check_host` for a request whose connections go through a proxy (`proxied`).
+pub(crate) fn check_host_via(guard: bool, host: &str, proxied: bool) -> Result<(), NetError> {
+    if guard && proxied && proxied_name_is_local(host) {
+        return Err(refused());
+    }
+    check_host(guard, host)
+}
+
 /// Whether a request's host is a local target. A host that cannot be understood counts as
 /// local: refused rather than guessed.
 pub(crate) fn host_is_local(host: &str) -> bool {
@@ -142,8 +170,10 @@ pub(crate) fn host_is_local(host: &str) -> bool {
 
 /// Whether requests made for this page must be kept away from local targets: every request
 /// that is not itself a top-level navigation, unless the page's own URL is certainly local.
-pub(crate) fn guards(top_level: Option<&Url>) -> bool {
-    top_level.is_some_and(|page| classify(page.host()) != Some(true))
+/// `proxied`: the connections go through a proxy, where a page on a local kind of name
+/// (`proxied_name_is_local`) is local too.
+pub(crate) fn guards(top_level: Option<&Url>, proxied: bool) -> bool {
+    top_level.is_some_and(|page| classify_via(page.host(), proxied) != Some(true))
 }
 
 /// `guards` for a request made by a document (`initiator`, a frame) inside a tab (`top_level`):
@@ -155,19 +185,20 @@ pub(crate) fn guards_for(
     top_local: bool,
     initiator: Option<&Url>,
     initiator_local: bool,
+    proxied: bool,
 ) -> bool {
-    let guarded = |page: &Url, local: bool| !local && guards(Some(page));
+    let guarded = |page: &Url, local: bool| !local && guards(Some(page), proxied);
     top_level.is_some_and(|top| guarded(top, top_local) || initiator.is_some_and(|i| guarded(i, initiator_local)))
 }
 
 /// `guards` for a top-level navigation that a document started (`by`, `local` as for
 /// `guards_for`): a public document may not send the tab to a local address. A document of no
 /// origin is local only by its flag.
-pub(crate) fn guards_navigation(by: Option<&NavInitiator>, local: bool) -> bool {
+pub(crate) fn guards_navigation(by: Option<&NavInitiator>, local: bool, proxied: bool) -> bool {
     match by {
         None => false,
         Some(_) if local => false,
-        Some(NavInitiator::Origin(page)) => guards(Some(page)),
+        Some(NavInitiator::Origin(page)) => guards(Some(page), proxied),
         Some(NavInitiator::Opaque) => true,
     }
 }
@@ -248,9 +279,9 @@ mod tests {
     fn guard_and_checks() {
         let u = |s: &str| Url::parse(s).unwrap();
         // Navigations (no top-level page) and local pages are not guarded; everything else is.
-        assert!(!guards(None));
+        assert!(!guards(None, false));
         for page in ["http://localhost:8080/", "http://127.0.0.1/", "https://[::1]/", "http://192.168.1.1/app", "http://dev.localhost/"] {
-            assert!(!guards(Some(&u(page))), "{page}");
+            assert!(!guards(Some(&u(page)), false), "{page}");
         }
         let public = [
             "https://example.com/", "http://8.8.8.8/", "http://localhost.example.com/", "file:///C:/page.html",
@@ -259,12 +290,24 @@ mod tests {
             "http://1.2.3.4.5/", "http://256.0.0.1/",
         ];
         for page in public {
-            assert!(guards(Some(&u(page))), "{page}");
+            assert!(guards(Some(&u(page)), false), "{page}");
         }
         let blocked = Err(NetError::Blocked(BlockReason::PrivateNetwork));
         assert_eq!(check_host(true, "192.168.1.1"), blocked);
         assert_eq!(check_host(true, "example.com"), Ok(()));
         assert_eq!(check_host(false, "192.168.1.1"), Ok(()));
+        // behind a proxy, the local network's own kinds of names too
+        for name in ["intranet", "router.local", "Router.LOCAL.", "a.b.local", "localhost"] {
+            assert!(proxied_name_is_local(name), "{name}");
+            assert_eq!(check_host_via(true, name, true), blocked.clone(), "{name}");
+            assert_eq!(check_host_via(true, name, false), if name == "localhost" { blocked.clone() } else { Ok(()) }, "{name}");
+            assert_eq!(classify_via(name, true), Some(true), "{name}");
+        }
+        for name in ["example.com", "local.example", "example.localx", "127.0.0.1", "1", "0x7f.1", "[::1]", "999.1", ""] {
+            assert!(!proxied_name_is_local(name), "{name}");
+        }
+        assert_eq!(classify_via("example.com", true), Some(false));
+        assert_eq!(classify_via("10.0.0.1", true), Some(true));
         // Resolved addresses: a public page and a name that resolves to a local address.
         let sock = |s: &str| s.parse::<SocketAddr>().unwrap();
         let (public, local, local6) = (sock("93.184.216.34:80"), sock("127.0.0.1:80"), sock("[fd00::1]:80"));

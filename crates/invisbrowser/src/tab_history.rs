@@ -1,8 +1,10 @@
 //! A tab's session history: the addresses Back and Forward go through, each with what
 //! `app_history.rs` knows of it (the document that made it by a same-document navigation, and
 //! whether a page added it without the user). The marks live in the entry itself, so they are
-//! cut and pushed with it and can never point at another entry.
+//! cut and pushed with it and can never point at another entry. So does who asked for the
+//! navigation that made it (`nav_by.rs`): every replay of the entry is sent as that document's.
 
+use crate::nav_by::NavBy;
 use std::ops::Index;
 
 /// Which document made an entry without a load, and whether the user asked for it.
@@ -22,6 +24,9 @@ pub(crate) struct Entry {
     /// Its document sent the tab on to another without the user (`app_history.rs`): Back /
     /// Forward pass over it.
     pub left: bool,
+    /// The document that asked for the navigation that made it (`None`: the user). A
+    /// same-document entry has its document's.
+    pub by: Option<NavBy>,
 }
 
 /// Most entries a tab keeps: past that the oldest go.
@@ -59,14 +64,26 @@ impl TabHistory {
         self.entries.truncate(n);
     }
 
-    /// A new entry made by a load: no marks.
-    pub fn push(&mut self, url: String) {
-        self.entries.push(Entry { url, mark: None, left: false });
+    /// A new entry made by a load (no marks) that `by` asked for.
+    pub(crate) fn push_by(&mut self, url: String, by: Option<NavBy>) {
+        self.entries.push(Entry { url, mark: None, left: false, by });
+    }
+
+    /// Who asked for the navigation that made entry `i`.
+    pub(crate) fn by(&self, i: usize) -> Option<&NavBy> {
+        self.entries.get(i).and_then(|e| e.by.as_ref())
+    }
+
+    /// Entry `i` was made again by a navigation `by` asked for (it replaced the entry's document).
+    pub(crate) fn set_by(&mut self, i: usize, by: Option<NavBy>) {
+        if let Some(e) = self.entries.get_mut(i) {
+            e.by = by;
+        }
     }
 
     #[cfg(test)]
     pub fn insert(&mut self, i: usize, url: String) {
-        self.entries.insert(i, Entry { url, mark: None, left: false });
+        self.entries.insert(i, Entry { url, mark: None, left: false, by: None });
     }
 
     #[cfg(test)]
@@ -84,8 +101,11 @@ impl TabHistory {
         }
     }
 
+    /// A same-document entry after the last one (its document's): who asked for that
+    /// document is who asked for this one.
     pub(crate) fn push_marked(&mut self, url: String, mark: DocMark) {
-        self.entries.push(Entry { url, mark: Some(mark), left: false });
+        let by = self.entries.last().and_then(|e| e.by.clone());
+        self.entries.push(Entry { url, mark: Some(mark), left: false, by });
     }
 
     pub(crate) fn set_left(&mut self, i: usize, left: bool) {
@@ -142,6 +162,6 @@ impl Index<usize> for TabHistory {
 
 impl From<Vec<String>> for TabHistory {
     fn from(v: Vec<String>) -> TabHistory {
-        TabHistory { entries: v.into_iter().map(|url| Entry { url, mark: None, left: false }).collect() }
+        TabHistory { entries: v.into_iter().map(|url| Entry { url, mark: None, left: false, by: None }).collect() }
     }
 }

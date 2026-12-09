@@ -7,6 +7,7 @@
 use crate::app::Browser;
 use crate::loader::{DownloadUpdate, NetEvent};
 use crate::msg::{Ask, FromPage, Pointer, ToPage};
+use crate::nav_by::NavBy;
 use crate::pagefix_tests::{browser, shown_now};
 use crate::tab_history::{Entry, MAX_ENTRIES};
 use invisium::page::{PointerButton, SameDocNav};
@@ -313,6 +314,8 @@ fn a_document_shown_late_after_many_newer_ones_has_its_own_address() {
     let t = &b.tabs[idx];
     assert!(!t.pending.under_way());
     assert_eq!((t.nav, t.url.as_str(), t.history[t.pos].as_str()), (first, "https://a.test/n0", "https://a.test/n0"));
+    // who asked for it is not known any more: never taken to be the user
+    assert_eq!(t.history.by(t.pos), Some(&NavBy::unknown()));
 }
 
 #[test]
@@ -442,6 +445,14 @@ fn check(b: &Browser, idx: usize, fake: &Fake, at: &dyn Fn() -> String) {
     if let Some(m) = t.history.mark(t.pos) {
         assert_eq!(m.nav, fake.showing.0, "{}", at());
     }
+    // I6 (also): the entries of one document have one asker (`nav_by.rs`)
+    for w in t.history.entries().windows(2) {
+        if let (Some(a), Some(c)) = (w[0].mark, w[1].mark) {
+            if a.nav == c.nav {
+                assert_eq!(w[0].by, w[1].by, "{}", at());
+            }
+        }
+    }
     // I4: Back never lands on an entry Back passes over, and it is not off while an earlier
     // entry of another document that it does not pass over exists
     let target = b.back_target(idx);
@@ -467,6 +478,8 @@ struct Seen {
     path_changes: u32,
     cross_origin_refused: u32,
     at_cap: u32,
+    /// The user's Back / Forward / Reload sent again an entry a page asked for.
+    page_replays: u32,
 }
 
 fn model_run(seed: u64, steps: usize) -> Seen {
@@ -491,6 +504,8 @@ fn model_run(seed: u64, steps: usize) -> Seen {
     let (mut last_start, mut max_nav) = (0usize, b.tabs[idx].nav);
     // Stop with the document at the host: that document, until the host drops it
     let mut stopped: Option<u64> = None;
+    // the latest navigation that went to the network, and who its entry must name
+    let mut expect_by: Option<(u64, Option<NavBy>)> = None;
     let mut k = 0u64;
     for step in 0..steps {
         k += 1;
@@ -505,6 +520,10 @@ fn model_run(seed: u64, steps: usize) -> Seen {
         let mut committed = false;
         // a page call: its document
         let mut call: Option<u64> = None;
+        // a page navigation: who asked, as its entry must name it
+        let mut asker: Option<NavBy> = None;
+        // a document of the tab's navigation was put in its entry
+        let mut installed: Option<u64> = None;
         let op = rng.below(22);
         let origin = ORIGINS[rng.below(2) as usize];
         let what: String;
@@ -551,6 +570,7 @@ fn model_run(seed: u64, steps: usize) -> Seen {
                     b.from_page(idx, FromPage::Dropped { nav: m });
                 }
                 b.install(idx, nav, url.clone(), "<body>".into(), false, false);
+                installed = Some(nav);
                 fake.at_install.push((nav, state(&b, idx)));
                 fake.incoming = Some((nav, url));
                 fake.cancelled = false;
@@ -568,6 +588,7 @@ fn model_run(seed: u64, steps: usize) -> Seen {
                     b.from_page(idx, FromPage::Dropped { nav: m });
                 }
                 b.install(idx, nav, url.clone(), "<body>error".into(), true, false);
+                installed = Some(nav);
                 // (an internal page is shown at once)
                 b.from_page(idx, FromPage::Shown { title: "error".into(), url: url.clone() });
                 b.from_page(idx, FromPage::Committed { nav });
@@ -679,6 +700,16 @@ fn model_run(seed: u64, steps: usize) -> Seen {
                             if let Some(explicit) = replace {
                                 b.from_page(idx, FromPage::NavReplace { nav, explicit });
                             }
+                            // its page says what it chose with it, or (a page that says nothing)
+                            // it is asked the least trusting way
+                            let local = b.tabs[idx].docs.iter().rev().find(|d| d.1 == home).is_some_and(|d| d.2);
+                            asker = Some(if rng.below(2) == 0 {
+                                let facts = crate::nav_by::AskFacts { url: url.clone(), choice: Default::default(), opener: None };
+                                b.from_page(idx, FromPage::AskFacts { nav, facts: Box::new(facts) });
+                                NavBy { from: home.clone(), local, foreign: false, policy: None }
+                            } else {
+                                NavBy::unknown()
+                            });
                             b.from_page(idx, FromPage::Action { nav, ask: Ask::Navigate { url, new_tab: false }, user });
                         }
                     }
@@ -688,6 +719,37 @@ fn model_run(seed: u64, steps: usize) -> Seen {
         }
         // (what the step itself did, before the host's turn)
         let post_op = state(&b, idx);
+        // I6: an entry keeps who asked for it. The user's Back / Forward / Reload never change
+        // that of any entry (they send it again as that document asked); a page navigation that
+        // started is its document's, a typed one the user's
+        let started = b.tabs[idx].nav > pre.3;
+        let bys = |s: &State| s.0.iter().map(|e| e.by.clone()).collect::<Vec<_>>();
+        if matches!(op, 0 | 1 | 4) {
+            assert_eq!(bys(&post_op), bys(&pre), "seed {seed} step {step} ({what}): a replay changed who asked");
+        }
+        if started && b.tabs[idx].doc_pending {
+            // who the entry its document is put in will name
+            let want = match (&asker, op) {
+                (Some(h), _) => Some(Some(h.clone())),
+                (None, 2 | 3) => Some(None),
+                (None, 0 | 1 | 4) => Some(pre.0.get(post_op.1).and_then(|e| e.by.clone())),
+                _ => None,
+            };
+            if want.as_ref().is_some_and(Option::is_some) && matches!(op, 0 | 1 | 4) {
+                seen.page_replays += 1;
+            }
+            // (an entry it added names it at once)
+            if let (Some(w), true) = (&want, b.tabs[idx].nav_pushed) {
+                assert_eq!(post_op.0[post_op.1].by, *w, "seed {seed} step {step} ({what}): the new entry names another asker");
+            }
+            expect_by = want.map(|w| (b.tabs[idx].nav, w));
+        }
+        if let (Some((n, want)), Some(n2)) = (&expect_by, installed) {
+            if *n == n2 {
+                let pos = b.tabs[idx].pos;
+                assert_eq!(b.tabs[idx].history.by(pos), want.as_ref(), "seed {seed} step {step} ({what}): the entry names another asker");
+            }
+        }
         // the host's turn (not always at once): it drops what it heard it should not show
         // (a newer navigation, Stop), and says which document it shows
         if rng.below(2) == 0 {
@@ -809,8 +871,9 @@ fn random_sequences_keep_the_history_invariants() {
         all.path_changes += s.path_changes;
         all.cross_origin_refused += s.cross_origin_refused;
         all.at_cap += s.at_cap;
+        all.page_replays += s.page_replays;
     }
     eprintln!("{all:?}");
     let a = &all;
-    assert!(a.hand_backs > 100 && a.commits > 100 && a.restarts > 10 && a.refused > 10 && a.early_shown > 0 && a.stop_gap_calls > 0 && a.path_changes > 10 && a.cross_origin_refused > 10 && a.at_cap > 100, "{all:?}");
+    assert!(a.hand_backs > 100 && a.commits > 100 && a.restarts > 10 && a.refused > 10 && a.early_shown > 0 && a.stop_gap_calls > 0 && a.path_changes > 10 && a.cross_origin_refused > 10 && a.at_cap > 100 && a.page_replays > 10, "{all:?}");
 }

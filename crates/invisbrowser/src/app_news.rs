@@ -205,6 +205,7 @@ impl Browser {
             }
             FromPage::Action { nav, ask, user } => {
                 let replace = self.tabs[idx].same_doc.take_replace(nav);
+                let facts = self.tabs[idx].same_doc.ask_facts.take().filter(|f| f.0 == nav).map(|f| f.1);
                 if self.stopped_doc(idx, nav) {
                     return;
                 }
@@ -219,11 +220,17 @@ impl Browser {
                     Ask::Notice(text) => Ask::Notice(crate::app::cut(text, crate::app::MAX_NOTICE)),
                     other => other,
                 };
+                // a framed document's new tab that is not the user's would navigate this tab:
+                // frames never do (`nav_by.rs`)
+                if matches!(&ask, Ask::Navigate { url, new_tab: true } if !user && facts.as_ref().is_some_and(|f| f.url == *url && f.opener.is_some())) {
+                    self.say("Blocked: a frame tried to navigate the tab");
+                    return;
+                }
                 // what it does to the tab's history (`app_history.rs`)
                 if !self.page_nav_ask(idx, nav, &ask, user, replace) {
                     return;
                 }
-                self.page_asked(idx, ask, &from, user);
+                self.page_asked(idx, ask, &from, user, facts.as_ref());
                 self.tabs[idx].same_doc.page_nav = None;
                 self.tabs[idx].same_doc.restart = false;
             }
@@ -324,21 +331,33 @@ impl Browser {
             FromPage::Committed { nav } => self.nav_committed(idx, nav),
             FromPage::Dropped { nav } => self.nav_dropped(idx, nav),
             FromPage::Dropdown { nav, ask } => self.dropdown_ask(idx, nav, *ask),
+            FromPage::AskFacts { nav, facts } => self.tabs[idx].same_doc.ask_facts = Some((nav, *facts)),
         }
     }
 
     /// Follow what a page asked for: a navigation, a form submission, a download, a notice, a
     /// file dialog. `user`: it came straight from input (only then may a link open a new tab
     /// or a file dialog be shown).
-    fn page_asked(&mut self, idx: usize, ask: Ask, from: &str, user: bool) {
+    /// `facts`: what the page said of a navigation it asks for (`nav_by.rs`).
+    fn page_asked(&mut self, idx: usize, ask: Ask, from: &str, user: bool, facts: Option<&crate::nav_by::AskFacts>) {
+        // a web document's navigation its page said nothing of is asked as the least trusted
+        // document (`AskFacts::untrusted`), never as the tab's
+        let untrusted;
+        let facts = match &ask {
+            Ask::Navigate { url, .. } | Ask::Submit { url, .. } if !facts.is_some_and(|f| f.url == *url) && !loader::is_internal(from) => {
+                untrusted = crate::nav_by::AskFacts::untrusted(url);
+                Some(&untrusted)
+            }
+            _ => facts,
+        };
         match ask {
             Ask::Navigate { url, new_tab } => {
-                self.navigate_from_page(idx, from, &url, None, new_tab && user);
+                self.page_navigation_as(idx, from, &url, None, new_tab && user, false, facts);
             }
             Ask::Submit { url, body, content_type } => {
-                self.page_navigation(idx, from, &url, body.map(|b| (b, content_type)), false, true);
+                self.page_navigation_as(idx, from, &url, body.map(|b| (b, content_type)), false, true, facts);
             }
-            Ask::Download { url, name, mime, body, by, by_local } => self.download_from_page_by(idx, from, Some((&by, by_local)), &url, &name, body, &mime),
+            Ask::Download { url, name, mime, body, by, by_local, foreign } => self.download_from_page_by(idx, from, Some((&by, by_local, foreign)), &url, &name, body, &mime),
             Ask::Notice(text) => {
                 self.notice = Some((text, Some(Instant::now() + NOTICE_STAYS)));
                 self.changed = true;
@@ -365,11 +384,12 @@ impl Browser {
         self.download_from_page_by(idx, from, None, url, name, body, mime);
     }
 
-    /// `download_from_page` asked for by the document of origin `by` (and address space) in the
-    /// tab; `None`: by the page at `from` itself (the browser's menu on a link or picture of it;
-    /// one in a frame, whose origin the menu does not know, as a document of no origin).
+    /// `download_from_page` asked for by the document of origin `by` (its address space, and
+    /// whether a document above it is foreign) in the tab whose document is the one at `from`;
+    /// `None`: by the page at `from` itself (the browser's menu on a link or picture of it; one
+    /// in a frame, whose origin the menu does not know, as a document of no origin).
     #[allow(clippy::too_many_arguments)]
-    pub fn download_from_page_by(&mut self, idx: usize, from: &str, by: Option<(&str, bool)>, url: &str, name: &str, body: Option<(u64, u64)>, mime: &str) {
+    pub fn download_from_page_by(&mut self, idx: usize, from: &str, by: Option<(&str, bool, bool)>, url: &str, name: &str, body: Option<(u64, u64)>, mime: &str) {
         let tab = self.tabs.get(idx).map_or(0, |t| t.id);
         let refuse = |b: &mut Browser, text: &str| {
             b.say(text);
@@ -419,13 +439,16 @@ impl Browser {
         // without a usable suggestion the network stack's name for the response is used
         let id = match Url::parse(url) {
             Ok(u) => {
-                // who asks: as for every other request of the page (the tab's document is the top)
-                // (the committed document, not `url`: that is a pending target, or the address
-                // a navigation that became a download was shown at)
-                let (tab_doc, tab_local) = self.tabs.get(idx).and_then(|t| t.docs.back()).map_or((String::new(), false), |d| (d.1.clone(), d.2));
+                // who asks: as for every other request of the page (the tab's document is the top):
+                // the document that asked (`from`, as the tab was given it; the menu on a frame
+                // names none: the shown one), not the tab's latest (a pending target, or one
+                // that came after)
+                let doc = self.tabs.get(idx).and_then(|t| t.docs.iter().rev().find(|d| d.1 == from).or_else(|| t.docs.iter().rev().find(|d| d.0 == t.state.nav)));
+                let (tab_doc, tab_local) = doc.map_or((String::new(), false), |d| (d.1.clone(), d.2));
+                let doc = doc.map(|d| (tab, d.0));
                 let from_origin = Url::parse(from).ok().filter(|f| f.is_http()).map_or_else(|| "null".to_string(), |f| f.origin());
-                let (by, by_local) = by.map_or((from_origin.as_str(), from == tab_doc && tab_local), |(o, l)| (o, l));
-                let asker = loader::download_asker(&tab_doc, tab_local, by, by_local);
+                let (by, by_local, foreign) = by.unwrap_or((from_origin.as_str(), from == tab_doc && tab_local, false));
+                let asker = loader::download_asker(doc, &tab_doc, tab_local, by, by_local, foreign);
                 if asker.is_none() && !loader::is_internal(&tab_doc) {
                     refuse(self, "Download refused");
                     return;

@@ -116,3 +116,54 @@ fn a_navigation_a_page_started_says_so_and_the_users_own_does_not() {
     assert_eq!(head(nav(&to, Some(NavInitiator::Opaque), true, false)), [s("document"), s("navigate"), s("cross-site")]);
     assert_eq!(head(nav(&to, None, false, false)), [None, None, None]);
 }
+
+#[test]
+fn behind_a_proxy_a_local_kind_of_name_counts_as_local() {
+    let srv = serve(|h| {
+        let port = hdr(h, "Host").and_then(|v| v.rsplit(':').next()).unwrap_or("").to_string();
+        match path_of(h) {
+            "/to-mdns" => reply("302 Found", &[("Location", &format!("http://router.local:{port}/end"))], ""),
+            "/to-label" => reply("302 Found", &[("Location", &format!("http://intranet:{port}/end"))], ""),
+            _ => reply("200 OK", &[], "doc"),
+        }
+    });
+    let (port, _log) = crate::tests_m2::fake_connect_proxy(None);
+    let svc = service(NetConfig { proxy: ProxyConfig::Http { host: "127.0.0.1".into(), port, auth: None }, ..local_cfg() });
+    let refused = |to: &str, by_user: bool| Some(NetError::LocalNetwork { to: Url::parse(to).unwrap().to_string(), by_user });
+    // a public page sends the tab to neither kind of name
+    let public = by("http://site-a.test/page");
+    for name in ["router.local", "PRINTER.local.", "intranet"] {
+        let to = srv.url(name, "/x");
+        assert_eq!(fetch(&svc, nav(&to, public.clone(), false, false)).err(), refused(&to, false), "{name}");
+    }
+    assert!(srv.heads().is_empty(), "nothing reached them");
+    // a public server's redirect to one is refused, the user's own navigation too
+    for path in ["/to-mdns", "/to-label"] {
+        let end = if path == "/to-mdns" { srv.url("router.local", "/end") } else { srv.url("intranet", "/end") };
+        assert_eq!(fetch(&svc, nav(&srv.url("site-a.test", path), None, false, false)).err(), refused(&end, true), "{path}");
+    }
+    // the user goes there, and such a server may send the user on to another of its kind
+    assert!(fetch(&svc, nav(&srv.url("intranet", "/to-mdns"), None, false, false)).is_ok());
+    assert!(fetch(&svc, nav(&srv.url("router.local", "/to-label"), None, false, false)).is_ok());
+    // a name with a dot that is not `.local` is a public one, as without a proxy
+    assert!(fetch(&svc, nav(&srv.url("site-b.test", "/x"), public.clone(), false, false)).is_ok());
+    // a page on such a name is a local page (though not served from a local address through the
+    // proxy): its own pictures, scripts' requests, links and forms, its reload
+    for name in ["intranet", "printer.local"] {
+        let page = srv.url(name, "/page");
+        let own = |path: &str| srv.url(name, path);
+        assert!(fetch(&svc, sub(&own("/pic.png"), &page, ResourceKind::Image)).is_ok(), "{name}");
+        assert!(fetch(&svc, crate::tests_cors::script(&own("/data"), &page, FetchMode::Cors, Credentials::SameOrigin)).is_ok(), "{name}");
+        assert!(fetch(&svc, nav(&own("/next"), by(&page), false, false)).is_ok(), "{name}");
+        assert!(fetch(&svc, nav(&own("/form"), by(&page), false, true)).is_ok(), "{name}");
+        assert!(fetch(&svc, nav(&page, by(&page), false, false)).is_ok(), "{name}");
+        // a public page still reaches none of it
+        assert_eq!(fetch(&svc, sub(&own("/pic.png"), "http://site-a.test/page", ResourceKind::Image)).err(), Some(NetError::Blocked(BlockReason::PrivateNetwork)), "{name}");
+    }
+    // without a proxy such a page is judged by its address alone, as before
+    let direct = service(local_cfg());
+    assert_eq!(
+        fetch(&direct, sub(&srv.url("127.0.0.1", "/pic.png"), &srv.url("intranet", "/page"), ResourceKind::Image)).err(),
+        Some(NetError::Blocked(BlockReason::PrivateNetwork))
+    );
+}

@@ -21,8 +21,23 @@ impl Browser {
     /// `navigate_from_page`; `form`: a form submission (never to a `data:` address, not even
     /// the document's own).
     pub(crate) fn page_navigation(&mut self, idx: usize, from: &str, url: &str, body: Option<loader::FormBody>, new_tab: bool, form: bool) -> Option<usize> {
+        self.page_navigation_as(idx, from, url, body, new_tab, form, None)
+    }
+
+    /// `page_navigation` with what the asking page said of it (`nav_by.rs`): its referrer
+    /// choice, and the framed document that asked for a new tab.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn page_navigation_as(&mut self, idx: usize, from: &str, url: &str, body: Option<loader::FormBody>, new_tab: bool, form: bool, facts: Option<&crate::nav_by::AskFacts>) -> Option<usize> {
         // what it does to the history, if the page asked for it (`app_history.rs`)
         let mode = self.tabs.get_mut(idx).and_then(|t| t.same_doc.page_nav.take());
+        // an error page's "Try again" replays the entry that failed (`nav_by.rs`)
+        if loader::is_internal(from) && self.retry_entry(idx, url) {
+            return Some(idx);
+        }
+        // a framed document asked: it is judged as itself
+        let opener = facts.filter(|f| f.url == url).and_then(|f| f.opener.as_ref());
+        let frame_from = opener.map(|o| if o.origin == "null" || o.address.is_empty() { "null".to_string() } else { o.address.clone() });
+        let from = frame_from.as_deref().unwrap_or(from);
         if !loader::page_may_open(from, url) {
             self.status = Some("Blocked: a web page tried to open an internal browser page".into());
             self.changed = true;
@@ -38,8 +53,10 @@ impl Browser {
         }
         // who asks: the asking document as the tab knows it (its address space too); the
         // browser's own pages navigate as the user
-        let local = self.tabs[idx].docs.iter().rev().find(|d| d.1 == from).is_some_and(|d| d.2);
-        let by = (!loader::is_internal(from)).then_some((from, local));
+        let t = &self.tabs[idx];
+        let asker = t.docs.iter().rev().find(|d| d.1 == from);
+        let (local, doc) = (asker.is_some_and(|d| d.2), asker.map(|d| (t.id, d.0)));
+        let by = (opener.is_some() || !loader::is_internal(from)).then(|| crate::nav_by::NavBy::asked(from, local, url, facts, doc));
         if new_tab {
             Some(self.new_tab_by(url, by))
         } else {
@@ -75,10 +92,8 @@ impl Browser {
     }
 
     pub fn reload(&mut self, idx: usize) {
-        let url = self.tabs[idx].url.clone();
-        if !url.is_empty() {
-            self.navigate(idx, &url, false, None);
-        }
+        // the entry again, as whoever asked for it (`nav_by.rs`)
+        self.replay(idx);
     }
 
     pub fn stop(&mut self, idx: usize) {
@@ -182,13 +197,10 @@ impl Browser {
                     Ok(resp) => {
                         let url = resp.url.as_str().to_string();
                         let html = loader::document_html(&resp);
-                        self.install(idx, nav, url, html, false, resp.served_local);
+                        let policy = loader::document_referrer_policy(&resp);
+                        self.install_doc(idx, nav, url.clone(), url, html, false, resp.served_local, policy);
                     }
-                    Err(e) => {
-                        let url = self.tabs[idx].url.clone();
-                        let html = loader::error_html(&e, &url);
-                        self.install(idx, nav, url, html, true, false);
-                    }
+                    Err(e) => self.doc_failed(idx, nav, e),
                 }
             }
             NetEvent::Download { tab, nav, id, update } => self.on_download(tab, nav, id, update),

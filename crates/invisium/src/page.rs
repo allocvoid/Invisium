@@ -214,8 +214,9 @@ pub enum PageAction {
     /// embedder fetches `url`, a `data:` or same-origin `http(s)` address, as a download.
     /// `by`: the origin of the document that asked (`null` if opaque), a frame's own when a
     /// frame asked, and `by_local`: what the network stack said about that document's address
-    /// space: the embedder fetches as that document.
-    Download { url: String, name: String, bytes: Option<LocalBody>, mime: String, by: String, by_local: bool },
+    /// space: the embedder fetches as that document. `above`: the serialized origins of the
+    /// documents above the asking one, nearest first (empty for the tab's own document).
+    Download { url: String, name: String, bytes: Option<LocalBody>, mime: String, by: String, by_local: bool, above: Vec<String> },
     /// Something the page asked for was refused; the embedder tells the user (status line).
     Notice(String),
 }

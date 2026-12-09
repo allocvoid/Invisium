@@ -437,6 +437,8 @@ impl PageHost {
         let scripting = d.scripting && !d.internal;
         let cfg = PageConfig { dark: d.dark, load_images: d.load_images, scripting };
         let mut page = Page::new(&d.url, &d.html, loader::url_join(), self.viewport, cfg);
+        // (its response's policy: a meta of its own replaces it)
+        page.set_header_referrer_policy(d.referrer_policy);
         // every page knows the font system: the fonts it loads are freed with it
         page.set_fonts(self.env.fonts.clone());
         page.set_stop_handle(self.stop.clone());
@@ -568,6 +570,17 @@ impl PageHost {
     }
 
     pub(crate) fn ask(&mut self, a: PageAction, nav: u64, user: bool) {
+        // what the asking document says of a navigation it asks for (`nav_by.rs`)
+        let asks = match &a {
+            PageAction::Navigate { url, new_tab } => Some((url.clone(), *new_tab)),
+            PageAction::Submit { url, .. } => Some((url.clone(), false)),
+            _ => None,
+        };
+        if let Some((url, new_tab)) = asks {
+            if let Some(facts) = self.ask_facts(nav, &url, new_tab) {
+                self.out.push(FromPage::AskFacts { nav, facts: Box::new(facts) });
+            }
+        }
         let ask = match a {
             PageAction::None => return,
             PageAction::Redraw => {
@@ -578,7 +591,7 @@ impl PageHost {
             PageAction::Submit { url, body, content_type } => Ask::Submit { url, body, content_type },
             PageAction::PickFiles { control, multiple, accept } => Ask::PickFiles { control, multiple, accept },
             PageAction::Notice(t) => Ask::Notice(t),
-            PageAction::Download { url, name, bytes, mime, by, by_local } => {
+            PageAction::Download { url, name, bytes, mime, by, by_local, above } => {
                 let body = match bytes {
                     Some(b) if self.bodies.len() < MAX_BODIES => {
                         let key = self.key();
@@ -592,10 +605,20 @@ impl PageHost {
                     }
                     None => None,
                 };
-                Ask::Download { url, name, mime, body, by, by_local }
+                let foreign = crate::doc_facts::foreign_above(&by, &above);
+                Ask::Download { url, name, mime, body, by, by_local, foreign }
             }
         };
         self.out.push(FromPage::Action { nav, ask, user });
+    }
+
+    /// What document `nav` says of the navigation to `url` it asks for: its link's or form's
+    /// referrer choice and, for a new tab, the framed document that asked if one did.
+    fn ask_facts(&mut self, nav: u64, url: &str, new_tab: bool) -> Option<crate::nav_by::AskFacts> {
+        let lp = self.page.iter_mut().chain(self.incoming.iter_mut().map(|(lp, _)| lp)).find(|lp| lp.nav == nav)?;
+        let opener = if new_tab { lp.page.take_frame_opener(url) } else { None };
+        let choice = lp.page.take_nav_referrer(url);
+        Some(crate::nav_by::AskFacts { url: url.to_string(), choice, opener })
     }
 
     /// Frame data for the window: a copy of what the page paints.

@@ -49,6 +49,15 @@ pub(crate) fn may_follow(from: &str, target: &str, form: bool) -> bool {
         && !(loader::is_data_address(target) && (form || target != from))
 }
 
+/// What the response of a document said of it, for its page.
+#[derive(Clone, Copy, Default)]
+pub(crate) struct Served {
+    /// `Response::served_local`.
+    pub local: bool,
+    /// Its `Referrer-Policy` header.
+    pub policy: Option<invisium::page::ReferrerPolicy>,
+}
+
 /// Fetch the document at `url` (following internal redirects) and turn it into markup; `url`
 /// is updated to where the document really came from. `Err` is the process exit code.
 #[allow(clippy::too_many_arguments)]
@@ -63,13 +72,13 @@ pub(crate) fn load_document(
     deadline: Instant,
     dump: bool,
     by: Option<(&str, bool)>,
-) -> Result<(String, bool), i32> {
+) -> Result<(String, Served), i32> {
     let mut hops = 0;
     let mut body = body;
     loop {
         if url.starts_with("invis:") {
             match internal::handle(url, settings, &Info::default()) {
-                Internal::Html(h) => return Ok((h, false)),
+                Internal::Html(h) => return Ok((h, Served::default())),
                 Internal::Redirect { url: u, .. } => {
                     *url = u;
                     hops += 1;
@@ -98,11 +107,11 @@ pub(crate) fn load_document(
                         if dump {
                             eprintln!("document: {} {} ({} bytes, {:?})", resp.status, resp.mime, resp.body.len(), resp.via);
                         }
-                        return Ok((loader::document_html(&resp), resp.served_local));
+                        return Ok((loader::document_html(&resp), Served { local: resp.served_local, policy: loader::document_referrer_policy(&resp) }));
                     }
                     Err(e) => {
                         eprintln!("navigation failed: {e:?}");
-                        return Ok((loader::error_html(&e, url), false));
+                        return Ok((loader::error_html(&e, url), Served::default()));
                     }
                 },
                 Ok(_) => continue, // a result for a page that has been left
@@ -168,12 +177,14 @@ pub fn run(args: &[String]) -> i32 {
     // ── the document ──
     let mut url = address;
     let mut nav: u64 = 1;
-    let (html, mut served_local) = match load_document(&net, &sink, &rx, &mut settings, &mut url, None, nav, deadline, dump, None) {
+    let (html, served) = match load_document(&net, &sink, &rx, &mut settings, &mut url, None, nav, deadline, dump, None) {
         Ok(h) => h,
         Err(code) => return code,
     };
+    let mut served_local = served.local;
 
     let mut page = Page::new(&url, &html, loader::url_join(), viewport, cfg.clone());
+    page.set_header_referrer_policy(served.policy);
     page.set_fonts(fonts.clone());
     if scripting {
         page.set_cookie_access(loader::cookie_access(net.clone(), &url));
@@ -243,16 +254,17 @@ pub fn run(args: &[String]) -> i32 {
                     url = target;
                     // (asked for by the page: sent as its navigation, see `loader::page_navigation`)
                     let by = Some((page.url.as_str(), served_local));
-                    let (html, local) = match load_document(&net, &sink, &rx, &mut settings, &mut url, body, nav, deadline, dump, by) {
+                    let (html, served) = match load_document(&net, &sink, &rx, &mut settings, &mut url, body, nav, deadline, dump, by) {
                         Ok(h) => h,
                         Err(code) => return code,
                     };
-                    served_local = local;
+                    served_local = served.local;
                     // (the old page's workers stop with their pool)
                     workers = new_pool(nav);
                     handles.clear();
                     counts.outstanding = 0;
                     page = Page::new(&url, &html, loader::url_join(), viewport, cfg.clone());
+                    page.set_header_referrer_policy(served.policy);
                     page.set_cookie_access(loader::cookie_access(net.clone(), &url));
                     page.set_fonts(fonts.clone());
                     page.set_script_stack(loader::SCRIPT_STACK);
@@ -754,7 +766,7 @@ impl Counts {
                 match result {
                     Ok(resp) => {
                         let html = loader::document_html(&resp);
-                        owner.frame_loaded(node, resp.url.as_str(), &html, resp.served_local);
+                        owner.frame_loaded_as(node, resp.url.as_str(), &html, resp.served_local, loader::document_referrer_policy(&resp));
                     }
                     Err(e) => {
                         self.failure_of("frame", &e, None);

@@ -89,18 +89,28 @@ pub struct RefChoice {
 /// The policy words of one document (kept in `XDoc`).
 #[derive(Default)]
 pub(crate) struct RefState {
-    /// From the document's own `<meta name="referrer">` (or the header put in as one).
+    /// From the document's own `<meta name="referrer">`: it replaces the header's.
     pub own: Option<ReferrerPolicy>,
     /// A blank or inline document's creator's.
     pub inherited: Option<ReferrerPolicy>,
     /// The last navigation a link or form of this document started: (its address, its choice).
     pub nav: Option<(String, RefChoice)>,
+    /// From the response's `Referrer-Policy` header, as the embedder handed it over with the
+    /// document (`Page::set_header_referrer_policy`, `Page::frame_loaded_as`).
+    pub header: Option<ReferrerPolicy>,
 }
 
 impl Page {
     /// This document's referrer policy (`None`: it has none, the default applies).
     pub fn referrer_policy(&self) -> Option<ReferrerPolicy> {
-        self.xdoc.referrer.own.or(self.xdoc.referrer.inherited)
+        self.xdoc.referrer.own.or(self.xdoc.referrer.header).or(self.xdoc.referrer.inherited)
+    }
+
+    /// The document's response named `policy` in its `Referrer-Policy` header (the embedder
+    /// parsed it: `ReferrerPolicy::header`). A `<meta name="referrer">` of the document, before
+    /// or after this, replaces it.
+    pub fn set_header_referrer_policy(&mut self, policy: Option<ReferrerPolicy>) {
+        self.xdoc.referrer.header = policy;
     }
 
     /// A `<meta>` came into the document, or its `name` or `content` changed: a valid

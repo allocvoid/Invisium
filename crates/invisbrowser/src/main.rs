@@ -39,9 +39,12 @@ mod local_time;
 mod downloads_view;
 mod msg;
 mod nav_referrer;
+mod nav_by;
 mod doc_facts;
 #[cfg(test)]
 mod nav_asker_tests;
+#[cfg(test)]
+mod nav_by_tests;
 mod pages;
 mod pagethread;
 #[cfg(test)]

@@ -92,7 +92,7 @@ pub(super) fn link_download(page: &mut Page, url: String, name: String, new_tab:
         }
         None => (None, String::new()),
     };
-    Ok(PageAction::Download { url, name, bytes, mime, by: page.origin(), by_local: page.served_local })
+    Ok(PageAction::Download { url, name, bytes, mime, by: page.origin(), by_local: page.served_local, above: page.xdoc.above.clone() })
 }
 
 /// An address as a console line shows it (a `data:` address can be huge).

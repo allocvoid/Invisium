@@ -328,6 +328,12 @@ impl Page {
         self.install_frame(node, url, html, served_local);
     }
 
+    /// `frame_loaded` with the response's `Referrer-Policy` header as the embedder parsed it
+    /// (the framed document's policy until a `<meta name="referrer">` of its own replaces it).
+    pub fn frame_loaded_as(&mut self, node: NodeId, url: &str, html: &str, served_local: bool, header: Option<super::ReferrerPolicy>) {
+        self.install_frame_as(node, url, html, served_local, header);
+    }
+
     /// A frame's document could not be loaded (or was refused): the frame stays empty.
     pub fn frame_failed(&mut self, node: NodeId) {
         if self.script.is_some() && self.doc.is_valid(node) {
@@ -337,6 +343,10 @@ impl Page {
     }
 
     pub(crate) fn install_frame(&mut self, node: NodeId, url: &str, html: &str, served_local: bool) {
+        self.install_frame_as(node, url, html, served_local, None);
+    }
+
+    fn install_frame_as(&mut self, node: NodeId, url: &str, html: &str, served_local: bool, header: Option<super::ReferrerPolicy>) {
         if !self.doc.is_valid(node) || self.doc.tag(node) != a::IFRAME {
             return;
         }
@@ -402,6 +412,7 @@ impl Page {
         child.xdoc.sandbox = sandbox;
         child.xdoc.data_charge = data_charge;
         child.xdoc.above = std::iter::once(self.origin()).chain(self.xdoc.above.iter().cloned()).collect();
+        child.xdoc.referrer.header = header;
         child.blob.parent = Some((self.blob.registry.clone(), self.blob_origin()));
         // the frame counts against this tab's budgets, not budgets of its own
         child.blob.join_tab(self.blob.share.clone());
@@ -569,7 +580,7 @@ impl Page {
             PageAction::Navigate { url, new_tab: false } | PageAction::Submit { url, .. } => Some(url.clone()),
             _ => None,
         };
-        let (flags, by, from, policy) = match self.frames.get_mut(&node) {
+        let (flags, by, from, policy, opener) = match self.frames.get_mut(&node) {
             Some(f) => {
                 let by = f.page.origin();
                 // (an opaque document sends no referrer: its address is not needed)
@@ -577,20 +588,20 @@ impl Page {
                 // the frame's document's referrer policy (or its link's or form's)
                 let policy = target.and_then(|t| f.page.take_nav_referrer(&t).policy);
                 // a new tab: the deepest document that asked for it is named
-                if let PageAction::Navigate { url, new_tab: true } = &action {
-                    let opener = f.page.take_frame_opener(url).unwrap_or_else(|| FrameOpener {
+                let opener = match &action {
+                    PageAction::Navigate { url, new_tab: true } => Some(f.page.take_frame_opener(url).unwrap_or_else(|| FrameOpener {
                         url: url.clone(),
                         origin: by.clone(),
                         address: addr.clone(),
                         local: f.page.served_local,
                         above: f.page.xdoc.above.clone(),
                         policy: f.page.take_nav_referrer(url).policy,
-                    });
-                    self.xdoc.opener = Some(opener);
-                }
-                (f.page.xdoc.sandbox, by, Some((addr, f.page.served_local)), policy)
+                    })),
+                    _ => None,
+                };
+                (f.page.xdoc.sandbox, by, Some((addr, f.page.served_local)), policy, opener)
             }
-            None => (None, "null".to_string(), None, None),
+            None => (None, "null".to_string(), None, None, None),
         };
         let allows = |bit| super::frame_msgs::sandbox_allows(flags, bit);
         match action {
@@ -605,6 +616,13 @@ impl Page {
                 PageAction::Redraw
             }
             PageAction::Navigate { new_tab: true, .. } if !allows(super::frame_msgs::SB_POPUPS) => PageAction::None,
+            // (named only once the new tab is asked for)
+            PageAction::Navigate { url, new_tab: true } => {
+                if opener.is_some() {
+                    self.xdoc.opener = opener;
+                }
+                PageAction::Navigate { url, new_tab: true }
+            }
             PageAction::Download { .. } if !allows(super::frame_msgs::SB_DOWNLOADS) => PageAction::None,
             // the embedder cannot address a control inside a frame yet
             PageAction::PickFiles { .. } => PageAction::None,

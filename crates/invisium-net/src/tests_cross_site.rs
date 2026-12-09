@@ -116,3 +116,24 @@ fn a_frame_below_a_document_of_another_site_is_third_party() {
         assert_eq!(cookie_of(&srv, "/below"), want);
     }
 }
+
+#[test]
+fn a_top_level_response_keeps_its_samesite_cookies_and_a_same_site_xhr_sends_them() {
+    let srv = serve(|h| match path_of(h) {
+        "/set" => reply("200 OK", &[("Set-Cookie", "strict=1; SameSite=Strict; Path=/"), ("Set-Cookie", "lax=1; SameSite=Lax; Path=/")], ""),
+        _ => reply("200 OK", &[("Access-Control-Allow-Origin", "*")], ""),
+    });
+    let svc = service(local_cfg());
+    let a = |path: &str| srv.url("site-a.test", path);
+    // a link of another site (in a document below one of a third site) opens it in a tab: the
+    // response is the tab's document, so it sets its SameSite cookies
+    let mut link = Request::get(Url::parse(&a("/set")).unwrap(), ResourceKind::Document);
+    link.navigated_by = Some(NavInitiator::Origin(Url::parse("http://site-b.test/page").unwrap()));
+    link.foreign_ancestor = true;
+    fetch(&svc, link).unwrap();
+    // the tab's document asks its own site by script: both are sent
+    let top = a("/top");
+    let _ = fetch(&svc, script(&a("/xhr"), &top, FetchMode::Cors, Credentials::SameOrigin));
+    let got = cookie_of(&srv, "/xhr").unwrap_or_default();
+    assert!(got.contains("strict=1") && got.contains("lax=1"), "{got:?}");
+}

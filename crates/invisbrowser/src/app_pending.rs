@@ -43,6 +43,9 @@ pub(crate) struct Pending {
     /// When the latest navigation under way started: only a click in the shown document
     /// after it may end it (`may_restart`).
     since: Option<std::time::Instant>,
+    /// The latest navigation, and who asked for it (`nav_by.rs`): its document makes the
+    /// entry it is put in that asker's (`Browser::install_doc`).
+    pub(crate) asked: Option<(u64, Option<crate::nav_by::NavBy>)>,
 }
 
 const MAX_INSTALLED: usize = 4;
@@ -164,9 +167,11 @@ impl Browser {
         let p = &mut t.pending;
         let Some(i) = p.installed.iter().position(|d| d.0 == nav) else {
             // (one not known any more, newer than the one the tab had shown: the tab shows
-            // its address over it, in the entry the tab was at)
+            // its address over it, in the entry the tab was at; who asked for it is not known
+            // any more either, and is not taken to be the user)
             if nav > t.state.nav && known {
                 let shown = t.shown_url.clone();
+                let by = Some(crate::nav_by::NavBy::unknown());
                 let s = match p.base.as_mut() {
                     Some(s) => s,
                     None => {
@@ -176,6 +181,7 @@ impl Browser {
                         if let Some(h) = t.history.get_mut(pos) {
                             *h = shown;
                         }
+                        t.history.set_by(pos, by);
                         t.history.fresh(pos);
                         self.visited(idx, nav);
                         self.changed = true;
@@ -189,6 +195,7 @@ impl Browser {
                 if let Some(h) = s.history.get_mut(s.pos) {
                     *h = shown;
                 }
+                s.history.set_by(s.pos, by);
                 s.history.fresh(s.pos);
                 self.visited(idx, nav);
             }

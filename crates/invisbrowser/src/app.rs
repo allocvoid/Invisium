@@ -296,7 +296,7 @@ impl Browser {
             page_downloads: Vec::new(),
             page_made: Vec::new(),
             waiting_bodies: Vec::new(),
-            next_tab: 1,
+            next_tab: crate::doc_facts::tab_ids(),
             next_nav: 1,
             started: Instant::now(),
             js_console: std::env::var_os("INVIS_JS_CONSOLE").is_some(),
@@ -364,7 +364,7 @@ impl Browser {
     }
 
     /// `new_tab` for page content (`by`: see `navigate_by`).
-    pub(crate) fn new_tab_by(&mut self, url: &str, by: Option<(&str, bool)>) -> usize {
+    pub(crate) fn new_tab_by(&mut self, url: &str, by: Option<crate::nav_by::NavBy>) -> usize {
         let id = self.next_tab;
         self.next_tab += 1;
         let pages = self.make_pages(id);
@@ -547,12 +547,11 @@ impl Browser {
         self.navigate_by(idx, input, push, body, None)
     }
 
-    /// `navigate` for page content: `by` is the document that asked (its address and whether
-    /// it was served from a local address; see `loader::page_navigation`). Every navigation
-    /// the user makes goes through `navigate` with nobody named. That includes Back / Forward /
-    /// Reload of an entry page content once created: the user chose it again, so it is sent as
-    /// theirs (SameSite=Strict cookies too), as browsers do.
-    pub(crate) fn navigate_by(&mut self, idx: usize, input: &str, push: bool, body: Option<loader::FormBody>, by: Option<(&str, bool)>) {
+    /// `navigate` for page content: `by` is the document that asked (`nav_by.rs`). Every
+    /// navigation the user makes goes through `navigate` with nobody named. The entry it makes
+    /// (or the one it replaces) keeps `by`: Back / Forward / Reload / waking the tab send that
+    /// entry again as the same document asked (`replay`), never as the user's.
+    pub(crate) fn navigate_by(&mut self, idx: usize, input: &str, push: bool, body: Option<loader::FormBody>, by: Option<crate::nav_by::NavBy>) {
         // the engine refuses these itself; this is the browser's own guard (a typed address,
         // a new tab, anything that got past it)
         if loader::is_object_address(input) {
@@ -612,11 +611,13 @@ impl Browser {
             if !replace {
                 tab.nav_pushed = true;
                 tab.history.truncate(tab.pos + if tab.history.is_empty() { 0 } else { 1 });
-                tab.history.push(url.clone());
+                tab.history.push_by(url.clone(), by.clone());
                 tab.pos = tab.history.len() - 1;
                 tab.history.cap(&mut tab.pos);
             }
         }
+        // (an entry it does not add is made again by it once its document is put there: `install`)
+        tab.pending.asked = Some((nav, by.clone()));
         tab.url = url.clone();
         if let Some(html) = internal_html {
             self.install(idx, nav, url, html, true, false);
@@ -629,7 +630,7 @@ impl Browser {
                     self.tabs[idx].doc_pending = true;
                     return;
                 }
-                let h = loader::fetch_document(&self.net, &self.sink, self.tabs[idx].id, nav, parsed, body, by, true);
+                let h = loader::fetch_document_by(&self.net, &self.sink, self.tabs[idx].id, nav, parsed, body, by.as_ref(), true);
                 let tab = &mut self.tabs[idx];
                 tab.doc_handle = Some(h);
                 tab.doc_pending = true;
@@ -644,10 +645,23 @@ impl Browser {
     /// Hand a document to the tab's host. The browser's own pages are shown at once and never
     /// run script.
     pub(crate) fn install(&mut self, idx: usize, nav: u64, url: String, html: String, internal: bool, served_local: bool) {
+        self.install_doc(idx, nav, url.clone(), url, html, internal, served_local, None);
+    }
+
+    /// `install`, with the history entry's address (`entry`) apart from the address the tab
+    /// shows and the document has (`url`: `nav_by.rs`), and the policy its response named
+    /// (`referrer_policy`).
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn install_doc(&mut self, idx: usize, nav: u64, entry: String, url: String, html: String, internal: bool, served_local: bool, referrer_policy: Option<invisium::page::ReferrerPolicy>) {
         let tab = &mut self.tabs[idx];
         tab.url = url.clone();
         if let Some(h) = tab.history.get_mut(tab.pos) {
-            *h = tab.url.clone();
+            *h = entry;
+        }
+        // the entry's address is this navigation's now, and so is who asked for it
+        if let Some((_, by)) = tab.pending.asked.take_if(|a| a.0 == nav) {
+            let pos = tab.pos;
+            tab.history.set_by(pos, by);
         }
         // a new document in the entry: no mark of the one before stays (`tab_history.rs`)
         tab.history.fresh(tab.pos);
@@ -658,6 +672,8 @@ impl Browser {
             tab.docs.remove(i);
         }
         tab.docs.push_back((nav, if internal { "invis://internal".to_string() } else { url.clone() }, served_local));
+        // what the loader knows of the documents this one replaces goes (`doc_facts.rs`)
+        crate::doc_facts::keep(tab.id, &[tab.state.nav, nav]);
         self.nav_installed(idx, nav);
         // (the history library hears of it when it is shown: `app_pending.rs`)
         let doc = LoadDoc {
@@ -670,6 +686,7 @@ impl Browser {
             dark: !self.settings.light_scheme_only,
             load_images: self.settings.load_images,
             show_now: internal,
+            referrer_policy,
         };
         let (w, h) = self.viewport;
         self.to_page(idx, ToPage::Viewport { w, h, raster_scale: self.raster_scale });
