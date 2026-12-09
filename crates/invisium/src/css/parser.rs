@@ -1,6 +1,7 @@
 //! Stylesheet parser: rules, at-rules, media queries, `@supports`, and native CSS nesting.
 
 use super::properties::{self, Declaration, PropId, UrlResolver};
+use super::limits::MAX_NESTING_DEPTH;
 use super::selector::{parse_selector_list, Selector};
 use super::tokenizer::{split_commas, tokenize, Cur, Tok};
 use super::values::{parse_len, LenCtx};
@@ -519,6 +520,8 @@ struct Parser<'a> {
     spans: &'a [(u32, u32)],
     src: &'a str,
     resolve: UrlResolver<'a>,
+    /// Style rules and block at-rules open around the current position.
+    depth: u32,
 }
 
 impl<'a> Parser<'a> {
@@ -577,9 +580,11 @@ impl<'a> Parser<'a> {
                         continue;
                     }
                     let close = self.block_end(pos, end);
-                    let selectors = parse_selector_list(&self.toks[i..pos], parent);
-                    if !selectors.is_empty() {
-                        self.style_block(selectors, pos + 1, close, out);
+                    if self.depth < MAX_NESTING_DEPTH {
+                        let selectors = parse_selector_list(&self.toks[i..pos], parent);
+                        if !selectors.is_empty() {
+                            self.style_block(selectors, pos + 1, close, out);
+                        }
                     }
                     i = close + 1;
                 }
@@ -589,6 +594,15 @@ impl<'a> Parser<'a> {
 
     /// Parse the inside of a style rule: declarations plus nested rules.
     fn style_block(&mut self, selectors: Vec<Selector>, start: usize, end: usize, out: &mut Vec<Rule>) {
+        if self.depth >= MAX_NESTING_DEPTH {
+            return;
+        }
+        self.depth += 1;
+        self.style_block_inner(selectors, start, end, out);
+        self.depth -= 1;
+    }
+
+    fn style_block_inner(&mut self, selectors: Vec<Selector>, start: usize, end: usize, out: &mut Vec<Rule>) {
         let mut decls: Vec<Declaration> = Vec::new();
         let mut nested: Vec<Rule> = Vec::new();
         let mut i = start;
@@ -609,9 +623,11 @@ impl<'a> Parser<'a> {
             if is_block && !is_custom {
                 // nested style rule
                 let close = self.block_end(pos, end);
-                let sels = parse_selector_list(&self.toks[i..pos], Some(&selectors));
-                if !sels.is_empty() {
-                    self.style_block(sels, pos + 1, close, &mut nested);
+                if self.depth < MAX_NESTING_DEPTH {
+                    let sels = parse_selector_list(&self.toks[i..pos], Some(&selectors));
+                    if !sels.is_empty() {
+                        self.style_block(sels, pos + 1, close, &mut nested);
+                    }
                 }
                 i = close + 1;
             } else {
@@ -799,10 +815,15 @@ impl<'a> Parser<'a> {
 
     /// Body of a conditional group rule. Inside a style rule it may hold bare declarations.
     fn conditional_body(&mut self, start: usize, end: usize, parent: Option<&[Selector]>, out: &mut Vec<Rule>) {
+        if self.depth >= MAX_NESTING_DEPTH {
+            return;
+        }
+        self.depth += 1;
         match parent {
             Some(p) => self.style_block(p.to_vec(), start, end, out),
             None => self.rules(start, end, None, out),
         }
+        self.depth -= 1;
     }
 
     fn font_face(&mut self, start: usize, end: usize) -> Option<FontFaceRule> {
@@ -899,7 +920,7 @@ impl<'a> Parser<'a> {
 
 pub fn parse_stylesheet(src: &str, origin: Origin, resolve: UrlResolver) -> Stylesheet {
     let tokens = tokenize(src);
-    let mut p = Parser { toks: &tokens.toks, spans: &tokens.spans, src, resolve };
+    let mut p = Parser { toks: &tokens.toks, spans: &tokens.spans, src, resolve, depth: 0 };
     let mut rules = Vec::new();
     p.rules(0, tokens.toks.len(), None, &mut rules);
     rules.shrink_to_fit();

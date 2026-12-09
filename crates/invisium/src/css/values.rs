@@ -497,6 +497,8 @@ fn parse_calc_product(c: &mut Cur) -> Option<Calc> {
 }
 
 pub fn parse_calc_sum(c: &mut Cur) -> Option<Calc> {
+    // every nested calc()/min()/parenthesis passes through here: too deep = invalid value
+    let _depth = super::limits::CalcDepth::enter()?;
     let mut left = parse_calc_product(c)?;
     loop {
         c.skip_ws();

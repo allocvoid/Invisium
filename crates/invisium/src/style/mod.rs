@@ -24,6 +24,8 @@ mod incremental_tests2;
 mod incremental_tests3;
 #[cfg(test)]
 mod incremental_tests4;
+#[cfg(test)]
+mod bomb_tests;
 
 pub use computed::*;
 pub use restyle::{check_enabled, full_pass_reasons, pass_stats, unfollowable_selector};
@@ -697,7 +699,19 @@ fn starts_with_ci(hay: &[u8], needle: &[u8]) -> bool {
 
 /// Replace `var()` / `env()` references. Returns `None` if a reference has no value and no fallback.
 pub fn substitute_vars(text: &str, vars: &VarScope, depth: u32) -> Option<String> {
-    if depth > 24 {
+    let mut steps = 0u32;
+    let out = substitute_vars_budgeted(text, vars, depth, &mut steps)?;
+    (out.len() <= MAX_VAR_VALUE_LEN).then_some(out)
+}
+
+/// Longest value a `var()` substitution may produce (and so the longest resolved custom property
+/// an element can store and pass on). Longer: invalid at computed-value time.
+pub const MAX_VAR_VALUE_LEN: usize = 1 << 20;
+/// Most `var()` / `env()` references one substitution may expand, nested ones included.
+pub const MAX_VAR_SUBSTITUTIONS: u32 = 10_000;
+
+fn substitute_vars_budgeted(text: &str, vars: &VarScope, depth: u32, steps: &mut u32) -> Option<String> {
+    if depth > 24 || text.len() > MAX_VAR_VALUE_LEN {
         return None;
     }
     let b = text.as_bytes();
@@ -741,17 +755,21 @@ pub fn substitute_vars(text: &str, vars: &VarScope, depth: u32) -> Option<String
             let name = text[args_start..name_end].trim();
             let fallback = comma.map(|c| &text[c + 1..j]);
             out.push_str(&text[last..i]);
+            *steps += 1;
+            if *steps > MAX_VAR_SUBSTITUTIONS {
+                return None;
+            }
             let val: Option<Rc<str>> = if is_var { vars.get(Atom::new(name)) } else { None };
             match val {
                 Some(v) => {
                     if v.contains("var(") {
-                        out.push_str(&substitute_vars(&v, vars, depth + 1)?);
+                        out.push_str(&substitute_vars_budgeted(&v, vars, depth + 1, steps)?);
                     } else {
                         out.push_str(&v);
                     }
                 }
                 None => match fallback {
-                    Some(f) => out.push_str(&substitute_vars(f, vars, depth + 1)?),
+                    Some(f) => out.push_str(&substitute_vars_budgeted(f, vars, depth + 1, steps)?),
                     None => {
                         if is_env {
                             out.push_str("0px");
@@ -760,6 +778,9 @@ pub fn substitute_vars(text: &str, vars: &VarScope, depth: u32) -> Option<String
                         }
                     }
                 },
+            }
+            if out.len() > MAX_VAR_VALUE_LEN {
+                return None;
             }
             i = (j + 1).min(b.len());
             last = i;

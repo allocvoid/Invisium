@@ -165,6 +165,8 @@ struct P<'a> {
     /// What a `::slotted()` / `::part()` pseudo-element stands for: the compound it adds and the
     /// combinator that joins it to the compound it was written on.
     shadow_pe: Option<(Compound, Combinator)>,
+    /// Compounds copied in so far by `&` (see `limits::MAX_SELECTOR_NODES`).
+    amp_nodes: usize,
 }
 
 impl<'a> P<'a> {
@@ -308,7 +310,7 @@ impl<'a> P<'a> {
                     match l.as_str() {
                         "slotted" => {
                             // one compound selector inside
-                            let mut q = P { t: inner, i: 0, parent: None, used_amp: false, shadow_pe: None };
+                            let mut q = P { t: inner, i: 0, parent: None, used_amp: false, shadow_pe: None, amp_nodes: 0 };
                             q.skip_ws();
                             let mut inner_pe = PseudoElement::None;
                             let c = q.compound(&mut inner_pe)?;
@@ -347,6 +349,8 @@ impl<'a> P<'a> {
                     "host" => Pseudo::Host(Some(parse_selector_list(inner, None))),
                     "host-context" => Pseudo::HostContext(parse_selector_list(inner, None)),
                     "has" => {
+                        // `:has()` inside `:has()` is invalid
+                        let _in_has = super::limits::InHas::enter()?;
                         let mut rel = Vec::new();
                         for part in split_commas(inner) {
                             let mut k = 0;
@@ -368,9 +372,11 @@ impl<'a> P<'a> {
                                 }
                                 _ => Combinator::Descendant,
                             };
-                            if let Some(s) = parse_complex(&part[k..], None) {
-                                rel.push((comb, s));
-                            }
+                            // the argument is unforgiving: one bad selector invalidates the `:has()`
+                            rel.push((comb, parse_complex(&part[k..], None)?));
+                        }
+                        if rel.is_empty() {
+                            return None;
                         }
                         Pseudo::Has(rel)
                     }
@@ -450,7 +456,14 @@ impl<'a> P<'a> {
                     self.i += 1;
                     self.used_amp = true;
                     match self.parent {
-                        Some(p) => c.pseudos.push(Pseudo::Is(p.to_vec())),
+                        Some(p) => {
+                            // `& & & ...` copies the parent once per `&`: refuse before copying
+                            self.amp_nodes += super::limits::list_nodes(p);
+                            if self.amp_nodes > super::limits::MAX_SELECTOR_NODES {
+                                return None;
+                            }
+                            c.pseudos.push(Pseudo::Is(p.to_vec()))
+                        }
                         None => c.pseudos.push(Pseudo::Root),
                     }
                 }
@@ -530,7 +543,8 @@ pub fn compound_is_host(c: &Compound) -> bool {
 
 /// Parse one complex selector (no top-level commas).
 pub fn parse_complex(toks: &[Tok], parent: Option<&[Selector]>) -> Option<Selector> {
-    let mut p = P { t: toks, i: 0, parent, used_amp: false, shadow_pe: None };
+    let _depth = super::limits::SelectorDepth::enter()?;
+    let mut p = P { t: toks, i: 0, parent, used_amp: false, shadow_pe: None, amp_nodes: 0 };
     let mut compounds: Vec<Compound> = Vec::new(); // left to right
     let mut combs: Vec<Combinator> = Vec::new();
     let mut pe = PseudoElement::None;
@@ -620,7 +634,8 @@ pub fn parse_complex(toks: &[Tok], parent: Option<&[Selector]>) -> Option<Select
     let dynamic = compounds.iter().any(compound_dynamic);
     compounds.reverse();
     combs.reverse();
-    Some(Selector { compounds, combs, specificity, pseudo_element: pe, dynamic })
+    let sel = Selector { compounds, combs, specificity, pseudo_element: pe, dynamic };
+    (super::limits::selector_nodes(&sel) <= super::limits::MAX_SELECTOR_NODES).then_some(sel)
 }
 
 /// Parse a comma-separated selector list, dropping selectors we cannot parse.
@@ -740,7 +755,11 @@ fn match_pseudo(p: &Pseudo, node: NodeId, ctx: &MatchCtx) -> bool {
         Pseudo::Not(list) => !list.iter().any(|s| matches(s, node, ctx)),
         Pseudo::Is(list) | Pseudo::Where(list) => list.iter().any(|s| matches(s, node, ctx)),
         Pseudo::Has(list) => list.iter().any(|(comb, s)| match comb {
-            Combinator::Descendant => doc.descendants(node).any(|d| doc.is_element(d) && matches_scoped(s, d, node, ctx)),
+            // a step budget: past it the `:has()` does not match
+            Combinator::Descendant => doc
+                .descendants(node)
+                .take(super::limits::MAX_HAS_STEPS)
+                .any(|d| doc.is_element(d) && matches_scoped(s, d, node, ctx)),
             Combinator::Child => doc.children(node).any(|d| doc.is_element(d) && matches_scoped(s, d, node, ctx)),
             Combinator::NextSibling => {
                 let n = doc.next_element(node);
@@ -748,11 +767,13 @@ fn match_pseudo(p: &Pseudo, node: NodeId, ctx: &MatchCtx) -> bool {
             }
             Combinator::SubsequentSibling => {
                 let mut n = doc.next_element(node);
-                while n != NO_NODE {
+                let mut steps = 0;
+                while n != NO_NODE && steps < super::limits::MAX_HAS_STEPS {
                     if matches(s, n, ctx) {
                         return true;
                     }
                     n = doc.next_element(n);
+                    steps += 1;
                 }
                 false
             }
