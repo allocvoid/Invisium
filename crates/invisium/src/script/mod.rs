@@ -111,6 +111,8 @@ mod sha;
 mod text_xud;
 #[cfg(test)]
 mod tests_xud;
+#[cfg(test)]
+mod tests_jsperf_dom;
 mod xpath;
 mod xpath_fns;
 mod xpath_parse;

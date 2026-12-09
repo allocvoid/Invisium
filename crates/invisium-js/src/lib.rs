@@ -44,6 +44,8 @@ mod lazy_run;
 #[cfg(test)]
 mod lazy_tests;
 #[cfg(test)]
+mod jsperf_bench;
+#[cfg(test)]
 mod lazy_bench;
 mod lexer;
 mod module;
@@ -115,19 +117,21 @@ pub(crate) fn source_charge(text: &str) -> usize {
 fn compile_source(src: &str, filename: &str, dynamic: bool) -> Compiled {
     let chars: Arc<str> = Arc::from(src);
     let filename = filename.to_string();
-    on_compile_thread(move || {
-        let prog = parser::parse_program(&chars)?;
-        compiler::compile_program(&prog, chars.clone(), &filename, dynamic)
+    compile_thread::run_then_drop(move || match parser::parse_program(&chars) {
+        Ok(prog) => (compiler::compile_program(&prog, chars.clone(), &filename, dynamic), Some(prog)),
+        Err(e) => (Err(e), None),
     })
 }
 
 /// Compiles direct-eval code against the scope chain of its call site.
 pub(crate) fn compile_eval_source(src: &str, scope: Arc<bytecode::EvalScope>) -> Compiled {
     let chars: Arc<str> = Arc::from(src);
-    on_compile_thread(move || {
+    compile_thread::run_then_drop(move || {
         let opts = parser::ParseOpts { strict: scope.strict, new_target: scope.new_target, super_prop: scope.super_prop, super_call: scope.super_call };
-        let prog = parser::parse_eval(&chars, opts)?;
-        compile_eval::compile_eval(&prog, chars.clone(), "<eval>", &scope)
+        match parser::parse_eval(&chars, opts) {
+            Ok(prog) => (compile_eval::compile_eval(&prog, chars.clone(), "<eval>", &scope), Some(prog)),
+            Err(e) => (Err(e), None),
+        }
     })
 }
 
@@ -135,9 +139,9 @@ pub(crate) fn compile_eval_source(src: &str, scope: Arc<bytecode::EvalScope>) ->
 pub(crate) fn compile_module_source(src: &str, url: &str) -> Result<compile_module::ModuleCode, parser::ParseError> {
     let chars: Arc<str> = Arc::from(src);
     let url = url.to_string();
-    on_compile_thread(move || {
-        let (prog, info) = parser::parse_module(&chars)?;
-        compile_module::compile_module(&prog, info, chars.clone(), &url)
+    compile_thread::run_then_drop(move || match parser::parse_module(&chars) {
+        Ok((prog, info)) => (compile_module::compile_module(&prog, info, chars.clone(), &url), Some(prog)),
+        Err(e) => (Err(e), None),
     })
 }
 
@@ -271,7 +275,10 @@ impl Runtime {
 
     /// Compiles and runs a script in the global scope; returns its completion value.
     pub fn eval(&mut self, source: &str, filename: &str) -> Result<Value, JsError> {
-        let script = compile_source(source, filename, false).map_err(|e| syntax_error(e, filename))?;
+        let t = self.profile_clock();
+        let script = compile_source(source, filename, false).map_err(|e| syntax_error(e, filename));
+        self.profile_compile(t, true);
+        let script = script?;
         self.host_enter();
         let r = self.run_script(&script);
         self.finish(r)
@@ -314,7 +321,10 @@ impl Runtime {
     /// and indirect `eval`.
     pub(crate) fn eval_internal(&mut self, source: &str, filename: &str) -> Result<Value, Exc> {
         self.charge_compile(source.len())?;
-        match compile_source(source, filename, true) {
+        let t = self.profile_clock();
+        let compiled = compile_source(source, filename, true);
+        self.profile_compile(t, false);
+        match compiled {
             Ok(s) => {
                 // the retained source text is heap the script is responsible for
                 self.grow(s.top.source_charge);

@@ -13,7 +13,10 @@ impl Runtime {
             Some(d) => d.clone(),
             None => {
                 let room = self.native_stack_budget.saturating_sub(self.stack_base.abs_diff(crate::vm::stack_addr()));
-                let script = match crate::compile_lazy_code(&stub.f, room) {
+                let t = self.profile_clock();
+                let compiled = crate::compile_lazy_code(&stub.f, room);
+                self.profile_compile(t, false);
+                let script = match compiled {
                     Ok(s) => s,
                     Err(e) => return Err(Exc::Throw(self.make_error("SyntaxError", &e.message))),
                 };

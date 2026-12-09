@@ -386,31 +386,18 @@ impl Runtime {
     }
 
     pub(crate) fn measure_heap(&self) -> usize {
-        self.measure_heap_strs(None)
+        let mut m = ObjMeasure::default();
+        for o in self.objs.iter().flatten() {
+            m.add(o);
+        }
+        self.measure_heap_rest(m.bytes, None)
     }
 
-    /// The heap's size; with `live`, only the strings it marks are counted (the collector
-    /// measures before it sweeps strings: a rope's parts are not marked, it needs them only
-    /// until it is flat).
-    fn measure_heap_strs(&self, live: Option<&[bool]>) -> usize {
-        let mut n = self.objs.len() * 8 + self.strs.len() * 8 + self.envs.len() * 8 + self.jobs.len() * 64;
-        // source text kept alive by closures of script-compiled code, counted once per text
-        let mut sources: std::collections::HashSet<usize> = std::collections::HashSet::new();
-        let mut kept: Option<crate::lazy::KeptCount> = None;
-        for o in self.objs.iter().flatten() {
-            n += o.size_estimate();
-            if let ObjKind::Function(f) = &o.kind {
-                if let FuncData::Closure(c) = &**f {
-                    if c.code.dynamic && sources.insert(c.code.source.as_ptr() as usize) {
-                        n += c.code.source_charge;
-                    }
-                    // what an uncompiled function keeps, counted once (`lazy::KeptCount`)
-                    if c.code.ops.is_empty() && c.code.lazy.is_some() {
-                        n += kept.get_or_insert_with(Default::default).charge(&c.code.f);
-                    }
-                }
-            }
-        }
+    /// The heap's size given `objs`, the charge of every live object (`ObjMeasure`); with
+    /// `live`, only the strings it marks are counted (the collector measures before it sweeps
+    /// strings: a rope's parts are not marked, it needs them only until it is flat).
+    fn measure_heap_rest(&self, objs: usize, live: Option<&[bool]>) -> usize {
+        let mut n = objs + self.objs.len() * 8 + self.strs.len() * 8 + self.envs.len() * 8 + self.jobs.len() * 64;
         for (i, s) in self.strs.iter().enumerate() {
             let Some(s) = s else { continue };
             if live.is_some_and(|m| !m.get(i).copied().unwrap_or(false)) {
@@ -661,6 +648,7 @@ impl Runtime {
             }
         }
         self.jobs.extend(cleanups);
+        let mut measure = ObjMeasure::default();
         for (i, m) in mo.iter().enumerate() {
             match &mut self.objs[i] {
                 Some(_) if !m => {
@@ -682,6 +670,8 @@ impl Runtime {
                             d.compact();
                         }
                     }
+                    // the heap measure's object part, taken in this pass (no second walk)
+                    measure.add(o);
                 }
                 None => {}
             }
@@ -715,7 +705,7 @@ impl Runtime {
         }
         // the live heap, every live rope charged the text it needs (see `flat_text`); a rope's
         // parts are not marked and not counted
-        let measured = self.measure_heap_strs(Some(&ms));
+        let measured = self.measure_heap_rest(measure.bytes, Some(&ms));
         if measured + self.permanent_bytes <= self.limits.max_heap_bytes {
             // live ropes are made flat here (their parts are all still present): a rope keeps a
             // node per `+=`, so between collections at most what was concatenated since the
@@ -772,6 +762,32 @@ impl Runtime {
         let max = self.limits.max_heap_bytes;
         self.gc_threshold = next_threshold(live, max);
         self.gc_requested = false;
+    }
+}
+
+/// What live objects are charged: each one's estimate, the source text kept alive by closures
+/// of script-compiled code (once per text) and what uncompiled functions keep (once).
+#[derive(Default)]
+struct ObjMeasure {
+    bytes: usize,
+    sources: std::collections::HashSet<usize>,
+    kept: Option<crate::lazy::KeptCount>,
+}
+
+impl ObjMeasure {
+    #[inline]
+    fn add(&mut self, o: &Object) {
+        self.bytes += o.size_estimate();
+        if let ObjKind::Function(f) = &o.kind {
+            if let FuncData::Closure(c) = &**f {
+                if c.code.dynamic && self.sources.insert(c.code.source.as_ptr() as usize) {
+                    self.bytes += c.code.source_charge;
+                }
+                if c.code.ops.is_empty() && c.code.lazy.is_some() {
+                    self.bytes += self.kept.get_or_insert_with(Default::default).charge(&c.code.f);
+                }
+            }
+        }
     }
 }
 

@@ -8,6 +8,29 @@ impl<'a> Parser<'a> {
     pub fn primary(&mut self) -> PResult<Expr> {
         let pos = self.pos();
         let start = self.tok.start;
+        // the commonest primary expressions, a name or a literal, take the token's text over
+        // instead of copying the token first
+        if let Tok::Ident(s) = &self.tok.tok {
+            if self.tok.escaped || !matches!(s.as_str(), "this" | "import" | "null" | "true" | "false" | "function" | "async" | "class" | "super") {
+                let n = self.ident_name()?;
+                return Ok(Expr::Ident(n, pos));
+            }
+        }
+        if matches!(self.tok.tok, Tok::Num(_) | Tok::Str(_) | Tok::BigInt(_)) {
+            if self.tok.legacy_octal && self.ctx.strict {
+                match self.tok.tok {
+                    Tok::Num(_) => return Err(self.error("Octal literals are not allowed in strict mode")),
+                    Tok::Str(_) => return Err(self.error("Octal escape sequences are not allowed in strict mode")),
+                    _ => {}
+                }
+            }
+            return match self.advance()?.tok {
+                Tok::Num(n) => Ok(Expr::Num(n)),
+                Tok::Str(s) => Ok(Expr::Str(s)),
+                Tok::BigInt(text) => Ok(Expr::BigInt(text)),
+                _ => Err(self.unexpected()),
+            };
+        }
         match self.tok.tok.clone() {
             Tok::Num(n) => {
                 if self.tok.legacy_octal && self.ctx.strict {
@@ -258,6 +281,14 @@ impl<'a> Parser<'a> {
     }
 
     pub fn property_name(&mut self) -> PResult<PropName> {
+        if matches!(self.tok.tok, Tok::Ident(_) | Tok::Str(_) | Tok::Num(_)) {
+            return match self.advance()?.tok {
+                Tok::Ident(s) => Ok(PropName::Ident(s)),
+                Tok::Str(s) => Ok(PropName::Str(s)),
+                Tok::Num(n) => Ok(PropName::Num(n)),
+                _ => Err(self.unexpected()),
+            };
+        }
         match self.tok.tok.clone() {
             Tok::Ident(s) => {
                 self.advance()?;

@@ -266,10 +266,16 @@ impl Runtime {
         let mut keys = Vec::new();
         if !v.is_nullish() {
             let o = self.to_object(v)?;
-            let mut seen: HashSet<PropKey> = HashSet::new();
+            // keys are atoms: a handle hasher, not SipHash (this ran for every key of every
+            // object on the chain, `Object.prototype`'s too)
+            let mut seen: HashSet<PropKey, std::hash::BuildHasherDefault<HandleHasher>> = HashSet::default();
             let mut cur = Some(o);
             let mut guard = 0;
             while let Some(c) = cur {
+                if self.ends_chain_without_enumerables(c) {
+                    // it adds no key, and no object after it could need its keys to be shadowed
+                    break;
+                }
                 for k in self.own_keys_ex(c)? {
                     if let PropKey::Str(a) = k {
                         if seen.insert(k) {
@@ -289,6 +295,17 @@ impl Runtime {
         }
         let p = self.intr.object_proto;
         Ok(Value::Object(self.alloc(Object::new(p, ObjKind::ForIn { keys, index: 0, obj: v }))))
+    }
+
+    /// An ordinary object at the end of its prototype chain without any enumerable string-keyed
+    /// property (`Object.prototype`, `Object.create(null)` maps): looking at it is not
+    /// observable, and for-in would take nothing from it.
+    fn ends_chain_without_enumerables(&self, c: ObjId) -> bool {
+        let o = self.obj(c);
+        if !matches!(o.kind, ObjKind::Ordinary) || o.proto.is_some() {
+            return false;
+        }
+        !(0..o.props.len()).filter_map(|i| o.props.slot_at(i)).any(|s| matches!(s.key, PropKey::Str(_)) && s.flags & ENUMERABLE != 0)
     }
 
     pub(crate) fn for_in_next(&mut self, it: Value) -> JsResult<Option<StrId>> {

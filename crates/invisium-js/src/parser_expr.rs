@@ -103,7 +103,7 @@ impl<'a> Parser<'a> {
         }
         // single-identifier arrow: `x => ...`
         if self.is_ident_ref() {
-            if let Tok::Punct("=>") = self.peek_tok() {
+            if self.peek_with(|t| matches!(t, Some(t) if t.tok == Tok::Punct("=>"))) {
                 let start = self.tok.start;
                 let pos = self.pos();
                 let name = self.ident_name()?;

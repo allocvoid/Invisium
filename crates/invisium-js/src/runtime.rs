@@ -215,6 +215,9 @@ pub struct Runtime {
     pub(crate) atom_map: HashMap<Rc<[u16]>, u32>,
     /// Array-index value of each atom, or u32::MAX.
     pub(crate) atom_index: Vec<u32>,
+    /// The atoms of index keys "0", "1", ... below 1024 asked for so far (`index_key`; u32::MAX:
+    /// not asked for yet).
+    pub(crate) index_atoms: Vec<u32>,
     pub(crate) syms: Vec<Option<Rc<[u16]>>>,
     pub(crate) sym_registry: HashMap<Rc<[u16]>, SymId>,
     pub(crate) heap_bytes: usize,
@@ -367,6 +370,7 @@ impl Runtime {
             atoms: Vec::new(),
             atom_map: HashMap::new(),
             atom_index: Vec::new(),
+            index_atoms: Vec::new(),
             syms: Vec::new(),
             sym_registry: HashMap::new(),
             heap_bytes: 0,

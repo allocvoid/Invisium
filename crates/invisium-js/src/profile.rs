@@ -14,6 +14,8 @@ pub(crate) struct Profile {
     funcs: HashMap<usize, Entry>,
     gc: Duration,
     gc_runs: u32,
+    /// Compiling whole scripts (before they run) and functions (on their first call).
+    compile: [(Duration, u32); 2],
 }
 
 struct Entry {
@@ -44,7 +46,7 @@ fn describe(code: &FuncCode) -> String {
 impl Runtime {
     /// Start or stop measuring where script time goes (see `take_profile`).
     pub fn set_profile(&mut self, on: bool) {
-        self.prof = on.then(|| Box::new(Profile { last: Instant::now(), funcs: HashMap::new(), gc: Duration::ZERO, gc_runs: 0 }));
+        self.prof = on.then(|| Box::new(Profile { last: Instant::now(), funcs: HashMap::new(), gc: Duration::ZERO, gc_runs: 0, compile: Default::default() }));
     }
 
     /// What was measured since profiling started or since the last call, most expensive
@@ -56,6 +58,12 @@ impl Runtime {
             p.funcs.drain().map(|(_, e)| ProfileRow { what: e.name, ms: ms(e.time), samples: e.samples }).collect();
         if p.gc_runs > 0 {
             rows.push(ProfileRow { what: "[garbage collection]".into(), ms: ms(p.gc), samples: p.gc_runs });
+        }
+        for (i, what) in ["[compile scripts]", "[compile functions]"].into_iter().enumerate() {
+            let (d, n) = std::mem::take(&mut p.compile[i]);
+            if n > 0 {
+                rows.push(ProfileRow { what: what.into(), ms: ms(d), samples: n });
+            }
         }
         p.gc = Duration::ZERO;
         p.gc_runs = 0;
@@ -92,6 +100,26 @@ impl Runtime {
             p.gc += now - start;
             p.gc_runs += 1;
             p.last += now - start;
+        }
+    }
+
+    /// The clock, when profiling is on.
+    #[inline]
+    pub(crate) fn profile_clock(&self) -> Option<Instant> {
+        self.prof.is_some().then(Instant::now)
+    }
+
+    /// Compiling ran from `start` until now: a whole script (`script`, before it runs and
+    /// outside any sample) or a function on its first call (taken out of the caller's time).
+    pub(crate) fn profile_compile(&mut self, start: Option<Instant>, script: bool) {
+        if let (Some(p), Some(start)) = (self.prof.as_mut(), start) {
+            let now = Instant::now();
+            let c = &mut p.compile[usize::from(!script)];
+            c.0 += now - start;
+            c.1 += 1;
+            if !script {
+                p.last += now - start;
+            }
         }
     }
 }

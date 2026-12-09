@@ -53,6 +53,24 @@ const PUNCTS: &[&str] = &[
     "&", "|", "^", "!", "~", "?", ":", "=", ".", "@", "#",
 ];
 
+/// A punctuator of one character that no longer punctuator starts with.
+#[inline]
+fn single_punct(b: u8) -> Option<&'static str> {
+    Some(match b {
+        b'(' => "(",
+        b')' => ")",
+        b'{' => "{",
+        b'}' => "}",
+        b'[' => "[",
+        b']' => "]",
+        b';' => ";",
+        b',' => ",",
+        b':' => ":",
+        b'~' => "~",
+        _ => return None,
+    })
+}
+
 pub fn is_line_term(c: char) -> bool {
     matches!(c, '\n' | '\r' | '\u{2028}' | '\u{2029}')
 }
@@ -252,6 +270,10 @@ impl<'a> Lexer<'a> {
         } else if c == '`' {
             self.pos += 1;
             self.template_chunk()?
+        } else if let Some(p) = single_punct(self.src.as_bytes()[self.pos]) {
+            // the most frequent punctuators begin no longer one: no table walk for them
+            self.pos += 1;
+            Tok::Punct(p)
         } else {
             let mut found = None;
             let rest = &self.src.as_bytes()[self.pos..];
@@ -363,6 +385,23 @@ impl<'a> Lexer<'a> {
 
     fn number(&mut self) -> LexResult<Tok> {
         let start = self.pos;
+        // the usual case: a short decimal integer without a leading zero, ended by neither a
+        // fraction, an exponent, a separator, a BigInt suffix nor an identifier character
+        {
+            let b = self.src.as_bytes();
+            let mut end = start;
+            let mut v: u64 = 0;
+            while end < b.len() && b[end].is_ascii_digit() && end - start < 15 {
+                v = v * 10 + (b[end] - b'0') as u64;
+                end += 1;
+            }
+            let next = b.get(end).copied().unwrap_or(b' ');
+            let plain = !(next.is_ascii_alphanumeric() || matches!(next, b'.' | b'_' | b'$' | b'\\') || next >= 0x80);
+            if end > start && plain && (b[start] != b'0' || end == start + 1) {
+                self.pos = end;
+                return Ok(Tok::Num(v as f64));
+            }
+        }
         let c0 = self.peek(0);
         let c1 = self.peek(1).to_ascii_lowercase();
         if c0 == '0' && self.peek(1) == '_' {

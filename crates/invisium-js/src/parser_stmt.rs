@@ -325,7 +325,7 @@ impl<'a> Parser<'a> {
     }
 
     fn expression_or_label(&mut self, pos: Pos) -> PResult<Stmt> {
-        if self.is_ident_ref() && matches!(self.peek_tok(), Tok::Punct(":")) {
+        if self.is_ident_ref() && self.peek_with(|t| matches!(t, Some(t) if t.tok == Tok::Punct(":"))) {
             let label = self.ident_name()?;
             self.expect(":")?;
             let is_loop = self.is_kw("for") || self.is_kw("while") || self.is_kw("do");

@@ -89,13 +89,25 @@ fn send(h: &Helper, job: Job) -> Result<(), Job> {
 
 /// Runs `job` on this thread's compile helper and waits for its result.
 pub fn run<T: Send + 'static>(job: impl FnOnce() -> Result<T, ParseError> + Send + 'static) -> Result<T, ParseError> {
+    run_then_drop(move || (job(), None::<()>))
+}
+
+/// `run` for a job that leaves something behind (the syntax tree a compile was made from):
+/// the result is handed back first, and the leftover is dropped on the helper while the
+/// caller goes on. Freeing a large tree is a sizable part of a compile (JSPERF: about 13% of
+/// parse + compile + drop for a bundle-shaped script), and nothing waits for it.
+pub fn run_then_drop<T: Send + 'static, L: 'static>(job: impl FnOnce() -> (Result<T, ParseError>, Option<L>) + Send + 'static) -> Result<T, ParseError> {
     let internal = || ParseError { message: "internal compiler error".into(), line: 0, column: 0 };
     let (rtx, rrx) = channel();
     let mut wrapped: Job = Box::new(move || {
         DEEP.with(|d| d.set(false));
-        let r = catch_unwind(AssertUnwindSafe(job));
+        let (r, left) = match catch_unwind(AssertUnwindSafe(job)) {
+            Ok((r, left)) => (Ok(r), left),
+            Err(e) => (Err(e), None),
+        };
         let deep = DEEP.with(|d| d.get());
         let _ = rtx.send((r, deep));
+        let _ = catch_unwind(AssertUnwindSafe(move || drop(left)));
     });
     let mut helper = HELPER.try_with(|h| h.borrow_mut().take()).ok().flatten();
     // an idle helper that ended for idleness is replaced by a new one

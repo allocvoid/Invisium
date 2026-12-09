@@ -327,10 +327,7 @@ impl Runtime {
                 }
             })),
             Value::Symbol(s) => Ok(PropKey::Sym(s)),
-            Value::Number(n) if n >= 0.0 && n.fract() == 0.0 && n < 1e9 => {
-                let s = (n as u64).to_string();
-                Ok(PropKey::Str(self.intern(&s)))
-            }
+            Value::Number(n) if n >= 0.0 && n.fract() == 0.0 && n < 1e9 => Ok(self.index_key(n as u64)),
             Value::Object(_) => {
                 let p = self.to_primitive(v, Hint::String)?;
                 self.to_property_key(p)

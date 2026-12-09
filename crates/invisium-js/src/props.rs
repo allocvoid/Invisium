@@ -658,6 +658,22 @@ impl Runtime {
     /// With `check`, a long index list (a typed array over a huge buffer) passes
     /// a safepoint every 1,024 indices.
     pub(crate) fn own_keys_checked(&mut self, o: ObjId, check: bool) -> JsResult<Vec<PropKey>> {
+        // the usual case, an object whose keys are all non-index strings: they are already
+        // in order (insertion order), and only one vector is needed
+        let obj = self.obj(o);
+        if !matches!(obj.kind, ObjKind::Array(_) | ObjKind::String(_) | ObjKind::TypedArray(_)) {
+            let mut out = Vec::with_capacity(obj.props.len());
+            let simple = obj.props.keys().all(|k| match k {
+                PropKey::Str(a) if self.atom_array_index(a).is_none() => {
+                    out.push(k);
+                    true
+                }
+                _ => false,
+            });
+            if simple {
+                return Ok(out);
+            }
+        }
         let mut idx: Vec<(u32, PropKey)> = Vec::new();
         let mut strs = Vec::new();
         let mut syms = Vec::new();
@@ -671,8 +687,8 @@ impl Runtime {
             if check {
                 crate::builtins::tick(self, i as u64)?;
             }
-            let a = self.intern(&i.to_string());
-            idx.push((i, PropKey::Str(a)));
+            let k = self.index_key(i as u64);
+            idx.push((i, k));
         }
         let entries: Vec<PropKey> = self.obj(o).props.keys().collect();
         for k in entries {
@@ -754,6 +770,23 @@ impl Runtime {
     }
 
     pub(crate) fn index_key(&mut self, i: u64) -> PropKey {
+        if i < SMALL_INDEX {
+            // small indices are asked for all the time (arguments objects, own keys of arrays,
+            // numeric keys of plain objects): their atoms are kept at hand instead of being
+            // formatted and looked up again (an atom is permanent either way)
+            let i = i as usize;
+            if self.index_atoms.len() <= i {
+                self.index_atoms.resize(i + 1, NO_ATOM);
+            }
+            if self.index_atoms[i] == NO_ATOM {
+                self.index_atoms[i] = self.intern(&i.to_string()).0;
+            }
+            return PropKey::Str(Atom(self.index_atoms[i]));
+        }
         PropKey::Str(self.intern(&i.to_string()))
     }
 }
+
+/// Index keys below this have their atoms kept (`Runtime::index_atoms`): at most 4 KB.
+const SMALL_INDEX: u64 = 1024;
+const NO_ATOM: u32 = u32::MAX;

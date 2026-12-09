@@ -67,6 +67,10 @@ pub struct Parser<'a> {
     /// Lazy compilation re-reading one function: the records of the functions nested in it
     /// (their text is skipped) and that function's text range (`parser_lazy.rs`).
     pub skip: Option<(&'a crate::lazy::LazySet, u32, u32)>,
+    /// The token after the current one when a lookahead lexed it: (the lexer position it was
+    /// lexed from, the result, the position after it). `advance` takes it instead of lexing the
+    /// same text again; it is keyed by position, so a rescan or a jump never sees a stale one.
+    peeked: std::cell::RefCell<Option<(usize, LexResult<Token>, usize)>>,
 }
 
 /// Parses module code (strict, top-level `await` allowed, `import` / `export` declarations).
@@ -129,6 +133,7 @@ impl<'a> Parser<'a> {
             top_await: false,
             module: None,
             skip: None,
+            peeked: Default::default(),
         };
         p.tok = p.lexed(first)?;
         Ok(p)
@@ -166,20 +171,35 @@ impl<'a> Parser<'a> {
     }
 
     pub fn advance(&mut self) -> PResult<Token> {
-        let next = self.lex.next_token();
+        let next = match self.peeked.get_mut().take() {
+            Some((at, r, after)) if at == self.lex.pos => {
+                self.lex.pos = after;
+                r
+            }
+            _ => self.lex.next_token(),
+        };
         let next = self.lexed(next)?;
         self.prev_end = self.tok.end;
         Ok(std::mem::replace(&mut self.tok, next))
     }
 
+    /// `f` of the token after the current one (lexed once: `advance` reuses it).
+    pub fn peek_with<R>(&self, f: impl FnOnce(Option<&Token>) -> R) -> R {
+        let mut c = self.peeked.borrow_mut();
+        if !matches!(&*c, Some((at, _, _)) if *at == self.lex.pos) {
+            let mut l = self.lex.clone();
+            let r = l.next_token();
+            *c = Some((self.lex.pos, r, l.pos));
+        }
+        f(c.as_ref().and_then(|(_, r, _)| r.as_ref().ok()))
+    }
+
     pub fn peek_tok(&self) -> Tok {
-        let mut l = self.lex.clone();
-        l.next_token().map(|t| t.tok).unwrap_or(Tok::Eof)
+        self.peek_with(|t| t.map_or(Tok::Eof, |t| t.tok.clone()))
     }
 
     pub fn peek_token(&self) -> Option<Token> {
-        let mut l = self.lex.clone();
-        l.next_token().ok()
+        self.peek_with(|t| t.cloned())
     }
 
     /// The two tokens after the current one.
@@ -192,7 +212,7 @@ impl<'a> Parser<'a> {
 
     /// `async` used as a modifier: followed on the same line by `function`.
     pub fn is_async_function(&self) -> bool {
-        self.is_kw("async") && matches!(self.peek_token(), Some(t) if !t.nl_before && matches!(&t.tok, Tok::Ident(k) if k == "function"))
+        self.is_kw("async") && self.peek_with(|t| matches!(t, Some(t) if !t.nl_before && matches!(&t.tok, Tok::Ident(k) if k == "function")))
     }
 
     pub fn is(&self, p: &str) -> bool {
@@ -279,25 +299,25 @@ impl<'a> Parser<'a> {
 
     /// Identifier usable as a binding / reference (not a reserved word).
     pub fn ident_name(&mut self) -> PResult<String> {
-        if let Tok::Ident(s) = &self.tok.tok {
-            let s = s.clone();
+        match &self.tok.tok {
             // an escaped reserved word is neither a keyword nor a usable identifier
-            if self.reserved_here(&s) {
-                return Err(self.unexpected());
-            }
-            self.advance()?;
-            Ok(s)
-        } else {
-            Err(self.unexpected())
+            Tok::Ident(s) if !self.reserved_here(s) => self.take_name(),
+            _ => Err(self.unexpected()),
+        }
+    }
+
+    /// The current token's name, moved out of it (the current token is an identifier).
+    fn take_name(&mut self) -> PResult<String> {
+        match self.advance()?.tok {
+            Tok::Ident(s) => Ok(s),
+            _ => Err(self.unexpected()),
         }
     }
 
     /// Any IdentifierName (keywords allowed), used after `.` and in property keys.
     pub fn any_name(&mut self) -> PResult<String> {
-        if let Tok::Ident(s) = &self.tok.tok {
-            let s = s.clone();
-            self.advance()?;
-            Ok(s)
+        if matches!(self.tok.tok, Tok::Ident(_)) {
+            self.take_name()
         } else {
             Err(self.unexpected())
         }
