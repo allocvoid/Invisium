@@ -600,6 +600,11 @@ impl Page {
     /// Give `document.cookie` access to the embedder's cookie jar. Without this, scripts see
     /// a jar that lives only in the page.
     pub fn set_cookie_access(&mut self, access: CookieAccess) {
+        // the frames that exist already get them too (whether a document may use them is its
+        // own origin's question: `n_cookie`)
+        for f in self.frames.values_mut() {
+            f.page.set_cookie_access(access.clone());
+        }
         self.cookie_access = Some(access);
     }
 

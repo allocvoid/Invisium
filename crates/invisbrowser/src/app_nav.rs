@@ -20,6 +20,13 @@ impl Browser {
             self.changed = true;
             return None;
         }
+        // (the engine refuses it already, with a console line: a page never opens a `data:`
+        // document in a tab, in this one or a new one)
+        if loader::is_data_address(url) {
+            self.status = Some("Blocked: a web page tried to open a data: address".into());
+            self.changed = true;
+            return None;
+        }
         if new_tab {
             Some(self.new_tab(url))
         } else {

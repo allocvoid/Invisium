@@ -80,6 +80,8 @@ pub(crate) mod reuse;
 pub(crate) mod lazy;
 #[path = "page_relayout.rs"]
 pub(crate) mod relayout;
+#[path = "page_frame_msgs.rs"]
+pub(crate) mod frame_msgs;
 
 /// Resolves a reference against a base URL: `(base, reference) -> absolute`.
 pub type UrlJoin = Rc<dyn Fn(&str, &str) -> Option<String>>;
@@ -185,7 +187,10 @@ pub enum PageAction {
     /// names the content of a `blob:` address (of type `mime`), shared with the page, not
     /// copied: the embedder copies it when it starts writing the file. Without them the
     /// embedder fetches `url`, a `data:` or same-origin `http(s)` address, as a download.
-    Download { url: String, name: String, bytes: Option<LocalBody>, mime: String },
+    /// `by`: the origin of the document that asked (`null` if opaque), a frame's own when a
+    /// frame asked, and `by_local`: what the network stack said about that document's address
+    /// space: the embedder fetches as that document.
+    Download { url: String, name: String, bytes: Option<LocalBody>, mime: String, by: String, by_local: bool },
     /// Something the page asked for was refused; the embedder tells the user (status line).
     Notice(String),
 }
@@ -395,7 +400,8 @@ pub struct Page {
     pub(crate) frame_srcs: HashMap<NodeId, String>,
     /// How many documents this one is framed in, and their addresses.
     pub(crate) frame_depth: u8,
-    pub(crate) ancestors: Vec<String>,
+    /// (as hashes of their addresses: see `frames::address_hash`)
+    pub(crate) ancestors: Vec<u64>,
     /// Messages this document's scripts sent to other documents, not yet delivered.
     pub(crate) outbox: Vec<frames::FrameMsg>,
     /// The frame that has the keyboard, and the one under the pointer (`NO_NODE` = none).
@@ -480,6 +486,9 @@ pub struct Page {
     pub(crate) lazy: lazy::LazyState,
     /// What changed since the last layout, for a partial layout (see `page_relayout.rs`).
     pub(crate) relayout: relayout::RelayoutState,
+    /// Messages to other documents, and what a blank or inline document inherited (see
+    /// `page_frame_msgs.rs`).
+    pub(crate) xdoc: frame_msgs::XDoc,
 }
 
 /// Decode a document's bytes to text. `charset` is the HTTP `Content-Type` charset, if any;
@@ -758,6 +767,7 @@ impl Page {
             reuse: reuse::ReuseState::default(),
             lazy: lazy::LazyState::default(),
             relayout: relayout::RelayoutState::default(),
+            xdoc: frame_msgs::XDoc::default(),
         };
         // one set of budgets for this document and the documents framed in it
         let share = p.blob.share.clone();
@@ -1236,7 +1246,8 @@ impl Page {
                 self.find.paint.as_ref(),
             );
             self.list = out.list;
-            self.canvas = out.canvas;
+            // a frame's document without a background of its own lets its embedder show through
+            self.canvas = if self.frame_depth > 0 && !out.own_canvas { Rgba::TRANSPARENT } else { out.canvas };
             *self.hits.get_mut() = out.hits;
             self.hits_valid.set(true);
             self.dirty_paint = false;

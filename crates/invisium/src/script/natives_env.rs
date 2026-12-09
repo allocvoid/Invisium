@@ -438,6 +438,10 @@ fn n_set_title(rt: &mut Runtime, cx: &Cx, args: &[Value]) -> NRes {
 
 /// cookie() -> "a=1; b=2". Script-visible cookies live in the page only (nothing on disk).
 fn n_cookie(rt: &mut Runtime, cx: &Cx, _args: &[Value]) -> NRes {
+    // a document of an opaque origin (sandboxed, `data:`) has no cookies
+    if cx.st.borrow().page.origin() == "null" {
+        return Ok(rt.string(""));
+    }
     let hook = {
         let st = cx.st.borrow();
         st.cookie_access.as_ref().map(|(get, _)| (get.clone(), st.page.url.clone()))
@@ -452,6 +456,9 @@ fn n_cookie(rt: &mut Runtime, cx: &Cx, _args: &[Value]) -> NRes {
 
 fn n_set_cookie(rt: &mut Runtime, cx: &Cx, args: &[Value]) -> NRes {
     let text = rt.to_string_lossy(arg(args, 0));
+    if cx.st.borrow().page.origin() == "null" {
+        return Ok(Value::Undefined);
+    }
     let hook = {
         let st = cx.st.borrow();
         st.cookie_access.as_ref().map(|(_, set)| (set.clone(), st.page.url.clone()))

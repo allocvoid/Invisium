@@ -259,11 +259,13 @@ fn mark_finished(file: &FilePath, ok: bool) {
 /// (a `data:` address), so a program's name is defused and the size is bounded. Returns
 /// the download's id and the request, or `None` if there is no Downloads folder. A failed or
 /// refused request is no download: it is reported as `Refused`.
-pub fn fetch_download(net: &NetService, sink: &Sink, url: Url, referrer: Option<Url>, name: String, page_made: bool) -> Option<(u64, RequestHandle)> {
+///
+/// `asker` (`download_asker`): who asked, as for every other request of a page; `None` only
+/// for the browser's own pages.
+pub fn fetch_download(net: &NetService, sink: &Sink, url: Url, asker: Option<&Asker>, name: String, page_made: bool) -> Option<(u64, RequestHandle)> {
     let dir = downloads_dir()?;
     let id = NEXT_DOWNLOAD.fetch_add(1, Ordering::SeqCst);
-    let mut req = Request::get(url, ResourceKind::Document);
-    req.referrer = referrer;
+    let req = download_request(url, asker);
     let started = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let status = Arc::new(std::sync::atomic::AtomicU32::new(0));
     let file: FilePath = Arc::default();
@@ -578,7 +580,9 @@ pub fn upload_canvases(page: &mut Page, upload: &mut dyn FnMut(u32, u32, &[u8]) 
 /// of its navigation), so it may reach local targets. Never set it from anything else.
 pub fn fetch_subresources(net: &NetService, sink: &Sink, tab: u64, nav: u64, page: &mut Page, top_local: bool) -> Vec<RequestHandle> {
     let mut handles = Vec::new();
-    let top = Url::parse(&page.url).ok().filter(|u| u.is_http());
+    let top = tab_top(&page.url);
+    // the tab's document is where the embedder says it came from; frames of no response with it
+    page.set_served_local(top_local && top.as_ref().is_some_and(Url::is_http));
     page.for_each_page(&mut |p| fetch_for(net, sink, tab, nav, p, top.as_ref(), top_local, &mut handles));
     handles
 }
@@ -587,26 +591,13 @@ pub fn fetch_subresources(net: &NetService, sink: &Sink, tab: u64, nav: u64, pag
 #[allow(clippy::too_many_arguments)]
 fn fetch_for(net: &NetService, sink: &Sink, tab: u64, nav: u64, page: &mut Page, top: Option<&Url>, top_local: bool, handles: &mut Vec<RequestHandle>) {
     let pid = page.id();
-    let doc = Url::parse(&page.url).ok().filter(|d| d.is_http());
     let framed = page.is_frame();
-    let doc_local = page.served_local;
     // Who asks: the tab's document decides partitioning and what counts as third party; a
-    // framed document is named as the initiator, so origin checks are made against it.
-    // Internal pages (invis://) are not a web origin: their requests carry none of this.
-    let asker = doc.as_ref().map(|d| Asker {
-        referrer: Some(d.clone()),
-        top_level: top.cloned().unwrap_or_else(|| d.clone()),
-        initiator: framed.then(|| d.clone()),
-        top_local,
-        // only what the network stack said about this very document
-        initiator_local: framed && doc_local,
-        opaque: false,
-    });
-    let stamp = |req: &mut Request| -> bool {
-        let Some(a) = asker.as_ref() else { return false };
-        a.stamp(req);
-        true
-    };
+    // framed document is named as the initiator (by its effective origin), so origin checks
+    // are made against it. See `doc_asker`.
+    let asker = doc_asker(&page.origin(), &page.url, page.served_local, framed, top, top_local);
+    let internal = !framed && is_internal(&page.url);
+    let stamp = |req: &mut Request| -> bool { may_send(asker.as_ref(), internal, req) };
     for r in page.take_requests() {
         // an image the page resolved itself (a `blob:` address): only decoded, never fetched,
         // and off the UI thread like any other image. The page hands out only a few at a
@@ -636,7 +627,11 @@ fn fetch_for(net: &NetService, sink: &Sink, tab: u64, nav: u64, page: &mut Page,
             ResKind::Font => ResourceKind::Font,
         };
         let mut req = Request::get(url, kind);
-        stamp(&mut req);
+        if !stamp(&mut req) {
+            // not sent: it fails as a refused load would
+            page.resource_failed(r.id);
+            continue;
+        }
         // `<img crossorigin>`: a CORS request, as a script's `fetch` is made
         let cors = r.kind == ResKind::Image && r.cors.is_some();
         if cors {
@@ -682,10 +677,21 @@ fn fetch_for(net: &NetService, sink: &Sink, tab: u64, nav: u64, page: &mut Page,
             continue;
         };
         let mut req = Request::get(url, ResourceKind::Frame);
-        if !stamp(&mut req) {
+        // the document that started the navigation asks: the frame's own when its content
+        // navigates it (its address is the referrer), else this one
+        let sent = match &fr.from {
+            Some((addr, local)) => may_send(doc_asker(&fr.by, addr, *local, true, top, top_local).as_ref(), false, &mut req),
+            None => stamp(&mut req),
+        };
+        if !sent {
             page.frame_failed(fr.node);
             continue;
         }
+        // `Sec-Fetch-Site` is reckoned from the document that started the navigation
+        req.navigated_by = Some(match Url::parse(&fr.by) {
+            Ok(o) if fr.by != "null" && o.is_http() => invisium_net::NavInitiator::Origin(o),
+            _ => invisium_net::NavInitiator::Opaque,
+        });
         if let Some((body, content_type)) = fr.body {
             req.method = Method::Post;
             req.headers.push(("Content-Type".to_string(), content_type.unwrap_or_else(|| "application/x-www-form-urlencoded".to_string())));
@@ -725,6 +731,95 @@ fn fetch_for(net: &NetService, sink: &Sink, tab: u64, nav: u64, page: &mut Page,
             let handle = net.websocket(req, move |event| sink(NetEvent::Socket { tab, nav, page: pid, id, event }));
             page.socket_opened(id, Box::new(Wire(handle)));
         }
+    }
+}
+
+/// A `data:` address (which a page never opens in a tab).
+pub fn is_data_address(url: &str) -> bool {
+    let t = url.trim_start_matches(|c: char| c.is_whitespace() || c.is_control());
+    t.get(..5).is_some_and(|s| s.eq_ignore_ascii_case("data:"))
+}
+
+/// The request of a download a page asked for, stamped with who asked (`None`: one of the
+/// browser's own pages).
+pub(crate) fn download_request(url: Url, asker: Option<&Asker>) -> Request {
+    let mut req = Request::get(url, ResourceKind::Document);
+    if let Some(a) = asker {
+        a.stamp(&mut req);
+    }
+    req
+}
+
+/// An address of the browser's own pages (`invis:`).
+pub(crate) fn is_internal(url: &str) -> bool {
+    let t = url.trim_start_matches(|c: char| c.is_whitespace() || c.is_control());
+    t.get(..6).is_some_and(|s| s.eq_ignore_ascii_case("invis:"))
+}
+
+/// The address that names a document of no origin to the network stack.
+fn no_origin() -> Option<Url> {
+    Url::parse("data:,").ok()
+}
+
+/// What a tab's document is to the network stack as the top of everything in the tab: its web
+/// address; for a document with none that is not one of the browser's own (a `data:` document
+/// the user opened) a document of no origin, which is third party to every site and counts as
+/// public for private-network protection; `None` for the browser's own pages.
+pub(crate) fn tab_top(url: &str) -> Option<Url> {
+    if is_internal(url) {
+        return None;
+    }
+    Url::parse(url).ok().filter(|u| u.is_http()).or_else(no_origin)
+}
+
+/// Who a document's requests come from. The tab's own web document asks as itself; one
+/// without a web address as a document of no origin that is its own top (`tab_top`). A framed
+/// document asks as its effective origin (inherited by blank and inline documents; opaque for
+/// `data:` and sandboxed ones, named by an address without an origin, with no referrer and no
+/// cookies for script, in the address space of its embedder: `local`), always with the tab's
+/// document as `top_level`. `None`: one of the browser's own pages (or a document framed in
+/// one): see `may_send`.
+pub(crate) fn doc_asker(origin: &str, url: &str, local: bool, framed: bool, top: Option<&Url>, top_local: bool) -> Option<Asker> {
+    let top = top?.clone();
+    if !framed {
+        let Some(d) = Url::parse(url).ok().filter(|d| d.is_http()) else {
+            // its own top, of no origin; public (only a response says a document is local)
+            return Some(Asker { referrer: None, top_level: top, initiator: no_origin(), top_local: false, initiator_local: false, opaque: true });
+        };
+        let opaque = origin == "null";
+        return Some(Asker { referrer: (!opaque).then(|| d.clone()), top_level: top, initiator: opaque.then(no_origin).flatten(), top_local, initiator_local: false, opaque });
+    }
+    if origin == "null" {
+        return Some(Asker { referrer: None, top_level: top, initiator: no_origin(), top_local, initiator_local: local, opaque: true });
+    }
+    // its own address when it has a web one (an inline document has its creator's), else its
+    // origin (a blank document)
+    let own = Url::parse(url).ok().filter(|u| u.is_http()).or_else(|| Url::parse(origin).ok().filter(|u| u.is_http()))?;
+    Some(Asker { referrer: Some(own.clone()), top_level: top, initiator: Some(own), top_local, initiator_local: local, opaque: false })
+}
+
+/// Who a download a page asked for comes from: the document that asked (origin `by`, address
+/// space `by_local`) inside the tab whose document is `tab_doc`. The browser's own pages ask as
+/// themselves (`None`).
+pub(crate) fn download_asker(tab_doc: &str, tab_local: bool, by: &str, by_local: bool) -> Option<Asker> {
+    let top = tab_top(tab_doc)?;
+    let top_local = top.is_http() && tab_local;
+    // the tab's own document asks with its own address; another (a frame) with its origin
+    let tab_origin = top.is_http().then(|| top.origin());
+    let url = if tab_origin.as_deref() == Some(by) { tab_doc } else { by };
+    doc_asker(by, url, by_local, true, Some(&top), top_local)
+}
+
+/// Stamp `req` with who asks, or say it may not be sent. Without an asker only the browser's
+/// own pages send anything (`internal`).
+#[must_use]
+pub(crate) fn may_send(asker: Option<&Asker>, internal: bool, req: &mut Request) -> bool {
+    match asker {
+        Some(a) => {
+            a.stamp(req);
+            true
+        }
+        None => internal,
     }
 }
 
@@ -1017,6 +1112,11 @@ pub(crate) fn test_downloads() -> PathBuf {
 #[path = "loader_img_tests.rs"]
 mod img_net_tests;
 
+/// Requests of framed documents through the real network stack.
+#[cfg(test)]
+#[path = "loader_frame_tests.rs"]
+mod frame_net_tests;
+
 #[cfg(test)]
 mod image_document_tests {
     use super::*;
@@ -1262,7 +1362,7 @@ mod download_tests {
             </script>"#,
         );
         let (url, name, bytes, mime) = match page.click(10.0, 10.0, false) {
-            invisium::page::PageAction::Download { url, name, bytes: Some(b), mime } => (url, name, b, mime),
+            invisium::page::PageAction::Download { url, name, bytes: Some(b), mime, .. } => (url, name, b, mime),
             other => panic!("expected a blob download, got {other:?}"),
         };
         let want: Vec<u8> = (0..300u32).map(|i| ((i * 7) & 255) as u8).collect();
@@ -1305,7 +1405,7 @@ mod download_tests {
         // a program under a name that hides its extension: made visible and defused
         page.update(&mut _fonts.borrow_mut());
         let (url, name, bytes, mime) = match page.click(10.0, 10.0, false) {
-            invisium::page::PageAction::Download { url, name, bytes: Some(b), mime } => (url, name, b, mime),
+            invisium::page::PageAction::Download { url, name, bytes: Some(b), mime, .. } => (url, name, b, mime),
             other => panic!("expected a blob download, got {other:?}"),
         };
         let (name, defused) = defuse_page_file(download_name(&name, &url, &mime));

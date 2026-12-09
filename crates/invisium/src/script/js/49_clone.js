@@ -178,7 +178,8 @@ function cloneRun(value, list, send) {
   var sent = r === null || r[0] === null;
   transferDone(split.ports, sent);
   transferCanvasDone(canv, sent);
-  if (!sent) throw new DOMException(r[1], r[0]);
+  // (`false`: the receiver's side dropped it before anything was transferred)
+  if (!sent && r !== false) throw new DOMException(r[1], r[0]);
   return r;
 }
 // postMessage: `send` as for cloneRun.

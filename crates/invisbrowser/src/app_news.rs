@@ -298,7 +298,7 @@ impl Browser {
             Ask::Submit { url, body, content_type } => {
                 self.navigate_from_page(idx, from, &url, body.map(|b| (b, content_type)), false);
             }
-            Ask::Download { url, name, mime, body } => self.download_from_page(idx, from, &url, &name, body, &mime),
+            Ask::Download { url, name, mime, body, by, by_local } => self.download_from_page_by(idx, from, Some((&by, by_local)), &url, &name, body, &mime),
             Ask::Notice(text) => {
                 self.notice = Some((text, Some(Instant::now() + NOTICE_STAYS)));
                 self.changed = true;
@@ -322,6 +322,14 @@ impl Browser {
     /// bytes; beyond that the download is refused with a notice. The page's bytes are copied
     /// only once the download is allowed (the host hands them over then).
     pub fn download_from_page(&mut self, idx: usize, from: &str, url: &str, name: &str, body: Option<(u64, u64)>, mime: &str) {
+        self.download_from_page_by(idx, from, None, url, name, body, mime);
+    }
+
+    /// `download_from_page` asked for by the document of origin `by` (and address space) in the
+    /// tab; `None`: by the page at `from` itself (the browser's menu on a link or picture of it;
+    /// one in a frame, whose origin the menu does not know, as a document of no origin).
+    #[allow(clippy::too_many_arguments)]
+    pub fn download_from_page_by(&mut self, idx: usize, from: &str, by: Option<(&str, bool)>, url: &str, name: &str, body: Option<(u64, u64)>, mime: &str) {
         let tab = self.tabs.get(idx).map_or(0, |t| t.id);
         let refuse = |b: &mut Browser, text: &str| {
             b.say(text);
@@ -371,8 +379,16 @@ impl Browser {
         // without a usable suggestion the network stack's name for the response is used
         let id = match Url::parse(url) {
             Ok(u) => {
-                let referrer = Url::parse(from).ok().filter(|r| r.is_http());
-                loader::fetch_download(&self.net, &self.sink, u, referrer, loader::safe_file_name(name), page_made).map(|d| {
+                // who asks: as for every other request of the page (the tab's document is the top)
+                let (tab_doc, tab_local) = self.tabs.get(idx).map_or((String::new(), false), |t| (t.url.clone(), t.doc_local()));
+                let from_origin = Url::parse(from).ok().filter(|f| f.is_http()).map_or_else(|| "null".to_string(), |f| f.origin());
+                let (by, by_local) = by.map_or((from_origin.as_str(), from == tab_doc && tab_local), |(o, l)| (o, l));
+                let asker = loader::download_asker(&tab_doc, tab_local, by, by_local);
+                if asker.is_none() && !loader::is_internal(&tab_doc) {
+                    refuse(self, "Download refused");
+                    return;
+                }
+                loader::fetch_download(&self.net, &self.sink, u, asker.as_ref(), loader::safe_file_name(name), page_made).map(|d| {
                     if self.page_downloads.len() >= 64 {
                         self.page_downloads.remove(0);
                     }

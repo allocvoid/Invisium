@@ -54,6 +54,13 @@ pub(crate) fn is_third_party(top: Option<&Url>, url: &Url) -> bool {
     top.is_some_and(|t| !same_site(t, url))
 }
 
+/// The document that asks has an opaque origin (it is named by an address without one: a
+/// `data:` or sandboxed document): it is of no site, so whatever it asks for is third party
+/// and cross-site, and nothing of it is cached for others (requests, sockets, workers).
+pub(crate) fn of_no_origin(initiator: Option<&Url>) -> bool {
+    initiator.is_some_and(|i| !i.is_http())
+}
+
 /// Applies rules 1–5 and 10 to one hop. Mutates `url` (param stripping, https upgrade) and
 /// returns whether the scheme was upgraded.
 pub(crate) fn check(
@@ -163,6 +170,40 @@ pub(crate) struct Outgoing<'a> {
     pub origin: Option<&'a str>,
     pub cookie: Option<String>,
     pub body: Option<&'a [u8]>,
+    /// For a frame's document sent to a potentially trustworthy address: how the document
+    /// that started the navigation relates to it (`Sec-Fetch-Site`). `None`: no `Sec-Fetch-*`.
+    pub fetch_site: Option<&'static str>,
+}
+
+/// `Sec-Fetch-Site` values, from the closest relation to the farthest.
+pub(crate) const SITES: [&str; 3] = ["same-origin", "same-site", "cross-site"];
+
+/// How the document that started a navigation relates to one address of it: an index into
+/// `SITES`. Same-site is schemeful; an opaque document is cross-site to everything.
+pub(crate) fn site_of(by: &NavInitiator, to: &Url) -> usize {
+    let NavInitiator::Origin(f) = by else { return 2 };
+    if !f.is_http() || !to.is_http() {
+        2
+    } else if f.origin() == to.origin() {
+        0
+    } else if f.scheme() == to.scheme() && crate::psl::same_site(f, to) {
+        1
+    } else {
+        2
+    }
+}
+
+/// A potentially trustworthy address (`https`, or a loopback host): the only kind that is told
+/// `Sec-Fetch-*`.
+pub(crate) fn trustworthy(u: &Url) -> bool {
+    if u.scheme() == "https" {
+        return true;
+    }
+    let h = u.host().trim_start_matches('[').trim_end_matches(']').trim_end_matches('.').to_ascii_lowercase();
+    match h.parse::<std::net::IpAddr>() {
+        Ok(ip) => ip.is_loopback(),
+        Err(_) => h == "localhost" || h.ends_with(".localhost"),
+    }
 }
 
 /// Serialises the request head (and body) with the fixed, machine-independent header set.
@@ -198,6 +239,14 @@ pub(crate) fn build_request(cfg: &NetConfig, o: &Outgoing<'_>) -> Vec<u8> {
     if cfg.send_gpc {
         push("DNT", "1");
         push("Sec-GPC", "1");
+    }
+    // what every current browser says of a frame's document; servers that hand out content
+    // only to be embedded (live code examples) decide by it
+    // (all three or none: only where the relation is known and the address trustworthy)
+    if let (ResourceKind::Frame, Some(site)) = (o.kind, o.fetch_site) {
+        push("Sec-Fetch-Dest", "iframe");
+        push("Sec-Fetch-Mode", "navigate");
+        push("Sec-Fetch-Site", site);
     }
     push("Connection", "keep-alive");
     for (n, v) in o.extra {

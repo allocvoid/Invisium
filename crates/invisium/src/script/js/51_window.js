@@ -146,11 +146,20 @@ function cssEscape(value) {
     print: function () {}, stop: function () {}, focus: function () {}, blur: function () {}, close: function () {},
     open: function () { return null; },
     postMessage: function (data, target, transfer) {
-      // MessagePorts of the transfer list are moved (new objects, as the event's `ports`)
-      var list = target !== null && typeof target === 'object' ? transferList(target.transfer) : transferList(transfer);
+      if (arguments.length < 1) throw new TypeError("Failed to execute 'postMessage' on 'Window': 1 argument required, but only 0 present.");
+      // as to another document: the target origin is checked, the data is a clone, and the
+      // transfer list moves (MessagePorts become new objects, as the event's `ports`)
+      var origin, list;
+      if (target !== undefined && target !== null && typeof target !== 'object') { origin = String(target); list = transferList(transfer); }
+      else { origin = target && target.targetOrigin !== undefined ? String(target.targetOrigin) : '/'; list = transferList(target && target.transfer); }
+      if (n.frameTarget(origin) === null) {
+        throw new DOMException("Failed to execute 'postMessage' on 'Window': Invalid target origin '" + origin + "' in a call to 'postMessage'.", 'SyntaxError');
+      }
       var ports = cloneListPorts(list);
-      if (ports.length) { var box = structuredClone([data, ports], { transfer: ports }); data = box[0]; ports = box[1]; }
-      g.setTimeout(function () { dispatch(g, new MessageEvent('message', { data: data, origin: location.origin, source: g, ports: ports })); }, 0);
+      var box = structuredClone([data, ports], { transfer: list });
+      if (!n.frameSelfMeant(origin)) return;
+      var from = n.frameOrigin();
+      g.setTimeout(function () { dispatch(g, new MessageEvent('message', { data: box[0], origin: from, source: g, ports: box[1] })); }, 0);
     },
     getSelection: function () { return SELECTION; },
     fetch: fetch,
@@ -233,6 +242,17 @@ function cssEscape(value) {
   for (k in classes) tag(k, classes[k]);
   for (k in HTML_CLASSES) tag(k, HTML_CLASSES[k]);
   for (k in globals) hide(g, k, globals[k]);
+  // a document of an opaque origin (sandboxed, `data:`) has no storage
+  ['localStorage', 'sessionStorage'].forEach(function (name) {
+    var store = globals[name];
+    Object.defineProperty(g, name, {
+      get: function () {
+        if (n.frameOrigin() === 'null') throw new DOMException("Failed to read the '" + name + "' property from 'Window': the document's origin is opaque (sandboxed without 'allow-same-origin', or a data: document).", 'SecurityError');
+        return store;
+      },
+      enumerable: false, configurable: true,
+    });
+  });
   for (k in classes) hide(g, k, classes[k]);
   for (k in HTML_CLASSES) hide(g, k, HTML_CLASSES[k]);
   hide(g, 'NodeList', Array);
@@ -241,8 +261,8 @@ function cssEscape(value) {
 
 // Inside a frame, the windows above are other documents.
 if (n.frameDepth() > 0) {
-  Object.defineProperty(g, 'parent', { get: function () { return otherWindow(0, null); }, configurable: true });
-  Object.defineProperty(g, 'top', { get: function () { return otherWindow(n.frameDepth() > 1 ? 1 : 0, null); }, configurable: true });
+  Object.defineProperty(g, 'parent', { get: function () { return upWindow(1); }, configurable: true });
+  Object.defineProperty(g, 'top', { get: windowTop, configurable: true });
 }
 
 // ───────────────────────────── entry points for the engine ─────────────────────────────

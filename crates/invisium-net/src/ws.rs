@@ -147,7 +147,8 @@ pub(crate) async fn handshake(inner: &Inner, req: &WsRequest) -> Result<Establis
     privnet::check_host(guard_local, url.host())?;
     // Scheme rules (HTTPS-only upgrades ws, mixed content), tracker list, third-party policy.
     let upgraded = policy::check(&cfg, &mut url, Some(top), ResourceKind::Xhr)?;
-    let third = policy::is_third_party(Some(top), &url);
+    // (a document of no origin is third party to every site, as for requests)
+    let third = policy::is_third_party(Some(top), &url) || policy::of_no_origin(req.initiator.as_ref());
     let partition = registrable_domain(top.host()).to_string();
     let ctx = Ctx { partition: &partition, url: &url, cross_site: third, top_level_get: false, now: unix_now() };
     let cookies_ok = policy::cookies_allowed(&cfg, third);

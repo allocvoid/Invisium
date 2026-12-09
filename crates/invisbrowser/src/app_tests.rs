@@ -436,3 +436,17 @@ fn a_tab_long_in_the_background_ends_its_pages_and_comes_back() {
     assert!(b.tabs[first].state.nav != 0, "the document is shown again");
     assert!(b.tabs[first].title.contains("About"), "{}", b.tabs[first].title);
 }
+
+#[test]
+fn a_page_never_opens_a_data_document_in_a_tab() {
+    let (mut b, _rx) = browser();
+    let idx = tab_with(&mut b, "<p>page");
+    let (url, tabs) = (b.tabs[idx].url.clone(), b.tabs.len());
+    for (target, new_tab) in [("data:text/html,x", false), (" DATA:text/html,y", true)] {
+        assert_eq!(b.navigate_from_page(idx, "https://example.test/page", target, None, new_tab), None, "{target}");
+    }
+    assert_eq!((b.tabs[idx].url.as_str(), b.tabs.len(), b.tabs[idx].doc_pending), (url.as_str(), tabs, false));
+    // the user may still open one (typed in the address bar)
+    b.navigate(idx, "data:text/html,typed", true, None);
+    assert!(b.tabs[idx].url.starts_with("data:") || b.tabs[idx].doc_pending);
+}

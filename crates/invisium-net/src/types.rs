@@ -198,6 +198,18 @@ pub struct Request {
     pub top_local: bool,
     /// The same for the initiator document.
     pub initiator_local: bool,
+    /// For a frame's document: the document that started the navigation (`Sec-Fetch-Site`).
+    /// `None`: not known, and no `Sec-Fetch-*` header is sent.
+    pub navigated_by: Option<NavInitiator>,
+}
+
+/// The document that started a frame's navigation.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum NavInitiator {
+    /// A document of this origin (an address of it).
+    Origin(Url),
+    /// A document whose origin is opaque (sandboxed, `data:`, ...): `cross-site` to anything.
+    Opaque,
 }
 
 impl Request {
@@ -215,6 +227,7 @@ impl Request {
             initiator: None,
             top_local: false,
             initiator_local: false,
+            navigated_by: None,
         }
     }
 }

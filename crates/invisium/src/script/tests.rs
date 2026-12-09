@@ -2038,7 +2038,7 @@ fn script_starts_downloads_only_in_answer_to_the_user() {
     assert!(t.log.iter().any(|l| l.starts_with("warn: Download of blob:") && l.contains("in answer to the user")), "{:?}", t.log);
     // a click: the anchor (not in the document) is activated while the click is handled
     let blob = match t.p.click(10.0, 10.0, false) {
-        PageAction::Download { url, name, bytes, mime } => {
+        PageAction::Download { url, name, bytes, mime, .. } => {
             assert_eq!((name.as_str(), bytes.as_deref(), mime.as_str()), ("..\\..\\x", Some(&b"payload"[..]), "text/plain"));
             url
         }
@@ -2103,10 +2103,10 @@ fn where_a_download_link_goes_decides_what_it_does() {
     // another origin's file: an ordinary navigation (its server decides)
     assert_eq!(t.p.click(10.0, 10.0, false), PageAction::Navigate { url: "https://other.test/file.zip".into(), new_tab: false });
     // the page's own origin, and data: addresses, are fetched by the embedder as downloads
-    let same = PageAction::Download { url: "https://example.test/files/report.pdf".into(), name: "r.pdf".into(), bytes: None, mime: String::new() };
+    let same = PageAction::Download { url: "https://example.test/files/report.pdf".into(), name: "r.pdf".into(), bytes: None, mime: String::new(), by: "https://example.test".into(), by_local: false };
     assert_eq!(t.p.click(10.0, 50.0, false), same);
     // (the test's address resolver takes only addresses with "://" as absolute)
-    let data = PageAction::Download { url: "data:text/plain,a://b".into(), name: String::new(), bytes: None, mime: String::new() };
+    let data = PageAction::Download { url: "data:text/plain,a://b".into(), name: String::new(), bytes: None, mime: String::new(), by: "https://example.test".into(), by_local: false };
     assert_eq!(t.p.click(10.0, 90.0, false), data);
     // a link in the document, clicked by the user (the engine follows it itself)
     match t.p.click(10.0, 130.0, false) {

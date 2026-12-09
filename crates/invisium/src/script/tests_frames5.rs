@@ -1,0 +1,75 @@
+//! Frames, fifth part: a page never opens a `data:` document in a tab; cookie access is a
+//! question of each document's own origin; a `blob:` document made by an opaque one is opaque.
+
+use super::tests::T;
+use super::tests_frames::{has, inline, run};
+use crate::page::{CookieAccess, Page};
+use std::rc::Rc;
+
+/// Cookie hooks that answer `k=v` whatever the address (so only the engine's own rule keeps
+/// a document from them).
+fn jar() -> CookieAccess {
+    (Rc::new(|_: &str| "k=v".to_string()), Rc::new(|_: &str, _: &str| {}))
+}
+
+#[test]
+fn a_page_never_opens_a_data_document_in_a_tab() {
+    let mut t = T::new("<body style='margin:0'><a id=l href='data:text/html,link'>l</a>
+        <a id=n target=_blank href='data:text/html,tab' style='position:absolute;left:0;top:100px;width:100px;height:20px;display:block'>n</a>
+        <button onclick=\"window.open('data:text/html,popup')\" style='position:absolute;left:0;top:200px;width:100px;height:20px'>b</button>
+        <form id=f action='data:text/html,form'></form>");
+    run(&mut t, 1, 1);
+    for code in ["location.href = 'data:text/html,a';", "location = 'data:text/html,b';", "document.getElementById('f').submit();", "document.getElementById('l').click();"] {
+        t.p.eval(code);
+        run(&mut t, 2, 1);
+        let a = t.p.take_action();
+        assert!(matches!(a, None | Some(crate::page::PageAction::None)), "{code}: {a:?}");
+    }
+    // the user's clicks: a link to a new tab, and a popup opened in answer
+    for y in [110.0, 210.0] {
+        let a = t.p.click(10.0, y, false);
+        run(&mut t, 3, 1);
+        let later = t.p.take_action();
+        assert!(matches!(a, crate::page::PageAction::None | crate::page::PageAction::Redraw) && matches!(later, None | Some(crate::page::PageAction::None)), "{y}: {a:?} {later:?}");
+    }
+    let lines = t.log.iter().filter(|l| l.starts_with("warn: Navigation to data:") && l.contains("may not open a data: address")).count();
+    // (`window.open` opens nothing in this engine yet: no line for it)
+    assert_eq!(lines, 5, "{:#?}", t.log);
+}
+
+#[test]
+fn cookie_access_is_a_question_of_each_documents_own_origin() {
+    let mut t = T::new("");
+    t.p = Page::new("https://example.test/", "<body><iframe id=d src='data:text/html,x'></iframe>", super::tests::join(), (800.0, 600.0), crate::page::PageConfig { scripting: true, ..Default::default() });
+    t.p.set_cookie_access(jar());
+    let r = t.p.take_frame_requests().pop().expect("the data: frame");
+    t.p.frame_loaded(r.node, &r.url, "<script>console.log('data [' + document.cookie + ']');</script><iframe src='https://w.test/x'></iframe>", false);
+    run(&mut t, 1, 2);
+    let d = t.p.frames.get_mut(&r.node).expect("shown");
+    let inner = d.page.take_frame_requests().pop().expect("the web frame inside");
+    d.page.frame_loaded(inner.node, &inner.url, "<script>console.log('web [' + document.cookie + ']');</script>", false);
+    run(&mut t, 3, 2);
+    assert!(has(&t, "log: data []") && has(&t, "log: web [k=v]"), "{:#?}", t.log);
+}
+
+#[test]
+fn a_blob_document_made_by_an_opaque_document_is_opaque() {
+    let maker = "<script>
+        var probe = '<scr' + 'ipt>var o = [];'
+          + 'o.push(\"cookie [\" + document.cookie + \"]\");'
+          + 'try { localStorage.length; o.push(\"storage ok\"); } catch (e) { o.push(\"storage \" + e.name); }'
+          + 'console.log(\"blob doc: \" + o.join(\" | \"));</scr' + 'ipt>';
+        var f = document.createElement('iframe');
+        f.src = URL.createObjectURL(new Blob([probe], { type: 'text/html' }));
+        document.body.appendChild(f);
+        </script>";
+    let mut t = T::new("");
+    t.p = Page::new("https://example.test/", &format!("<body>{}", inline("o", "sandbox='allow-scripts'", maker)), super::tests::join(), (800.0, 600.0), crate::page::PageConfig { scripting: true, ..Default::default() });
+    t.p.set_cookie_access(jar());
+    run(&mut t, 1, 6);
+    assert!(has(&t, "log: blob doc: cookie [] | storage SecurityError"), "{:#?}", t.log);
+    let mut origins = Vec::new();
+    t.p.for_each_page(&mut |p| origins.push((p.frame_depth, p.url.get(..5).unwrap_or("").to_string(), p.origin())));
+    let blob = origins.iter().find(|o| o.0 == 2).unwrap_or_else(|| panic!("{origins:?}"));
+    assert_eq!((blob.1.as_str(), blob.2.as_str()), ("blob:", "null"));
+}

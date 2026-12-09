@@ -46,7 +46,7 @@ pub struct Tab {
     pub(crate) images: std::collections::HashSet<ImageId>,
     /// The documents the browser handed this tab lately: (navigation, who asks for it:
     /// its address, or `invis://internal`). What a page says it is counts for nothing.
-    pub(crate) docs: std::collections::VecDeque<(u64, String)>,
+    pub(crate) docs: std::collections::VecDeque<(u64, String, bool)>,
     /// When the window last sent the tab a press, release, key or text (a user gesture).
     pub(crate) gesture: Option<Instant>,
     /// Since when the tab is in the background (`None`: it is in front).
@@ -77,6 +77,11 @@ impl Tab {
     /// this tab was given lately).
     pub(crate) fn asker(&self, nav: u64) -> Option<&str> {
         self.docs.iter().rev().find(|d| d.0 == nav).map(|d| d.1.as_str())
+    }
+
+    /// The network stack said the tab's current document came from a local address.
+    pub(crate) fn doc_local(&self) -> bool {
+        self.docs.back().is_some_and(|d| d.2)
     }
 
     /// The window sent the tab a user gesture within `GESTURE_FOR`.
@@ -619,7 +624,7 @@ impl Browser {
         if tab.docs.len() >= 8 {
             tab.docs.pop_front();
         }
-        tab.docs.push_back((nav, if internal { "invis://internal".to_string() } else { url.clone() }));
+        tab.docs.push_back((nav, if internal { "invis://internal".to_string() } else { url.clone() }, served_local));
         // a top-level document committed: history (only web addresses; see `library.rs`)
         let tab_id = tab.id;
         if internal {

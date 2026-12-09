@@ -65,6 +65,12 @@ pub(crate) struct TabShare {
     pub pump: Rc<Cell<PumpBudget>>,
     /// The last stamp given to a queued `blob:` load anywhere in the tab.
     pub seq: Rc<Cell<u64>>,
+    /// Messages between documents waiting anywhere in the tab (`page_frame_msgs.rs`).
+    pub msgs: crate::page::frame_msgs::Tally,
+    /// Blank frame documents installed (they have a budget of their own).
+    pub blank_frames: Rc<Cell<usize>>,
+    /// Bytes of `data:` frame addresses held (`page_frames.rs`, `MAX_TAB_DATA_BYTES`).
+    pub data_frames: Rc<Cell<usize>>,
 }
 
 /// One pump's share of `LOADS_PER_PUMP` and `BYTES_PER_PUMP`, for the whole tab. A load the
@@ -671,6 +677,16 @@ impl Page {
                     self.console.push(ConsoleMessage { level: ConsoleLevel::Warn, text });
                 }
                 PageAction::Notice("Cannot open an object address yet".to_string())
+            }
+            // a page never opens a `data:` document in a tab (as browsers refuse it): it would
+            // be a document of no origin that the user did not ask for; the tab stays
+            PageAction::Navigate { url, .. } | PageAction::Submit { url, .. } if url.trim_start().get(..5).is_some_and(|s| s.eq_ignore_ascii_case("data:")) => {
+                let shown: String = url.trim_start().chars().take(60).collect();
+                let text = format!("Navigation to {shown}... refused: a page may not open a data: address in a tab");
+                if self.console.len() < 5000 {
+                    self.console.push(ConsoleMessage { level: ConsoleLevel::Warn, text });
+                }
+                PageAction::None
             }
             _ => a,
         }

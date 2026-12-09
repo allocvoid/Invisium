@@ -508,9 +508,10 @@ impl Page {
         let Some(w) = self.lazy.forget(n) else { return };
         if w.frame {
             // still the frame's address, and still room for a frame
-            let room = self.frames.len() + self.frame_requests.len() + self.blob.frames.len() < super::frames::MAX_FRAMES;
-            if room && self.frame_srcs.get(&n) == Some(&w.url) && !self.frame_requests.iter().any(|r| r.node == n) {
-                self.frame_requests.push(FrameRequest { node: n, url: w.url, body: None });
+            let room = self.real_frames() + self.frame_requests.len() + self.blob.frames.len() < super::frames::MAX_FRAMES;
+            if room && self.frame_srcs.get(&n) == Some(&super::frames::src_key(&w.url)) && !self.frame_requests.iter().any(|r| r.node == n) {
+                let by = self.origin();
+                self.frame_requests.push(FrameRequest { node: n, url: w.url, body: None, by, from: None });
             }
             return;
         }

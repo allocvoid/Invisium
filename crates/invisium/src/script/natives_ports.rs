@@ -121,6 +121,16 @@ impl Message {
     pub(crate) fn rebind(&self, chan: Channel) {
         rebind(&self.keys, chan);
     }
+
+    /// The ports it carries (a message between documents, `page_frame_msgs.rs`).
+    pub(crate) fn ports(&self) -> &[Carried] {
+        &self.ports
+    }
+
+    /// The ports it carries, taken out (it is dropped undelivered).
+    pub(crate) fn take_carried(&mut self) -> Vec<Carried> {
+        std::mem::take(&mut self.ports)
+    }
 }
 
 impl Drop for Message {
@@ -167,8 +177,6 @@ pub(crate) struct PortTable {
     hook: Value,
     /// The ports the message being rebuilt brought (only those may appear in it).
     landing: Vec<u64>,
-    /// The ports of the message to another document being posted (`framePorts`).
-    pub frame_ports: Vec<Carried>,
     /// Messages on channels whose ports are both here (never transferred), by handle, not
     /// rebuilt until their port takes them (`localPut`, `localTake`). Counted in `held`.
     local: HashMap<u32, Message>,
@@ -188,7 +196,6 @@ impl Default for PortTable {
             held: (0, 0),
             hook: Value::Undefined,
             landing: Vec::new(),
-            frame_ports: Vec::new(),
             local: HashMap::new(),
             next_local: 1,
             gc_at: 0,
@@ -449,39 +456,6 @@ pub(crate) fn receive(rt: &mut Runtime, cx: &Cx, mut msg: Message, chan: Option<
     st.clone.ports.landing.clear();
     st.clone.receiving = prev;
     (r, landed)
-}
-
-/// Ports that came with a message from another document: each gets a slot here. Their ids.
-pub(crate) fn land_carried(cx: &Cx, carried: Vec<Carried>, wakes: &mut Vec<u64>) -> Vec<u64> {
-    let (landed, closes) = cx.st.borrow_mut().clone.ports.land(carried);
-    for c in closes {
-        post(cx, c, wakes);
-    }
-    landed
-}
-
-/// `framePorts(ids)`: the ports of a message to another document leave this engine; the
-/// next `framePost` takes them along. False (nothing taken) if one is not here or listed twice.
-fn n_frame_ports(rt: &mut Runtime, cx: &Cx, args: &[Value]) -> NRes {
-    let list = arg(args, 0);
-    let len = rt.get(list, "length").map(|l| rt.to_number(l)).unwrap_or(0.0);
-    let len = if len.is_finite() { (len.max(0.0) as u32).min(MAX_PORTS as u32) } else { 0 };
-    let mut ids = Vec::new();
-    for i in 0..len {
-        let v = rt.get_index(list, i).unwrap_or(Value::Undefined);
-        let x = rt.to_number(v);
-        if x.is_finite() && x >= 0.0 {
-            ids.push(x as u64);
-        }
-    }
-    let mut st = cx.st.borrow_mut();
-    let t = &mut st.clone.ports;
-    if ids.iter().enumerate().any(|(i, id)| !t.holds(*id) || ids[..i].contains(id)) {
-        return Ok(Value::Bool(false));
-    }
-    let carried = t.detach(&ids);
-    t.frame_ports = carried;
-    Ok(Value::Bool(true))
 }
 
 /// Tells script that ports `ids` have messages to take (from inside a native).
@@ -755,7 +729,6 @@ pub(crate) fn install(rt: &mut Runtime, n: Value, cx: &Rc<Cx>) {
         ("portClose", 1, n_port_close),
         ("portHooks", 1, n_port_hooks),
         ("cloneLocal", 4, n_clone_local),
-        ("framePorts", 1, n_frame_ports),
         ("localPut", 4, n_local_put),
         ("localTake", 1, n_local_take),
         ("localDrop", 1, n_local_drop),

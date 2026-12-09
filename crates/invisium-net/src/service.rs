@@ -574,24 +574,36 @@ async fn run(inner: &Inner, req: Request, mut on_head: Option<OnHead>) -> Result
     let mut extra = if script { cors::script_headers(&req.headers) } else { req.headers.clone() };
     let mut chain = cors::Chain::default();
     let mut redirects: u8 = 0;
+    // `Sec-Fetch-Site` of a frame's document: the farthest relation of any hop so far
+    let mut site = 0usize;
     loop {
         // Private-network protection comes first on every hop, in every mode.
         privnet::check_host(guard_local, url.host())?;
         let upgraded = policy::check(&cfg, &mut url, top, req.kind)?;
+        if let Some(by) = &req.navigated_by {
+            site = site.max(policy::site_of(by, &url));
+        }
         if url.scheme() == "data" {
             if script && redirects > 0 {
                 return Err(NetError::Blocked(BlockReason::Cors));
+            }
+            // a redirect never leads to a `data:` document (it would be served as if it came
+            // from the address that redirected)
+            if redirects > 0 {
+                return Err(NetError::Blocked(BlockReason::Scheme));
             }
             let resp = data_response(url, redirects, cfg.max_body_bytes)?;
             return deliver_whole(resp, on_head);
         }
         // Rules 1-3: refuses a hop the script may not make before anything is sent.
         let hop = cors::plan_hop(page, &url, req.mode, req.credentials, chain)?;
+        let opaque_asker = policy::of_no_origin(req.initiator.as_ref());
         let third = policy::is_third_party(top, &url);
         let partition = registrable_domain(top.unwrap_or(&url).host()).to_string();
         let cache_key = url.without_fragment().to_string();
-        // Script requests are never cached: no response crosses (origin, mode, credentials).
-        let cacheable = !script && method == Method::Get && cfg.cache_bytes > 0;
+        // Script requests are never cached: no response crosses (origin, mode, credentials);
+        // nor are those of a document of no origin (it shares no cache with the tab's site).
+        let cacheable = !script && !opaque_asker && method == Method::Get && cfg.cache_bytes > 0;
         if cacheable {
             let hit = lock(&inner.cache).get(&partition, &cache_key, Instant::now());
             if let Some(hit) = hit {
@@ -602,8 +614,11 @@ async fn run(inner: &Inner, req: Request, mut on_head: Option<OnHead>) -> Result
                 return deliver_whole(resp, on_head);
             }
         }
-        let cookies_ok = hop.cookies && policy::cookies_allowed(&cfg, third);
+        // a document of an opaque origin (named by an address without one: `data:`) is of no
+        // site: what it asks for is third party, whatever the address
+        let cookies_ok = hop.cookies && policy::cookies_allowed(&cfg, third || opaque_asker);
         let cross_site = third
+            || opaque_asker
             || (top.is_none() && req.referrer.as_ref().is_some_and(|r| !same_site(r, &url)));
         let ctx = Ctx {
             partition: &partition,
@@ -630,6 +645,7 @@ async fn run(inner: &Inner, req: Request, mut on_head: Option<OnHead>) -> Result
                         origin: Some(origin),
                         cookie: None,
                         body: None,
+                        fetch_site: None,
                     },
                 );
                 let pre = wire.send(&head, false, false).await?.got;
@@ -650,6 +666,11 @@ async fn run(inner: &Inner, req: Request, mut on_head: Option<OnHead>) -> Result
                 origin: hop.origin.as_deref(),
                 cookie,
                 body: body.as_deref(),
+                fetch_site: req
+                    .navigated_by
+                    .as_ref()
+                    .filter(|_| req.kind == ResourceKind::Frame && policy::trustworthy(&url))
+                    .map(|_| policy::SITES[site]),
             },
         );
         let Answer { got, route, local_peer } = wire.send(&head, method == Method::Head, on_head.is_some()).await?;

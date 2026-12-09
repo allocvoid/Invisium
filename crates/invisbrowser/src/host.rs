@@ -541,7 +541,7 @@ impl PageHost {
             PageAction::Submit { url, body, content_type } => Ask::Submit { url, body, content_type },
             PageAction::PickFiles { control, multiple, accept } => Ask::PickFiles { control, multiple, accept },
             PageAction::Notice(t) => Ask::Notice(t),
-            PageAction::Download { url, name, bytes, mime } => {
+            PageAction::Download { url, name, bytes, mime, by, by_local } => {
                 let body = match bytes {
                     Some(b) if self.bodies.len() < MAX_BODIES => {
                         let key = self.key();
@@ -555,7 +555,7 @@ impl PageHost {
                     }
                     None => None,
                 };
-                Ask::Download { url, name, mime, body }
+                Ask::Download { url, name, mime, body, by, by_local }
             }
         };
         self.out.push(FromPage::Action { nav, ask, user });

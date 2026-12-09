@@ -220,7 +220,7 @@ pub fn run(args: &[String]) -> i32 {
                     }
                     _ => (String::new(), None),
                 };
-                if target.is_empty() || script_hops >= 4 || !loader::page_may_open(&page.url, &target) || loader::is_object_address(&target) {
+                if target.is_empty() || script_hops >= 4 || !loader::page_may_open(&page.url, &target) || loader::is_object_address(&target) || loader::is_data_address(&target) {
                     eprintln!("script asked to navigate to {target}; not followed");
                 } else {
                     // leave this page: results still in flight for it are ignored from here on

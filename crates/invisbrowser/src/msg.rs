@@ -202,7 +202,8 @@ pub enum Ask {
     Submit { url: String, body: Option<Vec<u8>>, content_type: Option<String> },
     /// Save `url` as a file. `body`: the page's own bytes (key, length), held by the host
     /// until the browser answers `ToPage::TakeBody`.
-    Download { url: String, name: String, mime: String, body: Option<(u64, u64)> },
+    /// `by`, `by_local`: the asking document's origin and address space (a frame's own).
+    Download { url: String, name: String, mime: String, body: Option<(u64, u64)>, by: String, by_local: bool },
     Notice(String),
     PickFiles { control: NodeId, multiple: bool, accept: String },
 }

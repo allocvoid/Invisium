@@ -115,6 +115,16 @@ mod tests_xpath;
 mod tests_sites4;
 #[cfg(test)]
 mod tests_random;
+#[cfg(test)]
+mod tests_frames;
+#[cfg(test)]
+mod tests_frames2;
+#[cfg(test)]
+mod tests_frames3;
+#[cfg(test)]
+mod tests_frames4;
+#[cfg(test)]
+mod tests_frames5;
 
 pub use host::{ConsoleLevel, ConsoleMessage};
 pub use stop::StopHandle;
@@ -890,22 +900,36 @@ impl ScriptEngine {
         self.release();
     }
 
-    /// A message from another document arrived: its data as JSON text, the sender's origin
-    /// and the frame element it came through (`NO_NODE` = from the document this one is
-    /// framed in).
-    pub fn frame_message(&mut self, json: &str, origin: &str, through: NodeId, ports: Vec<natives_worker::Carried>) {
+    /// A message from another document arrived (see `page_frame_msgs.rs`): rebuilt here and
+    /// dispatched with the sender's origin and where the sender is as seen from here: `up`
+    /// documents above this one, or (`up` 0) down through the frame elements of `path`, the
+    /// first of them in this document.
+    pub(crate) fn frame_message(&mut self, msg: natives_worker::Message, origin: &str, up: u8, path: &[NodeId]) {
         let Some(ex) = self.live() else { return };
+        let chan = natives_clone::ports::port_chan(self.port_key());
+        // (the modules it carries were parked for the sender's channel)
+        msg.rebind(chan);
         let mut wakes = Vec::new();
-        let ids = natives_clone::ports::land_carried(&self.cx, ports, &mut wakes);
-        let j = self.rt.string(json);
-        self.keep(j);
+        let (r, landed) = natives_clone::ports::receive(&mut self.rt, &self.cx, msg, Some(chan), &mut wakes);
+        let (ok, v) = match r {
+            Ok(v) => (true, v),
+            Err(_) => (false, Value::Null),
+        };
+        self.keep(v);
         let o = self.rt.string(origin);
         self.keep(o);
-        let ids: Vec<Value> = ids.into_iter().map(|i| Value::Number(i as f64)).collect();
+        let ids: Vec<Value> = landed.into_iter().map(|i| Value::Number(i as f64)).collect();
         let l = self.rt.array(&ids);
         self.keep(l);
-        let n = wrap(&mut self.rt, &self.cx, through);
-        self.call_export(ex.message, &[j, o, n, l], "message listener");
+        let mut way = Vec::with_capacity(path.len());
+        if let Some(&first) = path.first() {
+            let el = wrap(&mut self.rt, &self.cx, first);
+            way.push(self.keep(el));
+            way.extend(path[1..].iter().map(|&n| Value::Number(n as f64)));
+        }
+        let p = self.rt.array(&way);
+        self.keep(p);
+        self.call_export(ex.message, &[Value::Bool(ok), v, o, Value::Number(up as f64), p, l], "message listener");
         self.release();
         self.port_wake(wakes);
     }

@@ -91,6 +91,8 @@ pub struct PaintOutput {
     pub canvas: Rgba,
     /// What was painted where, in painting order, for hit testing.
     pub hits: HitList,
+    /// The document has a background of its own (else `canvas` is the default, white).
+    pub own_canvas: bool,
 }
 
 #[inline]
@@ -848,7 +850,7 @@ pub fn paint(tree: &mut LayoutTree, input: PaintInput) -> PaintOutput {
 
 /// `paint`, with the document's selection (and find-in-page matches) highlighted.
 pub(crate) fn paint_with<'a>(tree: &mut LayoutTree, input: PaintInput<'a>, sel: Option<&'a crate::page::select::SelPaint<'a>>, find: Option<&'a crate::page::find::FindPaint>) -> PaintOutput {
-    let mut out = PaintOutput { list: DrawList::new(), canvas: Rgba::WHITE, hits: HitList::default() };
+    let mut out = PaintOutput { list: DrawList::new(), canvas: Rgba::WHITE, hits: HitList::default(), own_canvas: false };
     if tree.root == NO_BOX {
         return out;
     }
@@ -874,6 +876,7 @@ pub(crate) fn paint_with<'a>(tree: &mut LayoutTree, input: PaintInput<'a>, sel: 
         }
     }
     let canvas_style = input.styles.rc(tree.boxes[canvas_box as usize].style);
+    out.own_canvas = !canvas_style.background_color.is_transparent();
     if canvas_style.background_color.a == 255 {
         out.canvas = rgba(canvas_style.background_color, 1.0);
     } else if !canvas_style.background_color.is_transparent() {

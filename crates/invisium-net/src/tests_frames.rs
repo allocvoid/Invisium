@@ -295,3 +295,115 @@ fn e9_in_flight_response_stores_nothing_after_clear_site_data() {
     let s = svc.stats();
     assert!(s.cookies == 1 && s.cache_bytes > 0, "{s:?}");
 }
+
+#[test]
+fn frame_documents_say_they_are_for_a_frame_truthfully() {
+    let srv = serve(|h| match path_of(h) {
+        "/r1" => {
+            let port = hdr(h, "Host").and_then(|v| v.rsplit(':').next()).unwrap_or("0").to_string();
+            reply("302 Found", &[("Location", &format!("http://127.0.0.1:{port}/r2"))], "")
+        }
+        "/r2" => {
+            let port = hdr(h, "Host").and_then(|v| v.rsplit(':').next()).unwrap_or("0").to_string();
+            reply("302 Found", &[("Location", &format!("http://a.localhost:{port}/end"))], "")
+        }
+        _ => reply("200 OK", &[], "ok"),
+    });
+    let svc = service(local_cfg());
+    svc.map_host("www.a.localhost", LOCAL);
+    let p = srv.port;
+    let top = format!("http://a.localhost:{p}/top");
+    let by = |u: &str| Some(NavInitiator::Origin(Url::parse(u).unwrap()));
+    let nav = |url: &str, who: Option<NavInitiator>| {
+        let mut r = sub(url, &top, ResourceKind::Frame);
+        r.navigated_by = who;
+        r
+    };
+    let site = |i: usize| hdr(&srv.heads()[i], "Sec-Fetch-Site").map(str::to_string);
+    let a = format!("http://a.localhost:{p}");
+    let cases: Vec<(String, Option<NavInitiator>, Option<&str>)> = vec![
+        // loopback addresses are trustworthy; the relation is to the document that navigated
+        (format!("{a}/f"), by(&a), Some("same-origin")),
+        (format!("http://www.a.localhost:{p}/f"), by(&a), Some("same-site")),
+        (format!("http://b.localhost:{p}/f"), by(&a), Some("cross-site")),
+        (format!("http://127.0.0.1:{p}/f"), by(&a), Some("cross-site")),
+        // a frame navigating itself: its own origin counts, not its embedder's
+        (format!("http://b.localhost:{p}/g"), by(&format!("http://b.localhost:{p}/f")), Some("same-origin")),
+        // an opaque document is cross-site to everything
+        (format!("{a}/f"), Some(NavInitiator::Opaque), Some("cross-site")),
+        // same-site is schemeful
+        (format!("{a}/f"), by(&format!("https://a.localhost:{p}/")), Some("cross-site")),
+        // unknown initiator: nothing at all
+        (format!("{a}/f"), None, None),
+        // plain http to a public name is not trustworthy: nothing at all
+        (format!("http://site-b.test:{p}/f"), by(&a), None),
+    ];
+    for (i, (url, who, want)) in cases.into_iter().enumerate() {
+        assert!(fetch(&svc, nav(&url, who.clone())).is_ok(), "{url}");
+        let h = &srv.heads()[i];
+        assert_eq!(site(i).as_deref(), want, "{url} {who:?}");
+        let dest = (hdr(h, "Sec-Fetch-Dest"), hdr(h, "Sec-Fetch-Mode"));
+        assert_eq!(dest, if want.is_some() { (Some("iframe"), Some("navigate")) } else { (None, None) }, "{url}");
+    }
+    // across redirects the relation only gets farther: a -> 127.0.0.1 -> a stays cross-site
+    let n = srv.heads().len();
+    assert!(fetch(&svc, nav(&format!("{a}/r1"), by(&a))).is_ok());
+    assert_eq!((site(n).as_deref(), site(n + 1).as_deref(), site(n + 2).as_deref()), (Some("same-origin"), Some("cross-site"), Some("cross-site")));
+    // other requests say nothing of the kind
+    let mut img = sub(&format!("{a}/i"), &top, ResourceKind::Image);
+    img.navigated_by = by(&a);
+    assert!(fetch(&svc, img).is_ok());
+    assert!(hdr(srv.heads().last().unwrap(), "Sec-Fetch-Dest").is_none());
+}
+
+#[test]
+fn a_document_of_no_origin_gets_no_same_site_cookies_and_no_redirect_to_data() {
+    let srv = serve(|h| match path_of(h) {
+        "/set" => reply("200 OK", &[("Set-Cookie", "s=1; Path=/; SameSite=Strict"), ("Set-Cookie", "l=1; Path=/; SameSite=Lax")], ""),
+        "/to-data" => reply("302 Found", &[("Location", "data:text/html,<p>moved")], ""),
+        _ => reply("200 OK", &[], "ok"),
+    });
+    let svc = service(local_cfg());
+    let p = srv.port;
+    let top = format!("http://site-a.test:{p}/top");
+    assert!(fetch(&svc, sub(&format!("http://site-a.test:{p}/set"), &top, ResourceKind::Image)).is_ok());
+    let cookie = |i: usize| hdr(&srv.heads()[i], "Cookie").unwrap_or("").to_string();
+    // the tab's own document: both
+    assert!(fetch(&svc, sub(&format!("http://site-a.test:{p}/own"), &top, ResourceKind::Image)).is_ok());
+    let own = cookie(1);
+    assert!(own.contains("s=1") && own.contains("l=1"), "{own}");
+    // a document of an opaque origin in the same tab (a `data:` or sandboxed frame): neither
+    let mut r = sub(&format!("http://site-a.test:{p}/opaque"), &top, ResourceKind::Image);
+    r.initiator = Url::parse("data:,").ok();
+    assert!(fetch(&svc, r).is_ok());
+    let opaque = cookie(2);
+    assert!(!opaque.contains("s=1") && !opaque.contains("l=1"), "{opaque}");
+    // a frame address that redirects to a `data:` document is refused
+    let r = sub(&format!("http://site-a.test:{p}/to-data"), &top, ResourceKind::Frame);
+    assert_eq!(fetch(&svc, r).err(), Some(NetError::Blocked(BlockReason::Scheme)));
+}
+
+#[test]
+fn a_socket_of_a_document_of_no_origin_gets_no_same_site_cookies() {
+    use crate::tests_ws::*;
+    let srv = echo_server();
+    let p = srv.port;
+    let svc = service(local_cfg());
+    let set = serve(|_| reply("200 OK", &[("Set-Cookie", "s=1; Path=/; SameSite=Strict"), ("Set-Cookie", "l=1; Path=/; SameSite=Lax")], ""));
+    fetch(&svc, sub(&set.url("site-a.test", "/"), "http://site-a.test/", ResourceKind::Image)).unwrap();
+    // the tab's own document: both
+    let req = ws_request(&format!("ws://site-a.test:{p}/"), "http://site-a.test/");
+    let (ws1, rx1) = open(&svc, req.clone());
+    opened(&rx1);
+    // a `data:` or sandboxed frame of the same tab, or its worker: neither
+    let mut opaque = req;
+    opaque.initiator = Url::parse("data:,").ok();
+    let (ws2, rx2) = open(&svc, opaque);
+    opened(&rx2);
+    let heads = srv.heads.lock().unwrap().clone();
+    let cookie = |i: usize| hdr(&heads[i], "Cookie").unwrap_or("").to_string();
+    assert!(cookie(0).contains("s=1") && cookie(0).contains("l=1"), "{}", cookie(0));
+    assert!(!cookie(1).contains("s=1") && !cookie(1).contains("l=1"), "{}", cookie(1));
+    assert_eq!(hdr(&heads[1], "Origin"), Some("null"));
+    drop((ws1, ws2));
+}

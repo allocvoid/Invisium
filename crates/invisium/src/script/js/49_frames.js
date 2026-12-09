@@ -1,70 +1,177 @@
-// Other documents: the page this one is framed in, and the pages in its frames.
+// Other documents: the ones this document is framed in, and the ones in its frames.
 //
-// Every document has a script engine of its own, so documents never share objects. The
-// window of another document is a small stand-in that can be sent messages and nothing else,
-// which is what a browser allows across origins anyway.
+// Every document has a script engine of its own, so documents never share objects, whatever
+// their origins. The window of another document is a stand-in that can be sent messages and
+// answers what a browser answers about a window of another origin (closed, length, parent, top,
+// window, self, frames, opener, its frames by index, `location` to navigate it). Reading or
+// writing anything else throws a SecurityError across origins; where both documents are of the
+// same origin (a browser would give full access, which this engine cannot) it reads as
+// undefined and writes are ignored, so unguarded feature checks keep running. For the engine a
+// stand-in is a route: `up` documents above this one, or down through the frame elements of
+// `path` (the first an element of this document, the rest node ids of the documents below).
 
-function WindowStandIn(kind, node) {
-  hide(this, '_k', kind);
-  hide(this, '_n', node);
-}
-WindowStandIn.prototype.postMessage = function (data, target, transfer) {
-  var origin = typeof target === 'string' ? target
-    : (target !== null && typeof target === 'object' && typeof target.targetOrigin === 'string' ? target.targetOrigin : '*');
-  // the MessagePorts of the transfer list go along (as the event's `ports`; the data itself
-  // crosses as JSON and cannot hold them)
-  var list = typeof target === 'string' || target === undefined ? transferList(transfer)
-    : (target !== null && typeof target === 'object' ? transferList(target.transfer) : []);
-  // what can cross is what JSON can carry; functions and symbols cannot be cloned at all
-  var json, bad = false;
-  try {
-    json = JSON.stringify(data === undefined ? { u: 1 } : { d: data }, function (k, v) {
-      if (typeof v === 'function' || typeof v === 'symbol') bad = true;
-      return v;
-    });
-  } catch (e) { bad = true; }
-  if (bad || typeof json !== 'string') throw new DOMException('The object could not be cloned.', 'DataCloneError');
-  var ports = cloneListPorts(list);
-  if (ports.length) {
-    var split = transferPorts(ports);
-    var ok = false;
-    try { ok = n.framePorts(split.ports.map(function (p) { return p._id; })); }
-    finally { transferDone(split.ports, ok); }
-    if (!ok) throw new DOMException('A MessagePort in the transfer list could not be transferred.', 'DataCloneError');
-  }
-  n.framePost(this._k, this._n, json, origin);
-};
-WindowStandIn.prototype.focus = function () {};
-WindowStandIn.prototype.blur = function () {};
-WindowStandIn.prototype.close = function () {};
-Object.defineProperty(WindowStandIn.prototype, 'closed', { get: function () { return false; }, configurable: true });
-Object.defineProperty(WindowStandIn.prototype, 'length', { get: function () { return 0; }, configurable: true });
+var UP_WINDOWS = [];
+// frame element -> { w: its stand-in, deeper: Map(route below it -> stand-in), least recently
+// used first }
+var DOWN_WINDOWS = new WeakMap();
+var MAX_DEEPER = 128;
+var MAX_PATH = 8;
 
-var outerWindows = [null, null];
-
-// kind 0: the parent document, 1: the top document, 2: the document in frame element `node`
-function otherWindow(kind, node) {
-  if (kind === 2) {
-    if (!node._cw) hide(node, '_cw', new WindowStandIn(2, node));
-    return node._cw;
-  }
-  if (!outerWindows[kind]) outerWindows[kind] = new WindowStandIn(kind, null);
-  return outerWindows[kind];
+function crossDocError(what) {
+  return new DOMException("Blocked a frame from accessing '" + what + "' of another document's window: documents do not share objects.", 'SecurityError');
 }
 
-// A message from another document: its data as JSON, the sender's origin, and the frame
-// element it came through (null when it came from the document this one is framed in).
-function frameMessage(json, origin, node, ports) {
-  var box;
+function windowTop() {
+  var d = n.frameDepth();
+  return d > 0 ? upWindow(d) : g;
+}
+
+function standIn(up, path) {
+  var self, loc = null;
+  // anything a cross-origin window does not offer: undefined where the origins are the same
+  var deny = function (k) {
+    if (n.frameSameOrigin(up, path)) return undefined;
+    throw crossDocError(k);
+  };
+  var go = function (url) { n.frameNavigate(up, path, String(url)); };
+  var post = function postMessage(message, targetOrigin, transfer) { frameSend(up, path, message, targetOrigin, transfer, arguments.length); };
+  var noop = function () {};
+  var props = {
+    postMessage: post, focus: noop, blur: noop, close: noop,
+    toString: function toString() { return '[object Window]'; },
+    valueOf: function valueOf() { return self; },
+  };
+  var getters = {
+    closed: function () { return up ? false : n.frameClosed(path); },
+    length: function () { return up ? 0 : n.frameLength(path); },
+    parent: function () {
+      if (up) return up < n.frameDepth() ? upWindow(up + 1) : self;
+      return path.length === 1 ? g : downWindow(path.slice(0, path.length - 1));
+    },
+    top: windowTop,
+    window: function () { return self; },
+    self: function () { return self; },
+    frames: function () { return self; },
+    opener: function () { return null; },
+    location: function () {
+      if (!loc) loc = new Proxy(Object.create(null), {
+        get: function (t, k) {
+          if (k === 'replace' || k === 'assign') return go;
+          if (k === Symbol.toStringTag) return 'Location';
+          if (typeof k !== 'string' || k === 'then') return undefined;
+          return deny('location.' + k);
+        },
+        set: function (t, k, v) {
+          if (k === 'href') { go(v); return true; }
+          if (deny('location.' + String(k)) === undefined) return true;
+        },
+        getPrototypeOf: function () { return null; },
+      });
+      return loc;
+    },
+  };
+  var own = function (k) { return typeof k === 'string' && (Object.prototype.hasOwnProperty.call(props, k) || Object.prototype.hasOwnProperty.call(getters, k)); };
+  var read = function (k) { return Object.prototype.hasOwnProperty.call(props, k) ? props[k] : getters[k](); };
+  // its frames by index (`w[0]`): only below this document is it known which they are
+  var index = function (k) {
+    if (up || path.length >= MAX_PATH) return undefined;
+    var id = n.frameChild(path, +k);
+    return id >= 0 ? downWindow(path.concat([id])) : undefined;
+  };
+  var isIndex = function (k) { return typeof k === 'string' && /^(0|[1-9][0-9]{0,5})$/.test(k); };
+  self = new Proxy(Object.create(null), {
+    get: function (t, k) {
+      if (own(k)) return read(k);
+      if (isIndex(k)) return index(k);
+      if (k === Symbol.toStringTag) return 'Window';
+      // what promise resolution and a few generic checks look for: nothing
+      if (typeof k !== 'string' || k === 'then') return undefined;
+      return deny(k);
+    },
+    set: function (t, k, v) {
+      if (k === 'location') { go(v); return true; }
+      if (deny(String(k)) === undefined) return true;
+    },
+    has: function (t, k) { return own(k) || (isIndex(k) && index(k) !== undefined); },
+    defineProperty: function (t, k) { throw crossDocError(String(k)); },
+    deleteProperty: function (t, k) { throw crossDocError(String(k)); },
+    getOwnPropertyDescriptor: function (t, k) {
+      if (own(k)) return { value: read(k), writable: false, enumerable: false, configurable: true };
+      if (isIndex(k)) { var w = index(k); return w === undefined ? undefined : { value: w, writable: false, enumerable: false, configurable: true }; }
+      if (typeof k !== 'string' || k === 'then') return undefined;
+      return deny(k);
+    },
+    ownKeys: function () { return Object.keys(props).concat(Object.keys(getters)); },
+    getPrototypeOf: function () { return null; },
+    setPrototypeOf: function () { return false; },
+    preventExtensions: function () { return false; },
+  });
+  return self;
+}
+
+function upWindow(k) {
+  if (!UP_WINDOWS[k]) UP_WINDOWS[k] = standIn(k, null);
+  return UP_WINDOWS[k];
+}
+
+function downWindow(path) {
+  var el = path[0], e = DOWN_WINDOWS.get(el);
+  if (!e) { e = { w: null, deeper: new Map() }; DOWN_WINDOWS.set(el, e); }
+  if (path.length === 1) {
+    if (!e.w) e.w = standIn(0, [el]);
+    return e.w;
+  }
+  var key = path.slice(1).join(','), w = e.deeper.get(key);
+  if (w) {
+    // (used again: now the most recent)
+    e.deeper.delete(key);
+  } else {
+    // the least recently used route goes; routes in use stay the same objects
+    if (e.deeper.size >= MAX_DEEPER) e.deeper.delete(e.deeper.keys().next().value);
+    w = standIn(0, path.slice());
+  }
+  e.deeper.set(key, w);
+  return w;
+}
+
+// postMessage(message, targetOrigin, transfer) or postMessage(message, { targetOrigin, transfer })
+// to the document at the end of a route. The data is cloned now; whether the receiver is of the
+// target origin is decided where it is.
+function frameSend(up, path, message, targetOrigin, transfer, argc) {
+  if (argc < 1) throw new TypeError("Failed to execute 'postMessage' on 'Window': 1 argument required, but only 0 present.");
+  var origin, list;
+  // (undefined and null pick the options form, as overload resolution does)
+  if (targetOrigin !== undefined && targetOrigin !== null && typeof targetOrigin !== 'object') {
+    origin = String(targetOrigin);
+    list = transferList(transfer);
+  } else {
+    var opts = targetOrigin === undefined || targetOrigin === null ? {} : targetOrigin;
+    origin = opts.targetOrigin === undefined ? '/' : String(opts.targetOrigin);
+    list = transferList(opts.transfer);
+  }
+  if (n.frameTarget(origin) === null) {
+    throw new DOMException("Failed to execute 'postMessage' on 'Window': Invalid target origin '" + origin + "' in a call to 'postMessage'.", 'SyntaxError');
+  }
+  // nobody there, a target nobody can have, or no room: nothing is cloned or transferred
+  if (!n.frameRoom(up, path, origin)) return;
+  cloneRun(message, list, function (v, buffers, tok, bytes) { return n.framePost(up, path, v, buffers, tok, bytes, origin); });
+}
+
+// A message from another document, rebuilt (`ok` false: it could not be, `messageerror`): its
+// data, the sender's origin, where the sender is (see above) and the ids of the ports it brought.
+function frameMessage(ok, data, origin, up, path, ports) {
   // (every port that landed gets its object, so it can be collected and released)
-  if (ports) ports = ports.map(portObject);
-  try { box = JSON.parse(json); } catch (e) { return; }
-  var ev = new MessageEvent('message', { data: box.d === undefined ? null : box.d, origin: origin, source: node ? otherWindow(2, node) : otherWindow(0, null),
-    ports: ports || [] });
-  if (box.u) Object.defineProperty(ev, 'data', { value: undefined, enumerable: true, configurable: true });
+  ports = ports ? ports.map(portObject) : [];
+  var source = up > 0 ? upWindow(up) : downWindow(path);
+  if (!ok) {
+    dispatch(g, new MessageEvent('messageerror', { data: null, origin: origin, source: source, ports: [] }));
+    return;
+  }
+  var ev = new MessageEvent('message', { data: data, origin: origin, source: source, ports: ports });
+  if (data === undefined) Object.defineProperty(ev, 'data', { value: undefined, enumerable: true, configurable: true });
   dispatch(g, ev);
 }
 
 Object.defineProperty(HTMLIFrameElement.prototype, 'contentWindow', {
-  get: function () { return otherWindow(2, this); }, enumerable: true, configurable: true,
+  get: function () { return this.isConnected ? downWindow([this]) : null; }, enumerable: true, configurable: true,
 });

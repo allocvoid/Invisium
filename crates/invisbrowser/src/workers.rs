@@ -10,7 +10,7 @@ use invisium::page::Page;
 use invisium::script::{ConsoleLevel, ConsoleMessage};
 use invisium::worker::{CloneData, WorkerError, WorkerId, WorkerRequest};
 use invisium::StopHandle;
-use invisium_net::{NetError, NetService, Response, Url, WsEvent};
+use invisium_net::{NetError, NetService, Response, WsEvent};
 use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc::{channel, Sender};
@@ -379,7 +379,8 @@ impl WorkerPool {
             page.worker_failed(id, "too many workers");
             return;
         }
-        let top = Url::parse(&page.url).ok().filter(|u| u.is_http());
+        // (the tab's top as for the page's own requests: `loader::tab_top`)
+        let top = crate::loader::tab_top(&page.url);
         let owner_local = owner_local(page, &req.document_url, top_local);
         let (to, rx) = channel::<ToWorker>();
         let flight = Arc::new(Flight::default());
