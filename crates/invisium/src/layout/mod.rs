@@ -70,6 +70,14 @@ pub const F_BFC: u16 = 256;
 pub const F_POSITIONED: u16 = 512;
 pub const F_GEN_TEXT: u16 = 1024;
 pub const F_CLIP: u16 = 2048;
+/// The alt text of a picture that did not load: a text box (`F_GEN_TEXT`) whose element is the
+/// `<img>` itself.
+pub const F_ALT: u16 = 4096;
+
+/// What the page puts in `LayoutInput::image_sizes` for an `<img>` that failed to load or has no
+/// usable address: its box is then an inline-level block holding its `alt` text (or nothing),
+/// not a replaced box. (Not a real size: no picture is negative.)
+pub const BROKEN_IMAGE: (f32, f32) = (-1.0, -1.0);
 
 #[derive(Clone, Debug)]
 pub struct LBox {

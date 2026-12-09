@@ -170,6 +170,10 @@ impl Page {
         if !named {
             self.img.loads.remove(&n);
             self.lazy_forget(n);
+            // no address at all: nothing to wait for, so its alt text shows (unless the engine's
+            // `data-src` help is about to load something into it)
+            let helped = self.doc.attr(n, crate::atom::a::DATA_SRC).is_some_and(|s| !s.trim().is_empty());
+            self.mark_broken(n, !helped);
             return;
         }
         let Some(url) = abs else {
@@ -270,6 +274,26 @@ impl Page {
         self.img.next_seq += 1;
         let seq = self.img.next_seq;
         self.img.loads.insert(n, ImgLoad { url, state: PENDING, size: (0.0, 0.0), seq });
+        self.mark_broken(n, false);
+    }
+
+    /// Tell layout that `<img>` `n` is a failed picture (it shows its `alt` text, or an empty box
+    /// of its size) or is not any more (a new load started: back to a picture's box). A change
+    /// asks for a partial layout of the element.
+    fn mark_broken(&mut self, n: NodeId, broken: bool) {
+        if self.doc.tag(n) != crate::atom::a::IMG {
+            return;
+        }
+        let was = self.image_sizes.get(&n) == Some(&crate::layout::BROKEN_IMAGE);
+        if broken && !was {
+            self.image_sizes.insert(n, crate::layout::BROKEN_IMAGE);
+        } else if !broken && was {
+            self.image_sizes.remove(&n);
+        } else {
+            return;
+        }
+        self.relayout_node(n);
+        self.dirty_paint = true;
     }
 
     /// An element's image loaded (with its natural size) or failed: queue the event.
@@ -281,6 +305,9 @@ impl Page {
         l.state = if size.is_some() { LOADED } else { BROKEN };
         l.size = size.unwrap_or((0.0, 0.0));
         let seq = l.seq;
+        if size.is_none() {
+            self.mark_broken(n, true);
+        }
         if self.cfg.scripting && self.img.events.len() < 10_000 {
             self.img.events.push((n, seq, size.is_some()));
         }
@@ -470,3 +497,7 @@ impl Page {
         self.img.loads.get(&n).map_or(0, |l| l.seq)
     }
 }
+
+#[cfg(test)]
+#[path = "page_images_tests.rs"]
+mod tests;

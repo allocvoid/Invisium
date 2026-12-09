@@ -143,6 +143,9 @@ fn cancel_mid_body_then_another_request_on_the_same_connection() {
         let mut out = Vec::new();
         h2frame::write_data(&mut out, a.id, &[2u8; 3000], false, 16_384);
         peer.send(&out).await;
+        // These bytes count against the connection window like any other: the peer's own
+        // book-keeping must know, or it later sends 3000 bytes more than the client allows.
+        peer.conn_window -= 3000;
         // A second body that only fits if the cancelled one's bytes were given back.
         let c = conn.clone();
         let next = tokio::spawn(async move { send(&c, req("GET", "/b", b"")).await });

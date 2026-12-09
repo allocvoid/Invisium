@@ -31,7 +31,7 @@ pub(crate) struct Peer<S> {
     /// Every frame the client sent, in order (raw view for constant checks).
     pub log: Vec<Frame>,
     pub client_settings: Vec<(u16, u32)>,
-    conn_window: i64,
+    pub(crate) conn_window: i64,
     initial: i64,
     windows: HashMap<u32, i64>,
     partial: HashMap<u32, TestReq>,

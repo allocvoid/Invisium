@@ -264,6 +264,30 @@ fn build_children(l: &mut Layout, pbox: BoxId, node: NodeId) {
     }
 }
 
+/// An `<img>` that failed (or has no usable address): an inline-level block, as big as its
+/// `width` / `height` say (and clipped to that), holding its `alt` text if it has any. With no
+/// size and no text it has no size at all.
+fn build_broken_image(l: &mut Layout, pbox: BoxId, node: NodeId, sid: StyleId, st: &ComputedStyle, mut flags: u16, inline_level: bool) {
+    let alt = l.doc.attr(node, a::ALT).map(str::trim).unwrap_or("").to_string();
+    flags |= F_BFC;
+    if inline_level {
+        flags |= F_INLINE_LEVEL;
+    }
+    if !st.width.is_auto() || !st.height.is_auto() {
+        flags |= F_CLIP;
+    }
+    let b = push(l, new_box(BoxKind::Block, node, sid, flags));
+    append(l, pbox, b);
+    if !alt.is_empty() {
+        l.tree.gen_text.push(alt);
+        let mut t = new_box(BoxKind::Text, node, sid, F_GEN_TEXT | F_ALT);
+        t.aux = (l.tree.gen_text.len() - 1) as u32;
+        let t = push(l, t);
+        append(l, b, t);
+    }
+    finish_container(l, b);
+}
+
 fn build_element(l: &mut Layout, pbox: BoxId, node: NodeId) {
     let sid = l.styles.id_of(node);
     if sid == NO_STYLE || l.depth >= MAX_BOX_DEPTH {
@@ -303,6 +327,10 @@ fn build_element(l: &mut Layout, pbox: BoxId, node: NodeId) {
         }
     }
     let inline_level = st.display.is_inline_level();
+    if tag == a::IMG && l.image_sizes.get(&node) == Some(&BROKEN_IMAGE) {
+        build_broken_image(l, pbox, node, sid, &st, flags, inline_level);
+        return;
+    }
     if is_replaced(tag) {
         if inline_level {
             flags |= F_INLINE_LEVEL;

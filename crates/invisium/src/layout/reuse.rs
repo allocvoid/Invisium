@@ -130,14 +130,15 @@ pub(crate) fn store_change(old: &StyleStore, new: &StyleStore) -> Result<bool, (
 }
 
 /// Attributes layout never reads: what they change reaches layout only through styles, which
-/// the style comparison sees. Everything else (`src`, `width`, `height`, `value`, `type`,
+/// the style comparison sees (`alt` is not one: a picture that failed to load shows it).
+/// Everything else (`src`, `width`, `height`, `value`, `type`,
 /// `colspan`, `rowspan`, `start`, `viewbox`, `controls`, `slot`, ... and names not known here)
 /// counts as layout input.
 pub(crate) fn style_only_attr(name: &str) -> bool {
     matches!(
         name,
         "class" | "id" | "style" | "title" | "role" | "tabindex" | "lang" | "dir" | "hidden" | "href" | "target" | "rel"
-            | "alt" | "name" | "placeholder" | "checked" | "selected" | "disabled" | "readonly" | "open"
+            | "name" | "placeholder" | "checked" | "selected" | "disabled" | "readonly" | "open"
     ) || name.starts_with("data-")
         || name.starts_with("aria-")
 }
@@ -281,6 +282,8 @@ pub(crate) fn relink(tree: &mut LayoutTree, styles: &mut StyleStore, same_store:
         } else if b.flags & (F_BEFORE | F_AFTER) != 0 {
             let map = if b.flags & F_BEFORE != 0 { &styles.before } else { &styles.after };
             map.get(&b.node).copied().unwrap_or(NO_STYLE)
+        } else if b.flags & F_ALT != 0 {
+            styles.id_of(b.node)
         } else if b.kind == BoxKind::Text {
             styles.id_of(b.aux)
         } else {

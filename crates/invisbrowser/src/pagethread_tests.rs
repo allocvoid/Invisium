@@ -334,7 +334,11 @@ fn a_slow_window_never_has_more_than_the_limit_in_flight() {
     let mut server = GlServer::new(in_flight.clone());
     server.queue(vec![GlCall::Create { seq: 1 }]);
     let until = Instant::now() + Duration::from_secs(20);
-    while !page.is_finished() || server.backlog() || from.try_iter().peekable().peek().is_some() {
+    loop {
+        // Read "finished" BEFORE draining: everything the page sent happened before it
+        // finished, so the drain below sees all of it (a peek on the channel would take
+        // a message off and lose it).
+        let finished = page.is_finished();
         for m in from.try_iter() {
             if let FromPage::Gl(calls) = m {
                 server.queue(calls);
@@ -343,6 +347,9 @@ fn a_slow_window_never_has_more_than_the_limit_in_flight() {
         let mut b = Budget::new();
         server.serve(Some(&dev), &mut b, &mut |_| {});
         assert!(in_flight.load(Ordering::SeqCst) <= most);
+        if finished && !server.backlog() {
+            break;
+        }
         assert!(Instant::now() < until, "the page never finished");
     }
     page.join().unwrap();
