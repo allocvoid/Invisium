@@ -41,7 +41,8 @@ pub(crate) struct PoolKey {
     /// The proxy's credentials: SOCKS credentials select the stream isolation on a Tor SOCKS
     /// port, so connections made with different ones are never interchangeable.
     pub auth: ProxyAuth,
-    /// Tor isolation key (top-level site), empty otherwise.
+    /// Privacy partition (top-level site) on every route, so no connection is shared between
+    /// sites; on Tor with site isolation off, "*" (the Tor isolation key).
     pub isolation: String,
 }
 

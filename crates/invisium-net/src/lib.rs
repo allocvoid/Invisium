@@ -117,3 +117,5 @@ mod tests_url;
 mod tests_ws;
 #[cfg(test)]
 mod tests_ws_policy;
+#[cfg(test)]
+mod tests_netfix;

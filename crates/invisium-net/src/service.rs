@@ -213,7 +213,14 @@ impl NetService {
             self.inner.resolver.clear();
         }
         lock(&self.inner.cache).trim(config.cache_bytes);
+        // Cookies or cache kept across a route change (e.g. direct, then Tor) would link the
+        // sessions on either side of it. Cleared here so no caller can forget it.
+        let route_changed = cur.proxy != config.proxy;
         *cur = config;
+        drop(cur);
+        if route_changed {
+            self.clear_site_data();
+        }
     }
 
     pub fn fetch(
@@ -672,7 +679,9 @@ async fn run(inner: &Inner, req: Request, mut on_head: Option<OnHead>) -> Result
             top_level_get: top.is_none() && method == Method::Get,
             now: unix_now(),
         };
-        let isolation = if cfg.tor_isolate_by_site { partition.as_str() } else { "*" };
+        // Also the pool partition: off Tor, idle connections are never shared between top-level
+        // sites either (a third party embedded on two sites would see both on one connection).
+        let isolation = if cfg.tor_isolate_by_site || cfg.proxy != ProxyConfig::Tor { partition.as_str() } else { "*" };
         let wire = Wire { inner, cfg: &cfg, generation, url: &url, isolation, guard_local, upgraded };
         let referer = crate::referrer::referer(cfg.referrer, req.referrer.as_ref(), req.referrer_policy, &url);
         if let Some(origin) = hop.origin.as_deref() {
@@ -868,10 +877,25 @@ enum Transacted {
     Open(Head, Framing),
 }
 
+/// Prefix of the error `transact` gives when sending the request failed (see `h1_write_failed`).
+const H1_WRITE_FAILED: &str = "write failed: ";
+
+/// The request could not be sent on its connection, so the server cannot have acted on it.
+fn h1_write_failed(e: &NetError) -> bool {
+    matches!(e, NetError::Connect(m) if m.starts_with(H1_WRITE_FAILED))
+}
+
+/// The connection was found closed before any response byte: a failed write, EOF before the
+/// status line, or a failed read (reset). Not a timeout.
+fn h1_closed(e: &NetError) -> bool {
+    h1_write_failed(e)
+        || matches!(e, NetError::Protocol(m) if m == "connection closed before response" || m.starts_with("read failed: "))
+}
+
 async fn transact(c: &mut Conn, head: &[u8], head_req: bool, max: usize, open: bool) -> Result<Transacted, NetError> {
     let io = &mut c.reader.io;
-    io.write_all(head).await.map_err(|e| NetError::Connect(format!("write failed: {e}")))?;
-    io.flush().await.map_err(|e| NetError::Connect(format!("write failed: {e}")))?;
+    io.write_all(head).await.map_err(|e| NetError::Connect(format!("{H1_WRITE_FAILED}{e}")))?;
+    io.flush().await.map_err(|e| NetError::Connect(format!("{H1_WRITE_FAILED}{e}")))?;
     if open {
         let h = read_final_head(&mut c.reader, false).await?;
         let f = body_framing(&h, head_req)?;
@@ -991,6 +1015,7 @@ async fn exchange(w: &Wire<'_>, head: &[u8], head_req: bool, open: bool) -> Resu
     // Waits for another request's dial at most once: if that dial failed, requests dial on
     // their own instead of one after the other.
     let mut waited = false;
+    let mut stale_replayed = false;
     let mut full_since: Option<std::time::Instant> = None;
     loop {
         if h2_ok {
@@ -1032,7 +1057,12 @@ async fn exchange(w: &Wire<'_>, head: &[u8], head_req: bool, open: bool) -> Resu
                     inner.add_bytes(c.reader.received - before);
                     return Err(e);
                 }
-                Err(_) => {}
+                // A stale keep-alive connection (the server closed it while idle: EOF, reset or
+                // a failed write, no response byte) is the ordinary case: the request goes again
+                // on another connection, once for an unsafe method. Never after a timeout or any
+                // other error: the server may have the request and be acting on it.
+                Err(e) if !h1_closed(&e) || !(replays.safe || !stale_replayed) => return Err(e),
+                Err(_) => stale_replayed = true,
             }
         }
         let mut turn = None;

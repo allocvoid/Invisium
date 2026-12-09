@@ -190,13 +190,26 @@ impl CookieJar {
         if (c.secure && !secure_origin) || (c.same_site == SameSite::None && !c.secure) {
             return;
         }
-        if (c.name.starts_with("__Secure-") || c.name.starts_with("__Host-")) && !c.secure {
+        // The prefixes are matched without regard to case (RFC 6265bis 4.1.3).
+        let prefixed = |p: &str| c.name.get(..p.len()).is_some_and(|n| n.eq_ignore_ascii_case(p));
+        if (prefixed("__Secure-") || prefixed("__Host-")) && !c.secure {
             return;
         }
-        if c.name.starts_with("__Host-") && (!c.host_only || c.path != "/") {
+        if prefixed("__Host-") && (!c.host_only || c.path != "/") {
             return;
         }
         let list = self.parts.entry(ctx.partition.to_string()).or_default();
+        // A non-secure origin may not shadow a Secure cookie of that name whose domain matches
+        // either way and whose path the new one's path matches (RFC 6265bis 5.7 step 16).
+        let shadows = |o: &Cookie| {
+            o.secure
+                && o.name == c.name
+                && (domain_match(&o.domain, &c.domain) || domain_match(&c.domain, &o.domain))
+                && path_match(&c.path, &o.path)
+        };
+        if !secure_origin && list.iter().any(shadows) {
+            return;
+        }
         let existing = list
             .iter()
             .position(|o| o.name == c.name && o.domain == c.domain && o.path == c.path);

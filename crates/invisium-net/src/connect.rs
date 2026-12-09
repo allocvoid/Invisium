@@ -119,7 +119,7 @@ pub(crate) fn pool_key(url: &Url, cfg: &NetConfig, isolation: &str) -> PoolKey {
         port: url.port_or_default(),
         proxy,
         auth,
-        isolation: if cfg.proxy == ProxyConfig::Tor { isolation.to_string() } else { String::new() },
+        isolation: isolation.to_string(),
     }
 }
 
