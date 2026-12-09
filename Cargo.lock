@@ -2424,6 +2424,17 @@ name = "invisium-draw"
 version = "0.1.0"
 
 [[package]]
+name = "invisium-fuzz"
+version = "0.1.0"
+dependencies = [
+ "invisium",
+ "invisium-js",
+ "invisium-net",
+ "invisium-regex",
+ "invisium-wasm",
+]
+
+[[package]]
 name = "invisium-gfx"
 version = "0.1.0"
 dependencies = [

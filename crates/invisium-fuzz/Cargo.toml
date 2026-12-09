@@ -1,0 +1,13 @@
+[package]
+name = "invisium-fuzz"
+description = "Invisium: a small fuzzer of our own for the parsers of untrusted input"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+invisium = { path = "../invisium" }
+invisium-js = { path = "../invisium-js" }
+invisium-regex = { path = "../invisium-regex" }
+invisium-wasm = { path = "../invisium-wasm" }
+invisium-net = { path = "../invisium-net" }

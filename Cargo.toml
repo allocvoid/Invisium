@@ -12,6 +12,7 @@ members = [
     "crates/invisium-canvas", # 2D canvas: state machine and software rasteriser
     "crates/invisium-wasm",   # WebAssembly: decoder, validator, interpreter
     "crates/invisium-media",  # media playback: own demuxers and player core, OS decoders
+    "crates/invisium-fuzz",   # own fuzzer: finds crashes in parsers of untrusted input
     "crates/invis-chrome",    # browser chrome UI kit + internal pages
     "crates/invisbrowser",    # the browser application
 ]
