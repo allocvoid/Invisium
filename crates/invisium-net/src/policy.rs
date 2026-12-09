@@ -214,7 +214,9 @@ pub(crate) fn build_request(cfg: &NetConfig, o: &Outgoing<'_>) -> Vec<u8> {
     if cfg.generic_accept_language {
         push("Accept-Language", ACCEPT_LANGUAGE);
     }
-    push("Accept-Encoding", ACCEPT_ENCODING);
+    // (media is asked for as sent, as other browsers do: a stream and `Range` offsets count
+    // the bytes of the file itself; see `stream.rs`, `range.rs`)
+    push("Accept-Encoding", if o.kind == ResourceKind::Media { "identity" } else { ACCEPT_ENCODING });
     if let Some(r) = &o.referer {
         push("Referer", r);
     }

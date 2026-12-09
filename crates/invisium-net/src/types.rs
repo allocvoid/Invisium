@@ -280,6 +280,10 @@ pub enum BodyTarget {
     File { path: std::path::PathBuf, progress: Box<dyn FnMut(u64) + Send> },
     /// Drop the body and finish with `NetError::Cancelled`.
     Discard,
+    /// Deliver the body as sent, in pieces, to the `BodyReader` paired with this sink, as fast
+    /// as its credit allows (`stream.rs`); `done` gets an empty `Response.body` at the end. Not
+    /// under the whole-body cap; never cached. A content-encoded body fails with `Protocol`.
+    Stream(crate::stream::StreamSink),
 }
 
 #[derive(Clone, Debug)]

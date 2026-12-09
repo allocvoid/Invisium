@@ -24,8 +24,10 @@ mod pool;
 mod privnet;
 mod proxy;
 mod psl;
+mod range;
 mod referrer;
 mod service;
+mod stream;
 mod tor;
 mod types;
 mod url;
@@ -35,8 +37,10 @@ mod wssession;
 
 pub use filename::sanitize_file_name;
 pub use psl::{registrable_domain, same_site};
+pub use range::{check_range, ByteRange, RangeReply};
 pub use referrer::at_most as referrer_at_most;
 pub use service::{NetService, RequestHandle};
+pub use stream::{body_stream, BodyReader, StreamChunk, StreamSink};
 pub use types::*;
 pub use url::{form_urlencode, parse_data_url, percent_decode, scheme_of, Url, UrlError};
 pub use ws::WsHandle;
@@ -105,6 +109,8 @@ mod tests_policy;
 mod tests_privnet;
 #[cfg(test)]
 mod tests_service;
+#[cfg(test)]
+mod tests_stream;
 #[cfg(test)]
 mod tests_url;
 #[cfg(test)]

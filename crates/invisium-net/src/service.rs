@@ -22,7 +22,7 @@ use crate::types::*;
 use crate::url::{parse_data_url, Url};
 use crate::ws::WsHandle;
 use crate::netdebug::{self, netlog};
-use crate::{download, filename, framing};
+use crate::{download, filename, framing, range, stream};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, RwLock};
 use std::time::Instant;
@@ -643,7 +643,9 @@ async fn run(inner: &Inner, req: Request, mut on_head: Option<OnHead>) -> Result
         let cache_key = url.without_fragment().to_string();
         // Script requests are never cached: no response crosses (origin, mode, credentials);
         // nor are those of a document of no origin (it shares no cache with the tab's site).
-        let cacheable = !script && !opaque_asker && method == Method::Get && cfg.cache_bytes > 0;
+        let cacheable = !script && !opaque_asker && method == Method::Get && cfg.cache_bytes > 0
+            // (a range request neither takes the whole resource from the cache nor stores a part)
+            && !range::asks(&req.headers);
         if cacheable {
             let hit = lock(&inner.cache).get(&partition, &cache_key, Instant::now());
             if let Some(hit) = hit {
@@ -766,6 +768,8 @@ async fn run(inner: &Inner, req: Request, mut on_head: Option<OnHead>) -> Result
         if req.kind == ResourceKind::Frame && !framing::allowed(got.headers(), &url, top) {
             return Err(NetError::Blocked(BlockReason::Framing));
         }
+        // A `206` is a part: accepted only when it matches the range asked for (`range.rs`).
+        range::check_response(&req.headers, status, got.headers())?;
         // `local_peer` is the address actually connected to, never one the name merely
         // resolves to; proxy and Tor connections are never local.
         let served_local = route == Route::Direct && local_peer;
@@ -784,6 +788,11 @@ async fn run(inner: &Inner, req: Request, mut on_head: Option<OnHead>) -> Result
                 BodyTarget::File { path, progress } => {
                     // Written as it arrives, never cached, never held whole in memory.
                     download::to_file(inner, open, &headers, &path, progress, cfg.max_body_bytes).await?;
+                    return Ok(response(url, status, visible, Vec::new(), redirects, route, served_local));
+                }
+                BodyTarget::Stream(sink) => {
+                    // Delivered as the reader's credit allows, never cached, never held whole.
+                    stream::to_stream(inner, open, &headers, sink).await?;
                     return Ok(response(url, status, visible, Vec::new(), redirects, route, served_local));
                 }
             },
@@ -845,6 +854,10 @@ fn deliver_whole(resp: Response, on_head: Option<OnHead>) -> Result<Response, Ne
         BodyTarget::Discard => Err(NetError::Cancelled),
         BodyTarget::File { path, progress } => {
             download::write_whole(&path, &resp.body, progress)?;
+            Ok(Response { body: Vec::new(), ..resp })
+        }
+        BodyTarget::Stream(sink) => {
+            stream::write_whole(&resp.body, sink);
             Ok(Response { body: Vec::new(), ..resp })
         }
     }
