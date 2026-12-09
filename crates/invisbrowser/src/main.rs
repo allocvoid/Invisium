@@ -57,6 +57,17 @@ mod worker_thread;
 mod workers;
 #[cfg(test)]
 mod workers_tests;
+mod app_dropdown;
+mod app_history;
+mod tab_history;
+mod app_pending;
+mod host_history;
+mod host_keys;
+mod host_redraw;
+#[cfg(test)]
+mod pagefix_tests;
+#[cfg(test)]
+mod pagefix_model_tests;
 
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();

@@ -73,7 +73,7 @@ pub(crate) fn net_bytes(ev: &NetEvent) -> usize {
 pub(crate) fn is_input(m: &ToPage) -> bool {
     matches!(
         m,
-        ToPage::Pointer(_) | ToPage::Wheel { .. } | ToPage::WheelSeen { .. } | ToPage::Text(_) | ToPage::Key(_) | ToPage::KeyScroll(_) | ToPage::Caret(_) | ToPage::ScrollTo { .. } | ToPage::EditKey { .. } | ToPage::Paste(_) | ToPage::Clicks(_)
+        ToPage::Pointer(_) | ToPage::Wheel { .. } | ToPage::WheelSeen { .. } | ToPage::Text(_) | ToPage::Key(_) | ToPage::KeyScroll(_) | ToPage::Caret(_) | ToPage::ScrollTo { .. } | ToPage::EditKey { .. } | ToPage::Paste(_) | ToPage::Clicks(_) | ToPage::KeyDown { .. } | ToPage::KeyUp(_) | ToPage::DropdownPick { .. }
     )
 }
 
@@ -247,6 +247,15 @@ impl PageThread {
                     return;
                 }
                 self.viewport = Some(v);
+            }
+            // a new document starts with the page area as it is now, not one held back
+            ToPage::Load(_) => {
+                if let Some((w, h, raster_scale)) = self.held_viewport.take() {
+                    self.viewport = Some((w, h, raster_scale));
+                    if self.to.send(ToPage::Viewport { w, h, raster_scale }).is_err() {
+                        self.gone = true;
+                    }
+                }
             }
             ToPage::Tick { frame: true, .. } if self.frame_out => return,
             ToPage::Tick { frame: true, .. } => self.frame_out = true,

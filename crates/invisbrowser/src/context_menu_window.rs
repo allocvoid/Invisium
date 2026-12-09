@@ -87,6 +87,9 @@ impl App {
     /// A key: while the menu is open every key is the menu's; the menu key and Shift+F10 open
     /// it (at the pointer over the page, else at the page's top-left corner). True if taken.
     pub(super) fn menu_key(&mut self, key: &WKey) -> bool {
+        if self.dropdown_lets_through(key) {
+            return false;
+        }
         if !matches!(key, WKey::Named(NamedKey::Shift | NamedKey::Control | NamedKey::Alt | NamedKey::Super | NamedKey::Meta)) {
             self.hide_tooltip();
         }
@@ -98,6 +101,9 @@ impl App {
                 WKey::Named(NamedKey::End) => Some(Key::End),
                 WKey::Named(NamedKey::Enter) => Some(Key::Enter),
                 WKey::Named(NamedKey::Escape) => Some(Key::Escape),
+                WKey::Named(NamedKey::PageUp) => Some(Key::PageUp),
+                WKey::Named(NamedKey::PageDown) => Some(Key::PageDown),
+                WKey::Character(c) => c.chars().next().map(Key::Char),
                 _ => None,
             };
             if let Some(k) = k {
@@ -133,6 +139,9 @@ impl App {
 
     /// The user picked an item (`Action::MenuPick`).
     pub(super) fn menu_pick(&mut self, id: u32) {
+        if self.dropdown_pick(id) {
+            return;
+        }
         if self.browser.context_pick(id, &mut self.clip) == Picked::OpenFind {
             self.chrome.open_find();
             crate::find::action(&mut self.browser, Action::FindOpen);
@@ -143,6 +152,9 @@ impl App {
     /// arrived opens one, unless a menu is open (its rows never change). True if the menu
     /// changed.
     pub(super) fn menu_news(&mut self) -> bool {
+        if let Some(changed) = self.dropdown_news() {
+            return changed;
+        }
         let mut changed = false;
         // (the address field's menu is not about the page: a page change leaves it open)
         if self.chrome.menu_is_open() && !self.chrome.address_menu_open() && !self.browser.ctx.shown.as_ref().is_some_and(|s| self.browser.context_current(s)) {

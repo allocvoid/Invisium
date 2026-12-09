@@ -211,6 +211,8 @@ class EventTarget {
     list.push(entry);
     // the window scrolls by itself unless a wheel listener might cancel it (page_scroll.rs)
     if ((type === 'wheel' || type === 'mousewheel') && n.wheelListen) n.wheelListen(entry.passive);
+    // and scrolls by key unless a key listener might cancel it (page_keys.rs)
+    if ((type === 'keydown' || type === 'keypress') && !entry.passive && n.keyListen) n.keyListen();
     if (isObj && opts.signal && typeof opts.signal.addEventListener === 'function') {
       var self = this;
       opts.signal.addEventListener('abort', function () { self.removeEventListener(type, cb, capture); });

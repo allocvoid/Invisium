@@ -525,7 +525,7 @@ impl Page {
 
     /// What an action taken inside a frame means for this page: following a link there loads
     /// another document into the frame; only a new tab is the embedder's business.
-    fn frame_action(&mut self, node: NodeId, action: PageAction) -> PageAction {
+    pub(crate) fn frame_action(&mut self, node: NodeId, action: PageAction) -> PageAction {
         // what the frame's effective sandbox does not allow does not happen
         let (flags, by, from) = match self.frames.get(&node) {
             Some(f) => {
@@ -577,7 +577,7 @@ impl Page {
         true
     }
 
-    fn focused_frame(&mut self) -> Option<&mut Page> {
+    pub(crate) fn focused_frame(&mut self) -> Option<&mut Page> {
         if self.focus_frame == NO_NODE {
             return None;
         }

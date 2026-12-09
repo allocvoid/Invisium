@@ -150,6 +150,18 @@ pub enum ToPage {
     /// "Save image" on a `blob:` picture (`save_image.rs`): the page hands the bytes the
     /// address names over as a download (`Ask::Download`, no suggested name).
     SaveImage { url: String },
+    /// A key went down (one the browser's own controls did not take): `keydown`, and
+    /// `keypress` if it types `text`. Sent before what the key does (`Text`, `Key`, `EditKey`,
+    /// `KeyScroll`), which the host drops if the page cancelled it (`host_keys.rs`).
+    KeyDown { key: invisium::page::KeyIn, text: Option<String> },
+    /// The key came up: `keyup`.
+    KeyUp(invisium::page::KeyIn),
+    /// Back / Forward to entry `sid` of the document shown (`app_history.rs`): no load.
+    /// `seq` numbers the moves within one document (what it says before is stale).
+    Traverse { nav: u64, sid: u32, url: String, seq: u64 },
+    /// What became of drop-down list `token` of document `nav` (`app_dropdown.rs`): the
+    /// option picked, or None (closed).
+    DropdownPick { nav: u64, token: u64, index: Option<u32> },
 }
 
 /// A finished picture of the page the tab shows.
@@ -277,6 +289,24 @@ pub enum FromPage {
     /// The `title` under the pointer after a move (`Page::title_at`; the page's word, bounded
     /// again by the window), for the window's tooltip (`status_line.rs`).
     Tooltip(Option<String>),
+    /// Document `nav` changed its address without a load (a fragment, `pushState`): a new
+    /// history entry `sid` or the current one changed (`app_history.rs`). The page's word:
+    /// `user` is believed only after input the window sent, the address only if the document
+    /// may have it.
+    /// `traversal`: the last `ToPage::Traverse` `seq` the document had heard.
+    SameDoc { nav: u64, nav_to: invisium::page::SameDocNav, user: bool, traversal: u64 },
+    /// Document `nav` asks for a drop-down list (`app_dropdown.rs`): untrusted text.
+    Dropdown { nav: u64, ask: Box<invisium::page::DropdownAsk> },
+    /// `history.go(delta)` (also back / forward) from document `nav` (`app_history.rs`).
+    HistoryGo { nav: u64, delta: i32 },
+    /// The next navigation or submission document `nav` asks for replaces its history entry
+    /// (`Page::take_nav_replace`; the window still judges it: `app_history.rs`). `explicit`:
+    /// `location.replace` / `reload()`; otherwise only because the document was still loading.
+    NavReplace { nav: u64, explicit: bool },
+    /// The host shows document `nav` now (after `Shown`): the navigation is done.
+    Committed { nav: u64 },
+    /// The host dropped document `nav` before showing it (`ToPage::CancelLoads`, or a newer one).
+    Dropped { nav: u64 },
 }
 
 const _: fn() = || {

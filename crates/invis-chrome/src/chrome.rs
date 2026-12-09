@@ -11,6 +11,8 @@ pub(crate) mod findbar;
 pub(crate) mod menu_popup;
 pub(crate) mod address_menu;
 pub(crate) mod tooltip;
+pub(crate) mod menu_list;
+pub(crate) mod edit_alias;
 
 const ICON_MORE: &str = "\u{E712}";
 const TOR_W_ON: f32 = 52.0;
@@ -204,8 +206,13 @@ impl Chrome {
 
     /// Window size in logical pixels. Returns the rectangle left for page content.
     pub fn layout(&mut self, width: f32, height: f32) -> Rect {
+        let (w, h) = (self.w, self.h);
         self.w = if width.is_finite() { width.max(0.0) } else { 0.0 };
         self.h = if height.is_finite() { height.max(0.0) } else { 0.0 };
+        // a page's list belongs where it was opened: a new window size closes it
+        if (self.w, self.h) != (w, h) && self.menu_is_list() {
+            self.close_menu();
+        }
         self.content_rect()
     }
 
@@ -628,6 +635,11 @@ impl Chrome {
         if self.library_key(key, mods, o) {
             return;
         }
+        // Shift+Insert, Ctrl+Insert, Shift+Delete (`chrome/edit_alias.rs`)
+        if let Some(c) = edit_alias::clipboard_alias(key, mods).filter(|_| self.focused) {
+            let (k, m) = edit_alias::as_ctrl(c);
+            return self.on_key(&k, m, state, shaper, clipboard, o);
+        }
         match key {
             Key::Char(c) if mods.ctrl && !mods.alt => match c.to_ascii_lowercase() {
                 't' => act(Action::NewTab, o),
@@ -654,6 +666,8 @@ impl Chrome {
                     o.consumed = true;
                 }
                 'a' | 'c' | 'x' | 'v' if self.focused => self.clipboard_key(c.to_ascii_lowercase(), shaper, clipboard, o),
+                // the field has no undo: taken, so a page field never gets them
+                'z' | 'y' if self.focused => o.consumed = true,
                 _ => {}
             },
             Key::Tab if mods.ctrl => {

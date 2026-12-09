@@ -610,3 +610,33 @@ fn tick_animates_caret_and_spinner() {
     let st = rig.st.clone();
     assert!(!rig.c.tick(1000, &st));
 }
+
+#[test]
+fn the_browser_fields_take_the_other_clipboard_keys_and_undo_themselves() {
+    // address field: Shift+Insert pastes, Ctrl+Insert copies, Shift+Delete cuts, Ctrl+Z / Ctrl+Y
+    // are taken (and do nothing); none falls through to the page
+    let mut rig = focused_rig("abc");
+    rig.cb.0 = Some("XY".into());
+    rig.ctrl('a');
+    assert!(rig.shift(Key::Insert).consumed);
+    assert_eq!(rig.field(), "XY", "the selected text was replaced by the paste");
+    rig.ctrl('a');
+    rig.cb.0 = None;
+    assert!(rig.ctrl_key(Key::Insert).consumed);
+    assert_eq!(rig.cb.0.as_deref(), Some("XY"));
+    rig.cb.0 = None;
+    assert!(rig.shift(Key::Delete).consumed);
+    assert_eq!((rig.field(), rig.cb.0.as_deref()), ("", Some("XY")));
+    assert!(rig.ctrl('z').consumed && rig.ctrl('y').consumed);
+    // the find field does the same
+    let mut rig = Rig::new(1000.0, 700.0, 1);
+    rig.ctrl('f');
+    rig.cb.0 = Some("needle".into());
+    assert!(rig.shift(Key::Insert).consumed);
+    assert_eq!(rig.c.find_text(), "needle");
+    assert!(rig.ctrl('a').consumed);
+    rig.cb.0 = None;
+    assert!(rig.shift(Key::Delete).consumed);
+    assert_eq!((rig.c.find_text(), rig.cb.0.as_deref()), ("", Some("needle")));
+    assert!(rig.ctrl_key(Key::Insert).consumed);
+}

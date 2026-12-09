@@ -71,6 +71,7 @@ fn app_with(threads: bool) -> App {
         news_flag: Arc::new(std::sync::atomic::AtomicBool::new(false)),
         shooting: false,
         doc_bars: scroll_drag::DocBars::default(),
+        page_keys: window_keys::PageKeys::default(),
     }
 }
 
@@ -362,7 +363,7 @@ fn alt_left_right_navigate_and_arrows_in_the_bars_never_scroll() {
     a.doc_bars.goal_x = None;
     // Alt+Right / Alt+Left: forward / back, and nothing scrolls sideways as well
     let idx = a.browser.active;
-    a.browser.tabs[idx].history = vec!["invis://newtab".into(), "invis://newtab".into()];
+    a.browser.tabs[idx].history = vec!["invis://newtab".to_string(), "invis://newtab".to_string()].into();
     a.browser.tabs[idx].pos = 0;
     key(&mut a, NamedKey::ArrowRight, true);
     assert_eq!(a.browser.tabs[idx].pos, 1, "forward");
@@ -384,4 +385,270 @@ fn alt_left_right_navigate_and_arrows_in_the_bars_never_scroll() {
     }
     assert!(a.doc_bars.goal_x.is_none() && a.scroll_goal.is_none());
     assert_eq!(scroll(&a), (0.0, 0.0));
+}
+
+/// What a page's key listeners logged (they write it into the title).
+fn key_log(a: &App) -> String {
+    a.browser.tabs[a.browser.active].title.clone()
+}
+
+fn press(a: &mut App, k: WKey, text: Option<&str>) {
+    a.key(&k, text);
+    a.page_key_up(&k, None);
+}
+
+const KEYS: &str = "<body style='margin:0'><input id=f><div style='height:5000px'></div><script>var log = [];\
+    ['keydown', 'keypress', 'keyup', 'input'].forEach(function (t) { document.addEventListener(t, function (e) {\
+      log.push(t + ':' + (e.key || e.data) + ':' + e.target.nodeName); document.title = log.join(' ');\
+      if (e.key === 'ArrowDown' || e.key === 'x') e.preventDefault(); }); });";
+
+#[test]
+fn keys_reach_the_page_without_focus_and_a_cancelled_one_does_nothing() {
+    let mut a = app(&format!("{KEYS}</script>"));
+    press(&mut a, WKey::Character("q".into()), Some("q"));
+    assert_eq!(key_log(&a), "keydown:q:BODY keypress:q:BODY keyup:q:BODY");
+    // the page cancels ArrowDown: the document stays; PageDown it lets through
+    press(&mut a, WKey::Named(NamedKey::ArrowDown), None);
+    a.page_news();
+    glide(&mut a);
+    assert_eq!(scroll(&a).1, 0.0, "a cancelled key does not scroll");
+    press(&mut a, WKey::Named(NamedKey::PageDown), None);
+    // (the page hands back what it did not scroll: the window glides it)
+    a.page_news();
+    glide(&mut a);
+    a.browser.frame_active();
+    assert!(scroll(&a).1 > 100.0, "{:?}", scroll(&a));
+    assert!(key_log(&a).ends_with("keydown:ArrowDown:BODY keyup:ArrowDown:BODY keydown:PageDown:BODY keyup:PageDown:BODY"), "{}", key_log(&a));
+}
+
+#[test]
+fn typing_in_a_field_fires_the_key_chain_and_a_cancelled_key_types_nothing() {
+    let mut a = app(&format!("{KEYS} document.getElementById('f').focus();</script>"));
+    assert!(a.browser.tabs[a.browser.active].state.text_focus);
+    a.play_keys(&[crate::edit_keys::KeyStep::Text("xy".into())]);
+    assert_eq!(key_log(&a), "keydown:x:INPUT keyup:x:INPUT keydown:y:INPUT keypress:y:INPUT input:y:INPUT keyup:y:INPUT");
+}
+
+#[test]
+fn the_first_document_of_a_window_sees_its_page_area() {
+    let mut a = app_with(false);
+    // the window's size before any frame was drawn (`resumed`)
+    a.fit_page_area(500.0, 600.0, 1.0);
+    let (vw, vh) = a.browser.viewport;
+    assert!(vw <= 500.0 && vw > 300.0 && vh < 600.0, "{vw}x{vh}");
+    open(&mut a, "<body><script>document.title = innerWidth + 'x' + innerHeight + ' ' + matchMedia('(max-width: 600px)').matches;</script>");
+    assert_eq!(key_log(&a), format!("{vw}x{vh} true"));
+}
+
+const PICK: &str = "<body style='margin:0'><select id=s style='display:block;width:200px;height:30px'>\
+    <option>Apple</option><option disabled>Banana</option><option>Cherry</option><option>Damson</option></select>\
+    <script>var s = document.getElementById('s'), log = []; ['input', 'change'].forEach(function (t) {\
+    s.addEventListener(t, function () { log.push(t + ':' + s.value); document.title = log.join(' '); }); });</script>";
+
+fn click_page(a: &mut App, x: f32, y: f32) {
+    a.cursor = (a.page_rect.x + x, a.page_rect.y + y);
+    a.mouse_down(WButton::Left);
+    a.mouse_up(MouseButton::Left);
+    a.page_news();
+    a.menu_news();
+}
+
+#[test]
+fn a_drop_down_opens_a_list_the_window_draws_and_keys_pick_from_it() {
+    let mut a = app(PICK);
+    click_page(&mut a, 20.0, 15.0);
+    let m = a.chrome.menu_rect().expect("the window drew a list");
+    assert!((m.y - (a.page_rect.y + 30.0)).abs() < 1.0 && m.w >= 200.0 - invis_chrome::LIST_GAP, "under the select (a gap from the page area's edge): {m:?}");
+    let labels: Vec<String> = a.chrome.menu_entries().iter().map(|e| format!("{e:?}")).collect();
+    assert_eq!(labels.len(), 4);
+    assert!(labels[1].contains("Banana") && labels[1].contains("enabled: false"), "{labels:?}");
+    // Down skips the disabled option, a letter jumps, Enter picks
+    a.key(&WKey::Named(NamedKey::ArrowDown), None);
+    assert_eq!(a.chrome.menu_selected(), Some(2));
+    a.key(&WKey::Character("d".into()), None);
+    a.key(&WKey::Named(NamedKey::Enter), None);
+    a.page_news();
+    a.menu_news();
+    assert!(!a.chrome.menu_is_open());
+    assert_eq!(key_log(&a), "input:Damson change:Damson");
+    // Escape closes it and changes nothing
+    click_page(&mut a, 20.0, 15.0);
+    assert!(a.chrome.menu_is_open());
+    a.key(&WKey::Named(NamedKey::Escape), None);
+    a.menu_news();
+    a.page_news();
+    assert!(!a.chrome.menu_is_open() && a.browser.ctx.dropdown.shown.is_none());
+    assert_eq!(key_log(&a), "input:Damson change:Damson");
+}
+
+#[test]
+fn a_page_cannot_open_a_list_by_itself_or_answer_for_the_user() {
+    let mut a = app(PICK);
+    let idx = a.browser.active;
+    let nav = a.browser.tabs[idx].state.nav;
+    let ask = invisium::page::DropdownAsk { token: 1, rect: (0.0, 0.0, 10.0, 10.0), options: vec![("x".into(), true)], selected: None, keyboard: false };
+    a.browser.dropdown_ask(idx, nav, ask);
+    a.menu_news();
+    assert!(!a.chrome.menu_is_open(), "no user input: no list");
+    // a pick the list did not offer
+    click_page(&mut a, 20.0, 15.0);
+    assert!(a.chrome.menu_is_open());
+    assert!(a.dropdown_pick(crate::app_dropdown::PICK_BASE + 1));
+    a.page_news();
+    assert!(!key_log(&a).contains("change"), "a disabled option is not picked: {}", key_log(&a));
+}
+
+#[test]
+fn a_list_never_leaves_the_page_area() {
+    let mut a = app("<body style='margin:0'><select style='position:fixed;left:0;top:0;width:100%;height:100%;opacity:0'>\
+        <option>https://bank.example/ (secure)</option></select>");
+    click_page(&mut a, 300.0, 300.0);
+    let m = a.chrome.menu_rect().expect("a list");
+    let p = a.page_rect;
+    assert!(m.y >= p.y && m.x >= p.x && m.right() <= p.right() && m.bottom() <= p.bottom(), "{m:?} outside {p:?}");
+}
+
+#[test]
+fn keys_typed_into_the_browser_reach_no_page_and_make_no_gesture() {
+    let mut a = app(&format!("{KEYS}</script>"));
+    let idx = a.browser.active;
+    a.browser.tabs[idx].gesture = None;
+    a.chrome.focus_address(true);
+    press(&mut a, WKey::Named(NamedKey::Shift), None);
+    press(&mut a, WKey::Named(NamedKey::F2), None);
+    a.mods.ctrl = true;
+    press(&mut a, WKey::Character("k".into()), None);
+    a.mods.ctrl = false;
+    assert!(!key_log(&a).contains("key"), "{}", key_log(&a));
+    assert!(a.browser.tabs[idx].gesture.is_none());
+    // with the page area in front again the page hears keys
+    click_page(&mut a, 300.0, 300.0);
+    assert!(!a.chrome.address_focused());
+    press(&mut a, WKey::Named(NamedKey::F2), None);
+    assert!(key_log(&a).contains("keydown:F2"), "{}", key_log(&a));
+}
+
+#[test]
+fn a_key_comes_up_in_the_document_that_heard_it_go_down() {
+    let mut a = app(&format!("{KEYS}</script>"));
+    let first = a.browser.active;
+    let k = WKey::Character("q".into());
+    a.key(&k, Some("q"));
+    let second = open(&mut a, &format!("{KEYS}</script>"));
+    a.page_key_up(&k, None);
+    assert!(a.browser.tabs[first].title.ends_with("keyup:q:BODY"), "{}", a.browser.tabs[first].title);
+    assert!(!a.browser.tabs[second].title.contains("keyup"), "{}", a.browser.tabs[second].title);
+}
+
+#[test]
+fn browser_shortcuts_close_a_list_and_act_and_late_asks_are_dropped() {
+    let mut a = app(PICK);
+    let tabs = a.browser.tabs.len();
+    click_page(&mut a, 20.0, 15.0);
+    assert!(a.chrome.menu_is_list());
+    // an ask that comes while the list is open opens nothing later
+    let idx = a.browser.active;
+    let nav = a.browser.tabs[idx].state.nav;
+    let ask = invisium::page::DropdownAsk { token: 99, rect: (0.0, 0.0, 10.0, 10.0), options: vec![("late".into(), true)], selected: None, keyboard: false };
+    a.browser.dropdown_ask(idx, nav, ask);
+    a.menu_news();
+    // Ctrl+T: the list closes and a new tab opens
+    a.mods.ctrl = true;
+    a.key(&WKey::Character("t".into()), None);
+    a.mods.ctrl = false;
+    a.menu_news();
+    assert!(!a.chrome.menu_is_open(), "the late ask did not open");
+    assert!(a.browser.ctx.dropdown.shown.is_none() && a.browser.ctx.dropdown.ready.is_none());
+    assert_eq!(a.browser.tabs.len(), tabs + 1, "the shortcut acted");
+}
+
+#[test]
+fn a_list_then_the_address_menu_then_the_page_menu_each_keep_their_own_picks() {
+    let mut a = app(PICK);
+    click_page(&mut a, 20.0, 15.0);
+    assert!(a.chrome.menu_is_list());
+    // the address field's menu opens in its place
+    let fonts = a.browser.fonts.clone();
+    a.chrome.focus_address(true);
+    a.chrome.open_address_menu(60.0, 20.0, false, &mut *fonts.borrow_mut(), &mut a.clip);
+    a.menu_news();
+    assert!(a.chrome.address_menu_open(), "the address menu stays");
+    assert!(a.browser.ctx.dropdown.shown.is_none(), "the list is over");
+    a.key(&WKey::Named(NamedKey::Escape), None);
+    a.menu_news();
+    // the list again, then a right-click on the page: its menu opens and its pick is its own
+    click_page(&mut a, 20.0, 15.0);
+    assert!(a.chrome.menu_is_list());
+    a.cursor = (a.page_rect.x + 300.0, a.page_rect.y + 300.0);
+    a.mouse_down(WButton::Right);
+    a.mouse_down(WButton::Right);
+    a.mouse_up(MouseButton::Right);
+    a.page_news();
+    a.menu_news();
+    assert!(a.chrome.menu_is_open() && !a.chrome.menu_is_list(), "the page menu is open");
+    assert!(a.browser.ctx.shown.is_some() && a.browser.ctx.dropdown.shown.is_none());
+    let id = a.chrome.menu_entries().iter().find_map(|e| match e { invis_chrome::MenuEntry::Item { id, enabled: true, .. } => Some(*id), _ => None }).unwrap();
+    a.menu_pick(id);
+    assert!(a.browser.ctx.shown.is_none(), "the page menu's pick went to it");
+    a.page_news();
+    assert!(!key_log(&a).contains("change"));
+}
+
+const FIELD: &str = "<body style='margin:0'><input id=f><script>var log = [];\
+    function note(s) { log.push(s); document.title = log.join(' '); }\
+    var f = document.getElementById('f'); f.addEventListener('blur', function () { note('blur'); });\
+    ['input', 'keydown', 'paste'].forEach(function (t) { document.addEventListener(t, function () { note(t); }); });\
+    f.focus();</script>";
+
+#[test]
+fn nothing_meant_for_a_browser_field_reaches_the_page_and_moving_the_keyboard_is_no_gesture() {
+    let mut a = app(FIELD);
+    let idx = a.browser.active;
+    a.page_news();
+    assert!(a.browser.tabs[idx].state.text_focus, "{}", key_log(&a));
+    invis_chrome::Clipboard::set(&mut a.clip, "PASTED");
+    a.browser.tabs[idx].gesture = None;
+    // while the address field has the keyboard, nothing that carries keys, text, the clipboard
+    // or an edit gets through (the page's field still has its own focus here)
+    a.chrome.focus_address(true);
+    a.to_active(ToPage::Paste("evil".into()));
+    a.to_active(ToPage::Text("t".into()));
+    a.to_active(ToPage::EditKey { key: invisium::page::EditKey::SelectAll, ctrl: true, shift: false });
+    a.to_active(ToPage::Key(PageKey::Backspace));
+    a.to_active(ToPage::KeyScroll(invisium::page::ScrollKey::Down));
+    a.page_news();
+    assert!(!key_log(&a).contains("input") && !key_log(&a).contains("paste"), "{}", key_log(&a));
+    assert!(a.browser.tabs[idx].gesture.is_none());
+    // back to the page, then Ctrl+L: the page hears its field lose the keyboard, and that is no
+    // gesture
+    a.key(&WKey::Named(NamedKey::Escape), None);
+    assert!(!a.chrome.address_focused());
+    a.browser.tabs[idx].gesture = None;
+    a.mods.ctrl = true;
+    a.key(&WKey::Character("l".into()), None);
+    a.mods.ctrl = false;
+    a.page_news();
+    assert!(a.chrome.address_focused());
+    assert!(key_log(&a).contains("blur"), "{}", key_log(&a));
+    assert!(a.browser.tabs[idx].gesture.is_none(), "a blur is no gesture");
+    // the older clipboard keys and undo stay in the browser's fields
+    let before = key_log(&a);
+    for (k, ctrl, shift) in [(NamedKey::Insert, false, true), (NamedKey::Insert, true, false), (NamedKey::Delete, false, true)] {
+        (a.mods.ctrl, a.mods.shift) = (ctrl, shift);
+        a.key(&WKey::Named(k), None);
+    }
+    a.mods.shift = false;
+    a.mods.ctrl = true;
+    for c in ["z", "y"] {
+        a.key(&WKey::Character(c.into()), None);
+    }
+    a.key(&WKey::Character("f".into()), None);
+    a.mods.ctrl = false;
+    a.mods.shift = true;
+    a.key(&WKey::Named(NamedKey::Insert), None);
+    a.mods.shift = false;
+    assert_eq!(a.chrome.find_text(), "PASTED", "Shift+Insert pastes into the find field");
+    a.page_news();
+    assert_eq!(key_log(&a), before);
+    assert!(a.browser.tabs[idx].gesture.is_none());
 }

@@ -91,12 +91,20 @@ fn n_wheel_listen(rt: &mut Runtime, cx: &Cx, args: &[Value]) -> NRes {
     Ok(Value::Undefined)
 }
 
+/// keyListen(): a `keydown` / `keypress` listener that may cancel was added (never forgotten:
+/// scrolling keys then go through the page first, `page_keys.rs`)
+fn n_key_listen(_rt: &mut Runtime, cx: &Cx, _args: &[Value]) -> NRes {
+    cx.st.borrow_mut().page.inner.keys_cancel = true;
+    Ok(Value::Undefined)
+}
+
 pub(crate) fn install(rt: &mut Runtime, n: Value, cx: &Rc<Cx>) {
     let table: &[(&str, u32, Native)] = &[
         ("scrollPos", 1, n_scroll_pos),
         ("scrollSet", 4, n_scroll_set),
         ("scrollInto", 4, n_scroll_into),
         ("wheelListen", 1, n_wheel_listen),
+        ("keyListen", 0, n_key_listen),
     ];
     for &(name, arity, f) in table {
         def(rt, n, cx, name, arity, f);

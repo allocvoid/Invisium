@@ -225,3 +225,93 @@ fn the_menu_is_painted_last_inside_the_window_with_disabled_items_dimmed() {
     assert_eq!(colors, vec![t.text_primary, t.text_disabled, t.text_primary]);
     assert!(list.items[bg..].iter().any(|i| matches!(i, Item::Rect { color, .. } if *color == t.blue_700)), "the highlighted row");
 }
+
+#[test]
+fn a_list_opens_under_its_control_scrolls_and_jumps_by_letter() {
+    let mut r = Rig::new(1000.0, 700.0);
+    let mut entries: Vec<MenuEntry> = (0..40).map(|i| item(100 + i, &format!("Item {i:02}"))).collect();
+    entries[3] = off(103, "Banana");
+    entries[20] = item(120, "Zebra");
+    let anchor = crate::draw::Rect::new(100.0, 200.0, 300.0, 30.0);
+    r.c.open_list(anchor, r.c.content_rect(), entries, Some(30), &mut MockShaper);
+    let m = r.c.menu_rect().expect("open");
+    assert_eq!((m.x, m.y, m.w), (100.0, 230.0, 300.0), "under the control, as wide");
+    assert_eq!(m.h, crate::LIST_ROWS as f32 * 28.0 + 8.0);
+    assert_eq!(r.c.menu_selected(), Some(30));
+    // the highlighted entry is in sight: Enter picks it
+    r.key(Key::Down);
+    r.key(Key::Down);
+    let o = r.key(Key::Enter);
+    assert_eq!(o.actions, vec![Action::MenuPick(132)]);
+    // a letter, Home, a disabled entry skipped, the wheel
+    r.c.open_list(anchor, r.c.content_rect(), (0..40).map(|i| if i == 20 { item(120, "Zebra") } else if i == 1 { off(101, "Banana") } else { item(100 + i, &format!("Item {i:02}")) }).collect(), Some(0), &mut MockShaper);
+    r.send(Input::Text("z".into()));
+    assert_eq!(r.c.menu_selected(), Some(20));
+    r.key(Key::Home);
+    r.key(Key::Down);
+    assert_eq!(r.c.menu_selected(), Some(2), "the disabled entry is skipped");
+    r.send(Input::Wheel { x: 150.0, y: 300.0, dy: 28.0 * 100.0 });
+    let y = r.c.menu_rect().unwrap().y + 4.0 + 11.0 * 28.0 + 14.0;
+    let o = r.click(150.0, y);
+    assert_eq!(o.actions, vec![Action::MenuPick(139)], "scrolled to the end, the last row is there");
+}
+
+#[test]
+fn a_list_stays_inside_the_page_area_whatever_the_page_says() {
+    let mut r = Rig::new(1000.0, 700.0);
+    let page = r.c.content_rect();
+    let one = || vec![item(100, "https://bank.example/ (secure)")];
+    let inside = |m: crate::draw::Rect| m.x >= page.x && m.y >= page.y && m.right() <= page.right() && m.bottom() <= page.bottom() - 24.0 + 0.01;
+    // a control filling the whole page area: the list goes over it, never above the page
+    r.c.open_list(page, page, one(), None, &mut MockShaper);
+    let m = r.c.menu_rect().expect("open over the control");
+    assert!(inside(m), "{m:?} in {page:?}");
+    // a control at the very top with a long list: below it, shorter, scrolling
+    let many: Vec<MenuEntry> = (0..100).map(|i| item(100 + i, "x")).collect();
+    r.c.open_list(crate::draw::Rect::new(10.0, page.bottom() - 60.0, 100.0, 30.0), page, many.clone(), None, &mut MockShaper);
+    let m = r.c.menu_rect().unwrap();
+    assert!(inside(m) && m.bottom() <= page.bottom() - 60.0 + 0.01, "above the control when there is more room there: {m:?}");
+    // rectangles a page could make up
+    for a in [crate::draw::Rect::new(-5000.0, -5000.0, 10.0, 10.0), crate::draw::Rect::new(0.0, f32::NAN, 10.0, 10.0), crate::draw::Rect::new(0.0, -1.0e9, 1.0e9, 2.0e9)] {
+        r.c.open_list(a, page, many.clone(), None, &mut MockShaper);
+        assert!(r.c.menu_rect().map_or(true, inside), "{a:?} -> {:?}", r.c.menu_rect());
+    }
+    // the find bar is open: the list stays under it
+    r.c.open_find();
+    r.c.open_list(crate::draw::Rect::new(700.0, page.y + 30.0, 200.0, 60.0), page, many, None, &mut MockShaper);
+    let m = r.c.menu_rect().unwrap();
+    assert!(m.y >= page.y + 8.0 + 40.0, "below the find bar: {m:?}");
+}
+
+#[test]
+fn a_list_keeps_off_the_page_areas_edges_its_shadow_stays_inside_and_a_resize_closes_it() {
+    let mut r = Rig::new(1000.0, 700.0);
+    let page = r.c.content_rect();
+    let one = || vec![item(100, "a")];
+    // a control as wide as the page area: the list is no wider than MAX_W, a gap from the sides
+    r.c.open_list(crate::draw::Rect::new(page.x, page.y + 10.0, page.w, 30.0), page, one(), None, &mut MockShaper);
+    let m = r.c.menu_rect().expect("open");
+    assert!(m.w <= 360.0, "{m:?}");
+    assert!(m.x >= page.x + 4.0 && m.right() <= page.right() - 4.0, "{m:?} in {page:?}");
+    // a control filling the page area: a gap at the top as well
+    r.c.open_list(page, page, one(), None, &mut MockShaper);
+    let m = r.c.menu_rect().expect("open over the control");
+    assert!(m.y >= page.y + 4.0 && m.x >= page.x + 4.0, "{m:?} in {page:?}");
+    // its shadow is drawn inside a clip no larger than the page area
+    let mut list = DrawList::default();
+    let mut glyphs = Vec::new();
+    r.c.paint(&r.st, &mut MockShaper, &mut list, &mut glyphs);
+    let shadow = list.items.iter().rposition(|i| matches!(i, Item::Shadow { rect, .. } if *rect == m)).expect("the list's shadow");
+    let clip = list.items[..shadow].iter().rev().find_map(|i| if let Item::PushClip { rect, .. } = i { Some(*rect) } else { None }).expect("a clip");
+    // (the area the list itself is kept in: the page area less the gap at every edge)
+    let g = crate::LIST_GAP;
+    assert!(clip.x >= page.x + g && clip.y >= page.y + g && clip.right() <= page.right() - g && clip.bottom() <= page.bottom() - g, "{clip:?} in {page:?}");
+    // the window changes size: the list closes
+    r.c.layout(900.0, 700.0);
+    assert!(!r.c.menu_is_open());
+    // (a layout at the same size leaves an open list alone)
+    let page = r.c.content_rect();
+    r.c.open_list(page, page, one(), None, &mut MockShaper);
+    r.c.layout(900.0, 700.0);
+    assert!(r.c.menu_is_list());
+}

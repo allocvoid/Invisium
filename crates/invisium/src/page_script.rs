@@ -462,6 +462,11 @@ impl Page {
                 self.script_redraw = true;
             }
         }
+        // `location.hash` from script: its target now (`page_history.rs`)
+        if std::mem::take(&mut self.hist.frag_due) {
+            self.go_to_fragment();
+            self.script_redraw = true;
+        }
         if let Some(n) = fx.focus {
             // the script-side focus() already told listeners
             if self.focus != n {
@@ -495,15 +500,21 @@ impl Page {
             }
         }
         self.pending_downloads.extend(fx.downloads);
+        // (which of these replace the document's entry: `HistState::replace_url`)
+        let loading = !self.hist.load_over;
         if let Some(nav) = fx.navigate {
-            let _ = nav.replace;
+            self.hist.replace_url = (nav.replace || loading).then(|| (nav.url.clone(), nav.replace));
             self.pending_action = Some(PageAction::Navigate { url: nav.url, new_tab: false });
         }
         if fx.reload {
+            self.hist.replace_url = Some((self.url.clone(), true));
             self.pending_action = Some(PageAction::Navigate { url: self.url.clone(), new_tab: false });
         }
         if let Some((form, submitter)) = fx.submit {
             let action = self.submit_now(form, submitter);
+            if let PageAction::Submit { url, .. } = &action {
+                self.hist.replace_url = loading.then(|| (url.clone(), false));
+            }
             if action != PageAction::None {
                 self.pending_action = Some(action);
             }
@@ -550,7 +561,7 @@ impl Page {
         ran |= self.process_modules();
         ran |= self.pump_frames(now_ms);
         ran |= self.route_ports();
-        if self.script.is_none() {
+        if !self.boot_for_handler_attrs() {
             return ran;
         }
         if self.lifecycle == 0 && self.scripts.is_empty() && self.module_queue.is_empty() {
@@ -561,6 +572,7 @@ impl Page {
         if self.lifecycle == 1 && self.scripts.is_empty() && self.pending_stylesheets() == 0 {
             self.lifecycle = 2;
             self.script(|e| e.ready("complete"));
+            self.hist.load_over = true;
             ran = true;
         }
         let due = self.script.as_ref().and_then(|e| e.next_timer()).map_or(false, |d| d <= now_ms);

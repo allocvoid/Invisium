@@ -125,6 +125,9 @@ mod tests_frames3;
 mod tests_frames4;
 #[cfg(test)]
 mod tests_frames5;
+#[cfg(test)]
+mod tests_pagefix;
+mod natives_history;
 
 pub use host::{ConsoleLevel, ConsoleMessage};
 pub use stop::StopHandle;
@@ -382,6 +385,7 @@ impl ScriptEngine {
             natives_ns::install(&mut rt, n, &cx);
             natives_xpath::install(&mut rt, n, &cx);
             natives_compress::install(&mut rt, n, &cx);
+            natives_history::install(&mut rt, n, &cx);
         }
         natives_sockets::install(&mut rt, n, &cx);
         natives_blob::install(&mut rt, n, &cx);

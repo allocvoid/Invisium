@@ -275,6 +275,16 @@ return {
     if ((type === 'scroll' || type === 'scrollend') && target !== null) { init.bubbles = target === document; init.cancelable = false; }
     // the wheel: `data` carries "deltaY deltaX"; `key` 'passive' when the window already scrolled
     if (type === 'wheel') { var wd = String(init.data).split(' '); init.deltaY = +wd[0] || 0; init.deltaX = +wd[1] || 0;init.cancelable = init.key !== 'passive'; delete init.data; delete init.key; }
+    // history (page_history.rs): `data` the entry's number; `key` / `data` the old and new address
+    if (type === 'popstate') { var hs = historyStates[+init.data]; init.state = hs === undefined ? null : hs; init.bubbles = false; delete init.data; }
+    if (type === 'hashchange') { init.oldURL = init.key; init.newURL = init.data; init.bubbles = false; delete init.key; delete init.data; }
+    // keys from the window: `data` carries "code|keyCode|charCode|repeat|location" (page_keys.rs)
+    if ((type === 'keydown' || type === 'keyup' || type === 'keypress') && typeof init.data === 'string') {
+      var kd = init.data.split('|');
+      init.code = kd[0]; init.keyCode = +kd[1] || 0; init.charCode = +kd[2] || 0; init.repeat = kd[3] === '1'; init.location = +kd[4] || 0;
+      init.which = type === 'keypress' ? init.charCode : init.keyCode;
+      delete init.data;
+    }
     return trusted(target === null ? g : target, type, init);
   },
   // the pointer moved, a button changed, or it left the page (see pointerInput)

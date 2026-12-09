@@ -22,7 +22,7 @@ pub struct Tab {
     pub url: String,
     /// Latest navigation generation; results from older ones are ignored.
     pub nav: u64,
-    pub history: Vec<String>,
+    pub history: crate::tab_history::TabHistory,
     pub pos: usize,
     pub blocked: u32,
     pub zoom: f32,
@@ -55,6 +55,10 @@ pub struct Tab {
     /// whether the new list was shown yet; its `Shown` keeps the notice, and once it is laid
     /// out it returns there (`downloads_view.rs`).
     pub(crate) keep_view: Option<((f32, f32), bool)>,
+    /// Which history entries belong to which document (`app_history.rs`).
+    pub(crate) same_doc: crate::app_history::SameDocLog,
+    /// The navigation under way and the way back from it (`app_pending.rs`).
+    pub(crate) pending: crate::app_pending::Pending,
 }
 
 /// How long after the window sent input a page's request counts as the user's.
@@ -225,6 +229,9 @@ pub struct Browser {
     /// The `title` under the pointer in the visible page, since when, and whether it was
     /// handed to the chrome already (`status_line.rs`).
     pub(crate) tooltip: Option<(String, Instant, bool)>,
+    /// Tests: documents are never fetched (they stay pending until the test answers).
+    #[cfg(test)]
+    pub(crate) no_network: bool,
 }
 
 /// A background tab that has not been looked at for this long hibernates deeply: its page
@@ -308,6 +315,8 @@ impl Browser {
             wheel_left_x: None,
             ctx: Default::default(),
             tooltip: None,
+            #[cfg(test)]
+            no_network: false,
         }
     }
 
@@ -364,7 +373,7 @@ impl Browser {
             title: "New tab".into(),
             url: String::new(),
             nav: 0,
-            history: Vec::new(),
+            history: Default::default(),
             pos: 0,
             blocked: 0,
             zoom: 1.0,
@@ -382,6 +391,8 @@ impl Browser {
             gesture: None,
             background_since: Some(Instant::now()),
             keep_view: None,
+            same_doc: Default::default(),
+            pending: Default::default(),
         });
         let idx = self.tabs.len() - 1;
         self.navigate_by(idx, url, true, None, by);
@@ -507,6 +518,7 @@ impl Browser {
             // (pages on this thread answer at once: what they free is handled here)
             self.to_page(idx, ToPage::Shutdown);
         }
+        self.nav_asleep(idx);
         let id = self.tabs[idx].id;
         let pages = std::mem::replace(&mut self.tabs[idx].pages, Pages::Asleep);
         let tab = &mut self.tabs[idx];
@@ -548,6 +560,8 @@ impl Browser {
             return;
         }
         let mut url = loader::fix_url(input, &self.settings.search);
+        // what to go back to if it ends without a document (`app_pending.rs`)
+        self.nav_begins(idx);
         self.cancel_loads(idx);
         let nav = self.next_nav;
         self.next_nav += 1;
@@ -600,6 +614,7 @@ impl Browser {
                 tab.history.truncate(tab.pos + if tab.history.is_empty() { 0 } else { 1 });
                 tab.history.push(url.clone());
                 tab.pos = tab.history.len() - 1;
+                tab.history.cap(&mut tab.pos);
             }
         }
         tab.url = url.clone();
@@ -609,6 +624,11 @@ impl Browser {
         }
         match Url::parse(&url) {
             Ok(parsed) => {
+                #[cfg(test)]
+                if self.no_network {
+                    self.tabs[idx].doc_pending = true;
+                    return;
+                }
                 let h = loader::fetch_document(&self.net, &self.sink, self.tabs[idx].id, nav, parsed, body, by, true);
                 let tab = &mut self.tabs[idx];
                 tab.doc_handle = Some(h);
@@ -629,18 +649,17 @@ impl Browser {
         if let Some(h) = tab.history.get_mut(tab.pos) {
             *h = tab.url.clone();
         }
+        // a new document in the entry: no mark of the one before stays (`tab_history.rs`)
+        tab.history.fresh(tab.pos);
         if tab.docs.len() >= 8 {
-            tab.docs.pop_front();
+            // (never the shown document's: it still asks, `app_news.rs`)
+            let shown = tab.state.nav;
+            let i = tab.docs.iter().position(|d| d.0 != shown).unwrap_or(0);
+            tab.docs.remove(i);
         }
         tab.docs.push_back((nav, if internal { "invis://internal".to_string() } else { url.clone() }, served_local));
-        // a top-level document committed: history (only web addresses; see `library.rs`)
-        let tab_id = tab.id;
-        if internal {
-            // (an internal or error page in between: the next web page counts again)
-            self.library.tab_closed(tab_id);
-        } else {
-            self.library.committed(tab_id, &url, "");
-        }
+        self.nav_installed(idx, nav);
+        // (the history library hears of it when it is shown: `app_pending.rs`)
         let doc = LoadDoc {
             nav,
             url,

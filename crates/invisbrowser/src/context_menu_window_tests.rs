@@ -70,6 +70,7 @@ fn app(thread: bool) -> App {
         news_flag: Arc::new(std::sync::atomic::AtomicBool::new(false)),
         shooting: false,
         doc_bars: scroll_drag::DocBars::default(),
+        page_keys: super::super::window_keys::PageKeys::default(),
     };
     a.page_rect = a.chrome.layout(800.0, 600.0);
     a.browser.viewport = (a.page_rect.w, a.page_rect.h);

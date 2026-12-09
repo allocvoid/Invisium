@@ -599,6 +599,10 @@ fn n_set_attr(rt: &mut Runtime, cx: &Cx, args: &[Value]) -> NRes {
     {
         let mut st = cx.st.borrow_mut();
         let st = &mut *st;
+        // a key handler attribute may cancel keys (`page_keys.rs`)
+        if matches!(atom.as_str(), "onkeydown" | "onkeypress") {
+            st.page.inner.keys_cancel = true;
+        }
         let watch = st.ce_active && st.is_custom_candidate(n);
         let old = if watch { st.page.doc.attr(n, atom).map(|v| v.to_string()) } else { None };
         let changed = match st.page.doc.element_mut(n) {

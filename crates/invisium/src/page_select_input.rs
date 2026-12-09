@@ -164,7 +164,7 @@ impl Page {
         self.edit.copied = None;
         let target = if self.focus != NO_NODE { self.focus } else { self.doc.body() };
         let k = EventInit { key: Some(key_name(key)), ..EventInit::default() };
-        let proceed = target == NO_NODE || self.fire(target, "keydown", k);
+        let proceed = target == NO_NODE || self.own_key(target, "keydown", k);
         if proceed {
             match key {
                 EditKey::SelectAll => self.select_all(),
@@ -181,7 +181,7 @@ impl Page {
             }
         }
         if target != NO_NODE && self.script.is_some() {
-            self.fire(target, "keyup", k);
+            self.own_key(target, "keyup", k);
         }
         self.flush_selection_change();
         match self.take_pending() {

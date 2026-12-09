@@ -56,7 +56,10 @@ impl PageHost {
         if ran {
             self.pump();
         }
-        for (a, nav) in asks {
+        for (a, nav, replace) in asks {
+            if let Some(explicit) = replace {
+                self.out.push(FromPage::NavReplace { nav, explicit });
+            }
             self.ask(a, nav, false);
         }
         ran
@@ -126,7 +129,10 @@ impl PageHost {
         self.console(console);
         // layout can reveal more resources (background images)
         self.pump();
-        for (a, nav) in asks {
+        for (a, nav, replace) in asks {
+            if let Some(explicit) = replace {
+                self.out.push(FromPage::NavReplace { nav, explicit });
+            }
             self.ask(a, nav, false);
         }
     }
@@ -333,14 +339,19 @@ impl PageHost {
 /// Take what a page asked for: the downloads it started (all of them, in order, a bounded
 /// number) and then its latest other request, each with the navigation of the document that
 /// asks (the window knows that document's address).
-fn take_actions(page: &mut Page, nav: u64, out: &mut Vec<(PageAction, u64)>) {
+/// (With: whether the navigation replaces the document's entry, `Page::take_nav_replace`.)
+fn take_actions(page: &mut Page, nav: u64, out: &mut Vec<(PageAction, u64, Option<bool>)>) {
     let mut last = None;
     for _ in 0..64 {
         let Some(a) = page.take_action() else { break };
         if matches!(a, PageAction::Download { .. }) {
-            out.push((a, nav));
+            out.push((a, nav, None));
         } else {
-            last = Some((a, nav));
+            let replace = match &a {
+                PageAction::Navigate { url, new_tab: false } | PageAction::Submit { url, .. } => page.take_nav_replace(url),
+                _ => None,
+            };
+            last = Some((a, nav, replace));
         }
     }
     out.extend(last);

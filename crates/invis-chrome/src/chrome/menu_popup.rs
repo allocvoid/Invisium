@@ -9,11 +9,11 @@ use super::*;
 use crate::draw::Item;
 use crate::MenuEntry;
 
-const ROW_H: f32 = 28.0;
+pub(crate) const ROW_H: f32 = 28.0;
 const SEP_H: f32 = 9.0;
-const PAD: f32 = 4.0;
+pub(crate) const PAD: f32 = 4.0;
 const MIN_W: f32 = 180.0;
-const MAX_W: f32 = 360.0;
+pub(crate) const MAX_W: f32 = 360.0;
 /// Most entries one menu keeps, and the longest label (characters).
 pub const MAX_MENU_ENTRIES: usize = 32;
 pub const MAX_LABEL: usize = 80;
@@ -29,6 +29,11 @@ pub(crate) struct Menu {
     pub armed: bool,
     /// The menu is the address field's (`address_menu.rs`): the chrome acts on its picks.
     pub address: bool,
+    /// A list to pick one of (`menu_list.rs`), and its first shown entry.
+    pub list: bool,
+    pub first: usize,
+    /// What the menu and its shadow are clipped to (a list: the page area); else the window.
+    pub clip: Option<Rect>,
 }
 
 /// A label as the menu shows it: one line, no control or bidi formatting characters, cut.
@@ -80,7 +85,7 @@ impl Chrome {
         let mut my = if y + h > self.h { y - h } else { y };
         mx = mx.min(self.w - w).max(0.0);
         my = my.min(self.h - h).max(0.0);
-        self.menu = Menu { open: true, rect: Rect::new(mx, my, w, h), selected: None, armed: false, entries: list, address: false };
+        self.menu = Menu { open: true, rect: Rect::new(mx, my, w, h), selected: None, armed: false, entries: list, ..Default::default() };
         if keyboard {
             self.menu.selected = self.menu.entries.iter().position(enabled);
         }
@@ -117,7 +122,7 @@ impl Chrome {
         let r = self.menu.rect;
         let mut y = r.y + PAD;
         let mut out = Vec::new();
-        for (i, e) in self.menu.entries.iter().enumerate() {
+        for (i, e) in self.menu.entries.iter().enumerate().skip(self.menu.first) {
             let h = if matches!(e, MenuEntry::Separator) { SEP_H } else { ROW_H };
             if y + h > r.bottom() - PAD + 0.5 {
                 break;
@@ -161,6 +166,9 @@ impl Chrome {
     pub(crate) fn menu_input(&mut self, input: &Input, o: &mut Outcome) -> bool {
         if !self.menu.open {
             return false;
+        }
+        if self.list_input(input, o) {
+            return true;
         }
         let inside = |m: &Menu, x: f32, y: f32| m.rect.contains(x, y);
         match input {
@@ -224,7 +232,7 @@ impl Chrome {
         }
         let r = self.menu.rect;
         let radii = [t.radius_xs; 4];
-        list.push_clip(Rect::new(0.0, 0.0, self.w, self.h), NO_RADII);
+        list.push_clip(self.menu.clip.unwrap_or(Rect::new(0.0, 0.0, self.w, self.h)), NO_RADII);
         list.push(Item::Shadow { rect: r, radii, dx: 0.0, dy: 8.0, blur: 24.0, spread: 0.0, color: t.blue_glow, inset: false });
         list.rounded_rect(r, t.bg_card, radii);
         list.stroke(r, 1.0, t.border, radii);

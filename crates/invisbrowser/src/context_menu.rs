@@ -130,6 +130,8 @@ pub struct CtxUi {
     pub asked_at: Option<Instant>,
     /// Answers that arrived, kept or dropped (for tests: an answer's arrival is certain).
     pub answers: u64,
+    /// A page's drop-down list (`app_dropdown.rs`).
+    pub dropdown: crate::app_dropdown::DropUi,
 }
 
 /// How long a Shift+right-click waits for the page's answer before the window's own menu

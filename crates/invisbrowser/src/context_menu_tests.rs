@@ -343,7 +343,7 @@ fn each_item_does_what_it_says() {
     assert_eq!(b.bookmarked(), Some(true));
     let s = right_click(&mut b, 350.0, 280.0, false).unwrap();
     assert_eq!(entry(&b, &s, BOOKMARK).unwrap().0, "Remove bookmark");
-    b.tabs[idx].history = vec!["http://127.0.0.1:1/before".into(), "https://example.test/page".into()];
+    b.tabs[idx].history = vec!["http://127.0.0.1:1/before".to_string(), "https://example.test/page".to_string()].into();
     b.tabs[idx].pos = 1;
     let s = right_click(&mut b, 350.0, 280.0, false).unwrap();
     pick(&mut b, &s, BACK, &mut clip);

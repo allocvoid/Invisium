@@ -82,6 +82,18 @@ pub(crate) mod lazy;
 pub(crate) mod relayout;
 #[path = "page_frame_msgs.rs"]
 pub(crate) mod frame_msgs;
+#[path = "page_attr_handlers.rs"]
+mod attr_handlers;
+#[path = "page_keys.rs"]
+mod keys;
+pub use keys::{legacy_key_code, KeyIn};
+#[path = "page_history.rs"]
+pub(crate) mod history;
+pub use history::{may_rewrite, SameDocNav};
+#[path = "page_dropdown.rs"]
+mod dropdown;
+pub(crate) use dropdown::list_box_rows;
+pub use dropdown::{DropdownAsk, MAX_OPTIONS, MAX_OPTION_LABEL};
 
 /// Resolves a reference against a base URL: `(base, reference) -> absolute`.
 pub type UrlJoin = Rc<dyn Fn(&str, &str) -> Option<String>>;
@@ -489,6 +501,10 @@ pub struct Page {
     /// Messages to other documents, and what a blank or inline document inherited (see
     /// `page_frame_msgs.rs`).
     pub(crate) xdoc: frame_msgs::XDoc,
+    /// The document's own session history entries (`page_history.rs`).
+    pub(crate) hist: history::HistState,
+    /// `<select>` lists asked of the window (`page_dropdown.rs`).
+    pub(crate) dropdown: dropdown::DropState,
 }
 
 /// Decode a document's bytes to text. `charset` is the HTTP `Content-Type` charset, if any;
@@ -768,6 +784,8 @@ impl Page {
             lazy: lazy::LazyState::default(),
             relayout: relayout::RelayoutState::default(),
             xdoc: frame_msgs::XDoc::default(),
+            hist: history::HistState::default(),
+            dropdown: Default::default(),
         };
         // one set of budgets for this document and the documents framed in it
         let share = p.blob.share.clone();
@@ -1203,6 +1221,7 @@ impl Page {
             return false;
         }
         fonts.set_scope(self.font_scope);
+        self.note_list_boxes();
         if self.dirty_style || self.dirty_layout {
             // fonts and sizes may change: laid-out field values are stale
             self.edit.drop_line_caches();
@@ -2023,9 +2042,13 @@ impl Page {
             }
         }
         let control = self.control_at(node);
+        if control != NO_NODE && self.doc.attr(control, a::DISABLED).is_none() && self.doc.tag(control) == a::SELECT {
+            // a drop-down asks the window for its list, a list box picks a row (`page_dropdown.rs`)
+            return self.select_click(control, x, y);
+        }
         if control != NO_NODE && self.doc.attr(control, a::DISABLED).is_none() {
             let action = self.activate(control);
-            let toggled = action == PageAction::Redraw && matches!(self.doc.tag(control), a::INPUT | a::SELECT) && !self.is_text_control(control);
+            let toggled = action == PageAction::Redraw && matches!(self.doc.tag(control), a::INPUT) && !self.is_text_control(control);
             if toggled && self.script.is_some() {
                 self.fire(control, "input", EventInit::default());
                 self.fire(control, "change", EventInit::default());
@@ -2037,17 +2060,14 @@ impl Page {
             if let Some(name) = self.doc.attr(anchor, Atom::new("download")).map(|s| s.to_string()) {
                 return self.click_download(url, name, new_tab || blank);
             }
-            // same-document fragment links scroll instead of navigating
+            // same-document fragment links scroll and add a history entry (`page_history.rs`)
             let strip = |u: &str| u.split('#').next().unwrap_or("").to_string();
-            if !new_tab && strip(&url) == strip(&self.url) {
-                if let Some(frag) = url.split_once('#').map(|p| p.1) {
-                    let t = if frag.is_empty() { self.doc.document_element() } else { self.doc.element_by_id(frag) };
-                    if t != NO_NODE {
-                        self.target = t;
-                        self.dirty_style |= self.stylist.has_dynamic_rules();
-                        self.scroll_to_node(t);
-                        return PageAction::Redraw;
-                    }
+            if !new_tab && !blank && url.contains('#') && strip(&url) == strip(&self.url) {
+                if history::may_rewrite(&self.url, &url) {
+                    return self.fragment_nav(url);
+                }
+                if let Some(a) = self.fragment_scroll_only(&url) {
+                    return a;
                 }
             }
             return self.outgoing(PageAction::Navigate { url, new_tab: new_tab || blank });
@@ -2118,27 +2138,7 @@ impl Page {
             a::INPUT if ty == "file" => self.pick_action(control),
             a::INPUT if matches!(ty.as_str(), "submit" | "image") => self.submit(control, control),
             a::BUTTON if ty.is_empty() || ty == "submit" => self.submit(control, control),
-            a::SELECT => {
-                // without a popup yet, a click steps to the next option
-                let opts: Vec<NodeId> = self.doc.descendants(control).filter(|&n| self.doc.tag(n) == a::OPTION).collect();
-                if opts.is_empty() {
-                    return PageAction::None;
-                }
-                let label = |p: &Page, o: NodeId| p.doc.text_content(o).trim().to_string();
-                let cur = self.form_values.get(&control).cloned();
-                let idx = match &cur {
-                    Some(c) => opts.iter().position(|&o| &label(self, o) == c).unwrap_or(0),
-                    None => opts.iter().position(|&o| self.doc.attr(o, a::SELECTED).is_some()).unwrap_or(0),
-                };
-                let next = opts[(idx + 1) % opts.len()];
-                let text = label(self, next);
-                let value = self.doc.attr(next, a::VALUE).map(|v| v.to_string()).unwrap_or_else(|| text.clone());
-                self.form_values.insert(control, text);
-                self.select_values.insert(control, value);
-                self.set_focus(control);
-                self.dirty_paint = true;
-                PageAction::Redraw
-            }
+            a::SELECT => self.open_dropdown(control, true),
             _ if self.is_text_control(control) => {
                 self.set_focus(control);
                 PageAction::Redraw
@@ -2182,8 +2182,8 @@ impl Page {
         self.dl.new_input();
         if self.script.is_some() {
             let key = EventInit { key: Some("Enter"), ..EventInit::default() };
-            let proceed = self.fire(focus, "keydown", key);
-            self.fire(focus, "keyup", key);
+            let proceed = self.own_key(focus, "keydown", key);
+            self.own_key(focus, "keyup", key);
             if let Some(action) = self.take_pending() {
                 return action;
             }
@@ -2295,6 +2295,13 @@ impl Page {
                     }
                 }
                 a::TEXTAREA => pairs.push((name, self.current_value(n))),
+                a::SELECT if self.doc.attr(n, Atom::new("multiple")).is_some() => {
+                    // every selected option of a multiple select
+                    for o in self.doc.descendants(n).filter(|&o| self.doc.tag(o) == a::OPTION && self.doc.attr(o, a::SELECTED).is_some()) {
+                        let v = self.doc.attr(o, a::VALUE).map(|v| v.to_string()).unwrap_or_else(|| self.doc.text_content(o).trim().to_string());
+                        pairs.push((name.clone(), v));
+                    }
+                }
                 a::SELECT => {
                     let v = self.select_values.get(&n).cloned().unwrap_or_else(|| {
                         let opts: Vec<NodeId> = self.doc.descendants(n).filter(|&o| self.doc.tag(o) == a::OPTION).collect();

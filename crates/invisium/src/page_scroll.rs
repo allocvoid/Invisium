@@ -63,6 +63,18 @@ pub(crate) struct InnerScroll {
     /// the events those handlers hear even on a page with no script of its own
     /// (`page_scroll_ends.rs`).
     pub(crate) attr_handlers: bool,
+    /// The parsed document was looked at for handler attributes (`page_attr_handlers.rs`).
+    pub(crate) attrs_looked: bool,
+    /// A `keydown` / `keypress` listener exists (never forgotten): scrolling keys go through
+    /// the page, which may cancel them (`page_keys.rs`).
+    pub(crate) keys_cancel: bool,
+    /// The embedder delivers key events itself (`Page::key_down`, `page_keys.rs`).
+    pub(crate) keys_outside: bool,
+    /// Nodes looked at for `onkeydown` / `onkeypress` (`page_attr_handlers.rs`).
+    pub(crate) keys_scanned: usize,
+    /// The document has a list box (`page_dropdown.rs`), and the nodes looked at for one.
+    pub(crate) list_boxes: bool,
+    pub(crate) list_scanned: usize,
 }
 
 impl InnerScroll {
@@ -397,6 +409,10 @@ impl Page {
         if !self.wheel_event_xy(x, y, dx, dy, true) {
             return (0.0, 0.0);
         }
+        // a list box under the pointer scrolls its rows first
+        if let Some(left) = self.list_box_wheel(x, y, dx, dy) {
+            return left;
+        }
         let b = self.hit(x, y);
         if b == NO_BOX {
             return (dx, dy);
@@ -428,7 +444,7 @@ impl Page {
     /// container the user can scroll, or a wheel listener that may cancel. Otherwise the
     /// window scrolls the document itself and tells the page afterwards (`wheel_event`).
     pub fn wheel_needs_page(&self) -> bool {
-        !self.frames.is_empty() || self.inner.any_scrollable || self.inner.wheel_cancel
+        !self.frames.is_empty() || self.inner.any_scrollable || self.inner.wheel_cancel || self.inner.list_boxes
     }
 
     /// The axes the user may scroll the document on (the viewport's `overflow`).

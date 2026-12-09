@@ -857,7 +857,9 @@ impl<'a> Layout<'a> {
                     let text = self.doc.text_content(o);
                     w = w.max(self.fonts.measure(font, st.font_size, text.trim()));
                 }
-                (w.ceil().max(st.font_size * 2.0), lh)
+                // a list box shows its rows (`page_dropdown.rs`)
+                let rows = crate::page::list_box_rows(self.doc, node);
+                ((w + if rows > 0 { 4.0 } else { 0.0 }).ceil().max(st.font_size * 2.0), lh * rows.max(1) as f32)
             }
             a::SVG => {
                 // viewBox gives the aspect ratio when no size is specified

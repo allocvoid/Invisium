@@ -14,9 +14,14 @@ impl Browser {
     pub fn to_page(&mut self, idx: usize, msg: ToPage) {
         let Some(id) = self.tabs.get(idx).map(|t| t.id) else { return };
         use crate::msg::Pointer as P;
-        if matches!(msg, ToPage::Pointer(P::Down { .. } | P::Up { .. } | P::UpOutside { .. }) | ToPage::Key(_) | ToPage::Text(_) | ToPage::EditKey { .. } | ToPage::Paste(_) | ToPage::ContextEdit { .. }) {
+        // a key press is a gesture unless it is a modifier alone (`app_history.rs`)
+        // (focus news is never one: `PageKey::Blur` tells the page the browser took the keyboard)
+        let key_gesture = matches!(&msg, ToPage::KeyDown { key, .. } if !crate::app_history::is_modifier(&key.key));
+        let key = matches!(&msg, ToPage::Key(k) if !matches!(k, crate::msg::PageKey::Blur));
+        if key_gesture || key || matches!(msg, ToPage::Pointer(P::Down { .. } | P::Up { .. } | P::UpOutside { .. }) | ToPage::Text(_) | ToPage::EditKey { .. } | ToPage::Paste(_) | ToPage::ContextEdit { .. } | ToPage::DropdownPick { index: Some(_), .. }) {
             self.tabs[idx].gesture = Some(Instant::now());
         }
+        self.history_credit(idx, &msg);
         self.outbox.push_back((id, msg));
         if self.sending {
             return;
@@ -199,6 +204,10 @@ impl Browser {
                 self.dropped_images.extend(ids)
             }
             FromPage::Action { nav, ask, user } => {
+                let replace = self.tabs[idx].same_doc.take_replace(nav);
+                if self.stopped_doc(idx, nav) {
+                    return;
+                }
                 // who asks and whether it was the user are the window's to say: the document
                 // this tab was given as `nav`, and input the window sent it just now
                 let tab = &self.tabs[idx];
@@ -210,7 +219,13 @@ impl Browser {
                     Ask::Notice(text) => Ask::Notice(crate::app::cut(text, crate::app::MAX_NOTICE)),
                     other => other,
                 };
-                self.page_asked(idx, ask, &from, user)
+                // what it does to the tab's history (`app_history.rs`)
+                if !self.page_nav_ask(idx, nav, &ask, user, replace) {
+                    return;
+                }
+                self.page_asked(idx, ask, &from, user);
+                self.tabs[idx].same_doc.page_nav = None;
+                self.tabs[idx].same_doc.restart = false;
             }
             FromPage::WheelLeft { dy } => {
                 if active {
@@ -239,6 +254,12 @@ impl Browser {
                 // every page of the tab is gone, and with them their images
                 let images: Vec<ImageId> = self.tabs[idx].images.drain().collect();
                 self.dropped_images.extend(images);
+                // (Stop was pressed on the document the host held: the tab is the shown one's
+                // again, and so is the crash page, `app_pending.rs`)
+                let held = self.tabs[idx].nav;
+                if self.stopped_doc(idx, held) {
+                    self.hand_back(idx);
+                }
                 let tab = &mut self.tabs[idx];
                 if nav < tab.nav && tab.doc_pending {
                     // the tab is already on its way to another document: that one shows next
@@ -284,6 +305,25 @@ impl Browser {
             }
             FromPage::Context { seq, nav, info } => self.context_answer(idx, seq, nav, *info),
             FromPage::Tooltip(text) => self.tooltip_news(active, text),
+            FromPage::SameDoc { nav, nav_to, user, traversal } => {
+                // (the document Stop was pressed on asks for nothing, `app_pending.rs`)
+                if !self.stopped_doc(idx, nav) {
+                    self.same_doc(idx, nav, nav_to, user, traversal)
+                }
+            }
+            FromPage::HistoryGo { nav, delta } => {
+                if !self.stopped_doc(idx, nav) {
+                    self.history_go(idx, nav, delta)
+                }
+            }
+            FromPage::NavReplace { nav, explicit } => {
+                if !self.stopped_doc(idx, nav) {
+                    self.tabs[idx].same_doc.replace_next = Some((nav, explicit))
+                }
+            }
+            FromPage::Committed { nav } => self.nav_committed(idx, nav),
+            FromPage::Dropped { nav } => self.nav_dropped(idx, nav),
+            FromPage::Dropdown { nav, ask } => self.dropdown_ask(idx, nav, *ask),
         }
     }
 

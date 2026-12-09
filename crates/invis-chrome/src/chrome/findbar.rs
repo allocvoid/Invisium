@@ -295,6 +295,10 @@ impl Chrome {
     /// A key while the bar has the keyboard. None reaches the page: what the bar has no use
     /// for is the browser's shortcut or nothing, as with the address bar.
     fn find_key(&mut self, key: &Key, mods: Mods, state: &ChromeState, shaper: &mut dyn TextShaper, clipboard: &mut dyn Clipboard, o: &mut Outcome) -> bool {
+        if let Some(c) = super::edit_alias::clipboard_alias(key, mods) {
+            let (k, m) = super::edit_alias::as_ctrl(c);
+            return self.find_key(&k, m, state, shaper, clipboard, o);
+        }
         let before = self.find.field.text.clone();
         let (ext, word) = (mods.shift, mods.ctrl);
         let f = &mut self.find.field;

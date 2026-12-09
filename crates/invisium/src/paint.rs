@@ -162,6 +162,9 @@ struct Frame {
 /// Nesting of painted boxes beyond this is not painted (each level costs Rust stack: with the 32 MB of a page thread, in-flow nesting overflowed between 8,000 and 20,000 levels).
 const MAX_PAINT_DEPTH: u32 = 5000;
 
+#[path = "paint_list_box.rs"]
+mod list_box;
+
 struct Painter<'a> {
     doc: &'a Document,
     styles: &'a StyleStore,
@@ -809,6 +812,7 @@ impl<'a> Painter<'a> {
                 let value = self.form_values.get(&node).cloned().unwrap_or_else(|| self.doc.text_content(node));
                 self.text_field(node, &value, st, content, alpha);
             }
+            a::SELECT if crate::page::list_box_rows(self.doc, node) > 0 => self.list_box(node, st, content, alpha),
             a::SELECT => {
                 let label = self.form_values.get(&node).cloned().unwrap_or_else(|| {
                     let opts: Vec<NodeId> = self.doc.descendants(node).filter(|&n| self.doc.tag(n) == a::OPTION).collect();

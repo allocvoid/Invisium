@@ -32,6 +32,14 @@ pub(crate) mod scroll_drag;
 mod context_menu_window;
 #[path = "status_line.rs"]
 mod status_line;
+/// Key events for the page (`impl App` there).
+#[path = "window_dropdown.rs"]
+mod window_dropdown;
+#[path = "window_keys.rs"]
+mod window_keys;
+/// The page area and the viewport pages see (`impl App` there).
+#[path = "window_viewport.rs"]
+mod window_viewport;
 
 /// The window's own glue (scrollbars, pointer routing, keys) run without a window.
 #[cfg(test)]
@@ -162,6 +170,8 @@ struct App {
     shooting: bool,
     /// The document's scrollbars (drag, track click) and its sideways glide.
     doc_bars: scroll_drag::DocBars,
+    /// Keys the page heard go down (`window_keys.rs`).
+    page_keys: window_keys::PageKeys,
 }
 
 impl App {
@@ -230,6 +240,7 @@ impl App {
         for a in out.actions {
             self.action(a);
         }
+        self.keyboard_moved();
         if had_actions {
             self.sync();
         } else if out.redraw {
@@ -290,6 +301,9 @@ impl App {
 
     /// Send a message to the visible tab's pages.
     fn to_active(&mut self, msg: ToPage) {
+        if !self.keys_may_reach_page(&msg) {
+            return;
+        }
         let a = self.browser.active;
         self.browser.to_page(a, msg);
     }
@@ -493,10 +507,17 @@ impl App {
                 KeyStep::Press { key, ctrl, shift } => {
                     self.mods = Mods { ctrl: *ctrl, shift: *shift, ..Mods::default() };
                     self.key(key, None);
+                    self.page_key_up(key, None);
                 }
                 KeyStep::Text(t) => {
                     self.mods = Mods::default();
-                    self.key(&WKey::Character(t.as_str().into()), Some(t));
+                    // one key per character, as typed
+                    for c in t.chars() {
+                        let s = c.to_string();
+                        let k = WKey::Character(s.as_str().into());
+                        self.key(&k, Some(&s));
+                        self.page_key_up(&k, None);
+                    }
                 }
             }
             self.mods = saved;
@@ -764,6 +785,7 @@ impl App {
                 NamedKey::F5 => Some(Key::F5),
                 NamedKey::F6 => Some(Key::F6),
                 NamedKey::F3 => Some(Key::F3),
+                NamedKey::Insert => Some(Key::Insert),
                 _ => None,
             },
             // character keys reach the chrome as shortcuts only when a modifier is held;
@@ -777,11 +799,18 @@ impl App {
             }
         }
         let typing = !self.mods.ctrl && !self.mods.alt;
+        let typed = text.filter(|t| typing && !t.is_empty() && !t.chars().any(|c| c.is_control()));
+        if typed.is_some_and(|t| self.chrome_input(Input::Text(t.to_string()))) {
+            return;
+        }
+        // the page hears every key the browser's controls did not take (`window_keys.rs`)
+        self.page_key_down(key, text.filter(|_| typing));
+        // nothing more for the page unless it has the keyboard (and see `to_active`)
+        if !self.page_has_keyboard() {
+            return;
+        }
         if typing {
-            if let Some(t) = text.filter(|t| !t.is_empty() && !t.chars().any(|c| c.is_control())) {
-                if self.chrome_input(Input::Text(t.to_string())) {
-                    return;
-                }
+            if let Some(t) = typed {
                 let has_focus = self.browser.tabs.get(self.browser.active).is_some_and(|t| t.state.text_focus);
                 if has_focus {
                     self.caret_on = true;
@@ -961,15 +990,7 @@ impl App {
         let mut changed = self.redraw_wanted.replace(false) || !auto;
         let scale = window.scale_factor() as f32;
         let (lw, lh) = (size.width as f32 / scale, size.height as f32 / scale);
-        let content = self.chrome.layout(lw, lh);
-        let zoom = self.zoom();
-
-        // Page viewport in CSS pixels; letterboxing rounds the page area in window pixels
-        // (`viewport.rs`: the bars do not grow with the zoom).
-        let (vw, vh, pw, ph) = crate::viewport::page_area(content.w, content.h, zoom, self.browser.settings.letterbox);
-        self.page_rect = Rect::new(content.x + crate::viewport::page_left(content.w, pw), content.y, pw, ph);
-        self.browser.viewport = (vw, vh);
-        self.browser.raster_scale = scale * zoom;
+        self.fit_page_area(lw, lh, scale);
 
         // this frame's share of a gliding scroll, then what the page itself has queued for it:
         // a new picture if anything changed (inline SVGs and canvases go to the GPU and come
@@ -1113,6 +1134,9 @@ impl ApplicationHandler<UserEvent> for App {
                 return;
             }
         }
+        // the first document starts with the real page area (`window_viewport.rs`)
+        let scale = window.scale_factor() as f32;
+        self.fit_page_area(size.width.max(1) as f32 / scale, size.height.max(1) as f32 / scale, scale);
         self.window = Some(window);
         self.shot = window_shot();
         // an address from outside never runs an internal page's action (`internal_guard.rs`)
@@ -1217,14 +1241,18 @@ impl ApplicationHandler<UserEvent> for App {
                 };
                 // Shift turns a wheel that only goes up and down sideways
                 let (dx, dy) = if self.mods.shift && dx == 0.0 { (dy, 0.0) } else { (dx, dy) };
-                if !self.menu_wheel() {
+                if !self.dropdown_wheel(dy) && !self.menu_wheel() {
                     self.wheel_xy(dx, dy);
                 }
             }
             WindowEvent::KeyboardInput { event, .. } => {
                 if event.state == ElementState::Pressed {
                     let text = event.text.as_ref().map(|t| t.to_string());
+                    self.page_keys.now = Some(window_keys::key_in(&event));
                     self.key(&event.logical_key, text.as_deref());
+                    self.page_keys.now = None;
+                } else {
+                    self.page_key_up(&event.logical_key, Some(window_keys::key_in(&event)));
                 }
             }
             _ => {}
@@ -1493,6 +1521,7 @@ pub fn run(start_url: Option<String>) -> i32 {
         news_flag,
         shooting: false,
         doc_bars: scroll_drag::DocBars::default(),
+        page_keys: window_keys::PageKeys::default(),
     };
     match event_loop.run_app(&mut app) {
         Ok(()) => app.exit_code,

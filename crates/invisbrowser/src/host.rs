@@ -90,6 +90,11 @@ pub struct PageHost {
     pub(crate) told_stopped: bool,
     /// The window's last find command (`find.rs`).
     pub(crate) find_seq: u64,
+    /// Whether the page let the last key down act (`host_keys.rs`), until its action comes.
+    pub(crate) key_gate: Option<bool>,
+    /// The last Back / Forward within the shown document: its document and `seq`
+    /// (`host_history.rs`).
+    pub(crate) traversal: (u64, u64),
 }
 
 impl PageHost {
@@ -123,6 +128,8 @@ impl PageHost {
             frame_nav: 0,
             told_stopped: false,
             find_seq: 0,
+            key_gate: None,
+            traversal: (0, 0),
         }
     }
 
@@ -155,10 +162,18 @@ impl PageHost {
     pub fn send(&mut self, msg: ToPage) {
         self.busy.enter();
         let r = catch_unwind(AssertUnwindSafe(|| {
+            let shown = self.shown_marks();
+            // (only a click, a pick or a key press is the user's: `app_history::is_activation`)
+            let input = crate::app_history::is_activation(&msg);
             self.handle(msg);
             crate::find::host_after(self);
+            // (a frame made while handling it leaves the document clean again)
+            let mid = self.shown_marks();
             // what the workers said, and what the pages asked of them
             self.run_workers();
+            self.redraw_if_changed(shown, mid);
+            self.same_doc_news(input);
+            self.dropdown_news();
             self.state()
         }));
         self.busy.leave();
@@ -279,6 +294,9 @@ impl PageHost {
                 self.run_scripts(now, true, true);
             }
             ToPage::KeyScroll(key) => {
+                if !self.key_allowed() {
+                    return;
+                }
                 let Some(lp) = self.page.as_mut() else { return };
                 match lp.page.key_scroll(key) {
                     Ok((0.0, 0.0)) => self.out.push(FromPage::Redraw),
@@ -299,6 +317,9 @@ impl PageHost {
                 self.state.scroll = (f32::NAN, f32::NAN);
             }
             ToPage::Text(t) => {
+                if !self.key_allowed() {
+                    return;
+                }
                 let Some(lp) = self.page.as_mut() else { return };
                 if lp.page.has_text_focus() {
                     let a = lp.page.text_input(&t);
@@ -307,6 +328,9 @@ impl PageHost {
                 }
             }
             ToPage::Key(k) => {
+                if !matches!(k, K::Blur) && !self.key_allowed() {
+                    return;
+                }
                 let Some(lp) = self.page.as_mut() else { return };
                 let focus = lp.page.has_text_focus();
                 let a = match k {
@@ -333,6 +357,9 @@ impl PageHost {
                 self.run_scripts(now, true, true);
             }
             ToPage::EditKey { key, ctrl, shift } => {
+                if !self.key_allowed() {
+                    return;
+                }
                 let Some(lp) = self.page.as_mut() else { return };
                 lp.page.set_modifiers(ctrl, shift, self.mods.2);
                 let a = lp.page.edit_key(key, ctrl, shift);
@@ -344,6 +371,9 @@ impl PageHost {
                 self.run_scripts(now, true, true);
             }
             ToPage::Paste(text) => {
+                if !self.key_allowed() {
+                    return;
+                }
                 let Some(lp) = self.page.as_mut() else { return };
                 let a = lp.page.paste(&text);
                 self.user_action(a);
@@ -392,6 +422,10 @@ impl PageHost {
             ToPage::Context { seq, x, y, fire } => crate::context_menu::host_context(self, seq, x, y, fire, now),
             ToPage::ContextEdit { field, edit } => crate::context_menu::host_context_edit(self, field, edit, now),
             ToPage::SaveImage { url } => crate::save_image::host_save_image(self, url),
+            ToPage::KeyDown { key, text } => self.key_down(key, text, now),
+            ToPage::KeyUp(key) => self.key_up(key, now),
+            ToPage::Traverse { nav, sid, url, seq } => self.traverse(nav, sid, url, seq, now),
+            ToPage::DropdownPick { nav, token, index } => self.dropdown_pick(nav, token, index, now),
         }
     }
 
@@ -437,6 +471,7 @@ impl PageHost {
             self.drop_page(old);
         }
         self.out.push(FromPage::Shown { title: lp.page.title.clone(), url: lp.page.url.clone() });
+        self.out.push(FromPage::Committed { nav: lp.nav });
         self.page = Some(lp);
         self.memory_at = None;
         true
@@ -470,6 +505,7 @@ impl PageHost {
         }
         self.outstanding = 0;
         if let Some((lp, _)) = self.incoming.take() {
+            self.out.push(FromPage::Dropped { nav: lp.nav });
             self.drop_page(lp);
         }
     }
@@ -515,7 +551,8 @@ impl PageHost {
             s.viewport = lp.page.viewport();
             s.text_focus = lp.page.has_text_focus();
             s.selection = lp.page.has_selection();
-            s.key_inner = lp.page.keys_go_inside();
+            // (a key listener that may cancel hears scrolling keys first: `host_keys.rs`)
+            s.key_inner = lp.page.keys_go_inside() || lp.page.keys_may_cancel();
             s.wheel_free = !lp.page.wheel_needs_page();
             s.wants_frame = lp.page.wants_frame();
             s.next_timer_ms = lp.page.next_timer_ms();
@@ -525,7 +562,7 @@ impl PageHost {
     }
 
     /// The input's answer: follow what it asks for with the shown page as the asker.
-    fn user_action(&mut self, a: PageAction) {
+    pub(crate) fn user_action(&mut self, a: PageAction) {
         let nav = self.page.as_ref().map_or(0, |lp| lp.nav);
         self.ask(a, nav, true);
     }

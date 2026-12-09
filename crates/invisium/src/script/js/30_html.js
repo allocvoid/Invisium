@@ -58,6 +58,7 @@ function handlerProps(proto) {
       if (!h) { h = Object.create(null); hide(this, H, h); }
       h[name] = typeof v === 'function' ? v : null;
       if (name === 'wheel' && h[name] && n.wheelListen) n.wheelListen(false);
+      if ((name === 'keydown' || name === 'keypress') && h[name] && n.keyListen) n.keyListen();
     });
   }
   for (var i = 0; i < EVENT_PROPS.length; i++) install(EVENT_PROPS[i]);

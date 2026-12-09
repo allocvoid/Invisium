@@ -21,6 +21,8 @@ impl Browser {
     /// `navigate_from_page`; `form`: a form submission (never to a `data:` address, not even
     /// the document's own).
     pub(crate) fn page_navigation(&mut self, idx: usize, from: &str, url: &str, body: Option<loader::FormBody>, new_tab: bool, form: bool) -> Option<usize> {
+        // what it does to the history, if the page asked for it (`app_history.rs`)
+        let mode = self.tabs.get_mut(idx).and_then(|t| t.same_doc.page_nav.take());
         if !loader::page_may_open(from, url) {
             self.status = Some("Blocked: a web page tried to open an internal browser page".into());
             self.changed = true;
@@ -41,7 +43,7 @@ impl Browser {
         if new_tab {
             Some(self.new_tab_by(url, by))
         } else {
-            self.navigate_by(idx, url, true, body, by);
+            self.page_nav_go(idx, url, body, by, mode);
             Some(idx)
         }
     }
@@ -53,21 +55,23 @@ impl Browser {
     }
 
     pub fn back(&mut self, idx: usize) {
-        let tab = &mut self.tabs[idx];
-        if tab.pos > 0 {
-            tab.pos -= 1;
-            let url = tab.history[tab.pos].clone();
-            self.navigate(idx, &url, false, None);
+        // past entries a page added by itself; within the document shown: no load
+        // (`app_history.rs`)
+        let Some(to) = self.back_target(idx) else { return };
+        self.user_moved(idx, -1);
+        if self.traverse_same_doc(idx, to) {
+            return;
         }
+        self.go_to_entry(idx, to);
     }
 
     pub fn forward(&mut self, idx: usize) {
-        let tab = &mut self.tabs[idx];
-        if tab.pos + 1 < tab.history.len() {
-            tab.pos += 1;
-            let url = tab.history[tab.pos].clone();
-            self.navigate(idx, &url, false, None);
+        let Some(to) = self.forward_target(idx) else { return };
+        self.user_moved(idx, 1);
+        if self.traverse_same_doc(idx, to) {
+            return;
         }
+        self.go_to_entry(idx, to);
     }
 
     pub fn reload(&mut self, idx: usize) {
@@ -78,7 +82,13 @@ impl Browser {
     }
 
     pub fn stop(&mut self, idx: usize) {
+        // the shown document stays: so does the tab as it was, now if the document was not
+        // handed to the host yet, else when the host says it dropped it (`app_pending.rs`)
+        let now = self.nav_stopped(idx);
         self.cancel_loads(idx);
+        if now {
+            self.hand_back(idx);
+        }
         // a script that will not finish is stopped too
         if self.tabs[idx].pages.busy() {
             self.tabs[idx].pages.stop_script();
@@ -97,18 +107,11 @@ impl Browser {
                 // transfer goes on by itself, whatever the tab does next.
                 let mut handle = None;
                 if let Some(idx) = self.index_of(tab).filter(|&i| self.tabs[i].nav == nav) {
-                    let t = &mut self.tabs[idx];
-                    handle = t.doc_handle.take();
-                    t.doc_pending = false;
-                    // the address of the file is not a page of this tab's history: the entry
-                    // this navigation added goes again (a reload, back or forward added none)
-                    if std::mem::take(&mut t.nav_pushed) && t.history.len() > 1 && t.pos + 1 == t.history.len() {
-                        t.history.pop();
-                        t.pos -= 1;
-                    }
-                    if t.state.nav != 0 {
-                        t.url = t.shown_url.clone();
-                    } else {
+                    handle = self.tabs[idx].doc_handle.take();
+                    // the address of the file is not a page of this tab's history: the history
+                    // is as it was before (`app_history.rs`)
+                    self.hand_back(idx);
+                    if self.tabs[idx].state.nav == 0 {
                         // a tab opened just for this file shows the list instead of nothing
                         self.navigate(idx, "invis://downloads", false, None);
                     }
@@ -173,6 +176,9 @@ impl Browser {
                 self.tabs[idx].doc_pending = false;
                 self.tabs[idx].doc_handle = None;
                 match result {
+                    // no content: the shown document stays, and the tab as it was
+                    // (`app_pending.rs`)
+                    Ok(resp) if matches!(resp.status, 204 | 205) && self.tabs[idx].state.nav != 0 => self.hand_back(idx),
                     Ok(resp) => {
                         let url = resp.url.as_str().to_string();
                         let html = loader::document_html(&resp);
@@ -294,8 +300,8 @@ impl Browser {
                 .map(|t| TabInfo { id: t.id, title: t.title.clone(), url: t.url.clone(), loading: t.loading(), security: self.security(&t.url), blocked: t.blocked })
                 .collect(),
             active: self.active,
-            can_back: active.map_or(false, |t| t.pos > 0),
-            can_forward: active.map_or(false, |t| t.pos + 1 < t.history.len()),
+            can_back: active.is_some() && self.back_target(self.active).is_some(),
+            can_forward: active.is_some() && self.forward_target(self.active).is_some(),
             tor,
             toggles: self.settings.toggles(),
             status: if self.active_not_responding() { Some(NOT_RESPONDING_LINE.to_string()) } else { None }.or_else(|| self.status.clone()).or_else(|| self.notice.as_ref().filter(|n| n.1.map_or(true, |until| Instant::now() < until)).map(|n| n.0.clone())),

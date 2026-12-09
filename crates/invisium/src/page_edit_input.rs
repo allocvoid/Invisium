@@ -64,13 +64,13 @@ impl Page {
         // only what this key copies may reach the clipboard
         self.edit.copied = None;
         let k = EventInit { key: Some(key.name()), ..EventInit::default() };
-        let proceed = self.fire(node, "keydown", k);
+        let proceed = self.own_key(node, "keydown", k);
         let mut changed = false;
         if proceed && self.focus == node && self.has_text_focus_own() {
             changed = self.apply_edit_key(node, key, ctrl, shift);
         }
         if self.script.is_some() {
-            self.fire(node, "keyup", k);
+            self.own_key(node, "keyup", k);
         }
         match self.take_pending() {
             Some(a) => a,

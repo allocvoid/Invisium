@@ -16,6 +16,7 @@ pub use chrome::suggest::MAX_SUGGESTIONS;
 pub use chrome::menu_popup::{clean_label, MAX_LABEL, MAX_MENU_ENTRIES};
 pub use chrome::address_menu::address_item;
 pub use chrome::tooltip::MAX_TOOLTIP_CHARS;
+pub use chrome::menu_list::{LIST_GAP, LIST_ROWS, MAX_LIST_ENTRIES};
 pub use theme::Theme;
 
 #[derive(Clone, Debug, PartialEq)]
@@ -157,6 +158,7 @@ pub enum Key {
     F5,
     F6,
     F3,
+    Insert,
 }
 
 #[derive(Clone, Debug, PartialEq)]
