@@ -1,0 +1,7 @@
+[package]
+name = "invisium-media"
+version = "0.1.0"
+edition = "2021"
+description = "Media playback for Invisium: own demuxers and player core; the operating system only decodes"
+
+[dependencies]

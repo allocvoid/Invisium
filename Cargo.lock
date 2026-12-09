@@ -2463,6 +2463,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "invisium-media"
+version = "0.1.0"
+
+[[package]]
 name = "invisium-net"
 version = "0.1.0"
 dependencies = [
