@@ -16,9 +16,11 @@ This is work in progress. It is not a finished browser.
 
 ## Fair warning
 
-- **No security assessment has been done.** Every part that reads untrusted input (the HTML,
-  CSS and JavaScript engines, the image and font paths, the network stack) is new code that
-  nobody has audited or fuzzed, and pages are not sandboxed: the browser is one ordinary
+- **No outside security assessment has been done.** Every part that reads untrusted input (the
+  HTML, CSS and JavaScript engines, the image and font paths, the network stack) is new code
+  that nobody outside the project has audited. A first review of our own and a small fuzzer of
+  our own have found faults that are now fixed, but they covered only part of the code and
+  known gaps remain. Pages are not sandboxed: the browser is one ordinary
   process with your user account's rights. Do not use it for banking, accounts you care about
   or anything else where a malicious page could hurt you.
 - **It is still fingerprintable, because it is custom.** The privacy features cut down on
@@ -54,7 +56,7 @@ This is work in progress. It is not a finished browser.
 | Privacy | Tracker blocking, HTTPS-only mode, tracking-parameter stripping, partitioned in-memory cookies and cache, DNS-over-HTTPS, HTTP/SOCKS5 proxies, embedded Tor (optional feature), fixed generic user agent, `Intl`/`Date` always report `en-US`/UTC, public pages cannot reach local-network addresses, directly or through a redirect; SameSite cookies are judged by the document that asks, frames included; referrers are cut to the origin across sites, and a page's own referrer rules can only reduce them further |
 | Images | `<img loading="lazy">` and lazy frames are requested only when they come near the viewport (also inside scroll containers and moving content), with bounded work per frame; with scripts off every image loads at once, so lazy loading cannot be used to follow scrolling without script |
 | Downloads | Files a server sends as attachments and files a page makes itself (`blob:` addresses, `<a download>`) are saved to the Downloads folder |
-| Not there yet | Video and audio, HTTP/2 by default (the connection code is in, switched off until it has been checked on more sites; `INVIS_HTTP2=1` turns it on), compiling script functions only when first called (written, switched off: `INVISIUM_JS_LAZY=1` turns it on), laying out only the changed part of a page (layout is still all or nothing) |
+| Not there yet | Video and audio (the parts are being built in `invisium-media`: our own MP4 and WebM readers, a player core, the system's decoders on Windows and macOS; nothing plays in a page yet), HTTP/2 by default (the connection code is in, switched off until it has been checked on more sites; `INVIS_HTTP2=1` turns it on), compiling script functions only when first called (written, switched off: `INVISIUM_JS_LAZY=1` turns it on), laying out only the changed part of a page (layout is still all or nothing) |
 
 | | |
 |---|---|
