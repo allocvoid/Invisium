@@ -308,11 +308,17 @@ impl Page {
         if reuse::layout_stats().0 != r || !self.laid_out || self.tree.root == NO_BOX || self.layout_stale() || !reuse::reuse_on() {
             return;
         }
+        // with this page's fonts: `update` with nothing to do returns before it chooses them, and
+        // a frame's page is updated while its parent's are chosen (a web font of the parent named
+        // like a family the frame asks for would be taken)
+        let before = fonts.scope();
+        fonts.set_scope(self.font_scope);
         check_unchanged_layout(
             &self.tree,
             &self.styles,
             CheckInput { doc: &self.doc, fonts, viewport: self.viewport, image_sizes: &self.image_sizes, scroll: self.scroll },
         );
+        fonts.set_scope(before);
     }
 }
 

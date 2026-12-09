@@ -776,6 +776,11 @@ impl FontSystem {
         self.scope = scope;
     }
 
+    /// The page fonts are looked up for now (`set_scope`).
+    pub fn scope(&self) -> u32 {
+        self.scope
+    }
+
     /// Register a web font for `scope` under a CSS family name (case-insensitive).
     /// `weight` is the inclusive range the face covers (a single weight is (w, w)); `ranges`
     /// are the `unicode-range` code point ranges it is meant for (empty = all). `data` is the

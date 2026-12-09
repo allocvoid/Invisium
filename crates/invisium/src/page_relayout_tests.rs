@@ -531,3 +531,22 @@ fn text_set_back_after_a_partial_layout_is_laid_out_again() {
         assert_eq!(size(&mut r, "t"), w0, "set back (by script: {revert_by_script})");
     }
 }
+
+// round 3: a frame's tree compared under its own fonts
+
+#[test]
+fn a_frame_with_nothing_to_do_is_checked_with_its_own_fonts() {
+    // the top page has a web font named like a family the frame asks for but does not have
+    let mut r = R::new("", "<iframe id=f width=300 height=150 srcdoc='<p style=\"font-family:ex,sans-serif;font-size:21px\">text in the frame</p>'></iframe><p id=t>top</p>");
+    let scope = r.p.font_scope;
+    let geist: &[u8] = include_bytes!("../../invis-chrome/assets/fonts/geist-latin-var.woff2");
+    assert!(r.fonts.borrow_mut().add_web_font(scope, "ex", (100, 900), false, &[], geist));
+    for _ in 0..4 {
+        r.update();
+    }
+    assert!(!r.p.frames.is_empty(), "the frame is there");
+    // updates with nothing to do in the frame: its tree is compared with a full layout of it
+    // (check mode), which must use the frame's fonts, not the top page's
+    r.partial("g('t').textContent='top, changed'");
+    r.update();
+}
