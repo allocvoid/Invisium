@@ -10,6 +10,7 @@ pub use wgpu;
 mod gl;
 pub mod images;
 pub mod svg;
+pub mod video;
 mod xform;
 
 use draw::{GlyphSource, ImageId, Item, Layer, Rect, Rgba};
@@ -251,6 +252,8 @@ pub struct Renderer {
     frame_draws: u32,
     last_instances: u32,
     last_draws: u32,
+    /// Two-plane video images (`video.rs`); their RGB result lives in `images`.
+    video: video::VideoState,
 }
 
 /// Where wgpu errors outside any error scope go (wgpu's default handler panics).
@@ -594,6 +597,7 @@ impl Renderer {
             frame_draws: 0,
             last_instances: 0,
             last_draws: 0,
+            video: video::VideoState::default(),
         }
     }
 
@@ -694,6 +698,7 @@ impl Renderer {
 
     pub fn drop_image(&mut self, id: ImageId) {
         self.images.remove(&id);
+        self.video.entries.remove(&id);
     }
 
     /// The WebGL device sharing this renderer's GPU device and queue. Works for windowed and
