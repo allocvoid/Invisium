@@ -356,7 +356,6 @@ fn each_item_does_what_it_says() {
     // save image: through the page's download path, into the test folder
     let idx = tab_with(&mut b, PAGE);
     load_images(&mut b, &rx);
-    let before = std::fs::read_dir(&dir).map_or(0, |d| d.count());
     let s = right_click(&mut b, 10.0, 155.0, false).unwrap();
     pick(&mut b, &s, SAVE_IMAGE, &mut clip);
     let since = Instant::now();
@@ -368,8 +367,13 @@ fn each_item_does_what_it_says() {
             break;
         }
     }
-    let after: Vec<_> = std::fs::read_dir(&dir).unwrap().filter_map(|e| e.ok()).collect();
-    assert_eq!(after.len(), before + 1, "one file saved: {:?}", b.notice);
+    // The folder is shared by every test of this process (others save an `image.png` of their own
+    // meanwhile), so count nothing in it: the notice names the file this save made.
+    let notice = b.notice.as_ref().map(|n| n.0.clone()).unwrap_or_default();
+    let name = notice.strip_prefix("Downloaded ").and_then(|r| r.split(" to ").next()).unwrap_or("");
+    assert!(!name.is_empty(), "one file saved: {notice:?}");
+    let bytes = std::fs::read(dir.join(name)).unwrap_or_default();
+    assert!(bytes.starts_with(&[0x89, b'P', b'N', b'G']), "the saved picture is in the folder: {notice:?}");
     let _ = idx;
 }
 
