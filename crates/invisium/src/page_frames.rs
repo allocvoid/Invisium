@@ -58,6 +58,29 @@ pub struct FrameRequest {
     /// for an opaque one) and whether the network stack said it came from a local address.
     /// `None`: the embedding document started it.
     pub from: Option<(String, bool)>,
+    /// The referrer policy for this navigation: the `<iframe>`'s own `referrerpolicy`, or that of
+    /// the frame's document (or of its link or form) when its content navigates it. `None`: the
+    /// policy of the document that reported the request.
+    pub referrer_policy: Option<super::ReferrerPolicy>,
+}
+
+/// A document framed in a page asked for a new tab (`PageAction::Navigate { new_tab: true }`
+/// coming out of `Page::click` and the like): who it was, so the embedder can name it as the
+/// navigation's asker (`Page::take_frame_opener`) instead of the tab's document.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FrameOpener {
+    /// The address it asked for.
+    pub url: String,
+    /// Its serialized origin (`null` if opaque).
+    pub origin: String,
+    /// Its address (the referrer; empty for an opaque document).
+    pub address: String,
+    /// The network stack said it came from a local address.
+    pub local: bool,
+    /// The origins of the documents above it, nearest first.
+    pub above: Vec<String>,
+    /// The policy of its link (or its own).
+    pub policy: Option<super::ReferrerPolicy>,
 }
 
 /// A message from one document's scripts to another document (see `page_frame_msgs.rs`).
@@ -161,6 +184,18 @@ impl Page {
         self.frame_depth > 0
     }
 
+    /// The serialized origins of the documents above this one, nearest first (empty for the
+    /// tab's own document).
+    pub fn above_origins(&self) -> &[String] {
+        &self.xdoc.above
+    }
+
+    /// The framed document that asked for the new tab at `url` that this page's last action
+    /// returned, if a framed one did (else the tab's document asked).
+    pub fn take_frame_opener(&mut self, url: &str) -> Option<FrameOpener> {
+        self.xdoc.opener.take().filter(|o| o.url == url)
+    }
+
     /// Run `f` on this page and on every page framed in it, at any depth.
     pub fn for_each_page(&mut self, f: &mut dyn FnMut(&mut Page)) {
         f(self);
@@ -259,7 +294,8 @@ impl Page {
             return;
         }
         let by = self.origin();
-        self.frame_requests.push(FrameRequest { node: n, url: abs, body: None, by, from: None });
+        let referrer_policy = self.element_referrer(n);
+        self.frame_requests.push(FrameRequest { node: n, url: abs, body: None, by, from: None, referrer_policy });
     }
 
     /// What the network stack said about this document's address (`Response::served_local`;
@@ -356,6 +392,7 @@ impl Page {
         child.served_local = if child.xdoc.inherits_space { self.served_local } else { served_local };
         if url == BLANK || inline {
             child.xdoc.inherited = Some(self.origin());
+            child.xdoc.referrer.inherited = self.referrer_policy();
             child.xdoc.internal = self.is_internal();
         }
         // `sandbox` without `allow-same-origin` gives the frame an opaque origin: it shares
@@ -527,25 +564,44 @@ impl Page {
     /// another document into the frame; only a new tab is the embedder's business.
     pub(crate) fn frame_action(&mut self, node: NodeId, action: PageAction) -> PageAction {
         // what the frame's effective sandbox does not allow does not happen
-        let (flags, by, from) = match self.frames.get(&node) {
+        // (only what navigates the frame itself; a new tab's choice stays with the frame's page)
+        let target = match &action {
+            PageAction::Navigate { url, new_tab: false } | PageAction::Submit { url, .. } => Some(url.clone()),
+            _ => None,
+        };
+        let (flags, by, from, policy) = match self.frames.get_mut(&node) {
             Some(f) => {
                 let by = f.page.origin();
                 // (an opaque document sends no referrer: its address is not needed)
                 let addr = if by == "null" { String::new() } else { f.page.url.clone() };
-                (f.page.xdoc.sandbox, by, Some((addr, f.page.served_local)))
+                // the frame's document's referrer policy (or its link's or form's)
+                let policy = target.and_then(|t| f.page.take_nav_referrer(&t).policy);
+                // a new tab: the deepest document that asked for it is named
+                if let PageAction::Navigate { url, new_tab: true } = &action {
+                    let opener = f.page.take_frame_opener(url).unwrap_or_else(|| FrameOpener {
+                        url: url.clone(),
+                        origin: by.clone(),
+                        address: addr.clone(),
+                        local: f.page.served_local,
+                        above: f.page.xdoc.above.clone(),
+                        policy: f.page.take_nav_referrer(url).policy,
+                    });
+                    self.xdoc.opener = Some(opener);
+                }
+                (f.page.xdoc.sandbox, by, Some((addr, f.page.served_local)), policy)
             }
-            None => (None, "null".to_string(), None),
+            None => (None, "null".to_string(), None, None),
         };
         let allows = |bit| super::frame_msgs::sandbox_allows(flags, bit);
         match action {
             PageAction::Navigate { url, new_tab: false } => {
                 // the frame's own content navigates it: the frame's document starts it
-                self.navigate_frame(node, url, None, by, from);
+                self.navigate_frame(node, url, None, by, from, policy);
                 PageAction::Redraw
             }
             PageAction::Submit { .. } if !allows(super::frame_msgs::SB_FORMS) => PageAction::None,
             PageAction::Submit { url, body, content_type } => {
-                self.navigate_frame(node, url, body.map(|b| (b, content_type)), by, from);
+                self.navigate_frame(node, url, body.map(|b| (b, content_type)), by, from, policy);
                 PageAction::Redraw
             }
             PageAction::Navigate { new_tab: true, .. } if !allows(super::frame_msgs::SB_POPUPS) => PageAction::None,
@@ -560,7 +616,7 @@ impl Page {
     /// frame's own document, `from`, or this one). Only a frame that is shown (within the caps)
     /// is navigated, one navigation at a time (a newer one replaces the older), and one that
     /// shows nothing yet takes a place among the frames that show something. True if it goes.
-    pub(crate) fn navigate_frame(&mut self, node: NodeId, url: String, body: Option<(Vec<u8>, Option<String>)>, by: String, from: Option<(String, bool)>) -> bool {
+    pub(crate) fn navigate_frame(&mut self, node: NodeId, url: String, body: Option<(Vec<u8>, Option<String>)>, by: String, from: Option<(String, bool)>, referrer_policy: Option<super::ReferrerPolicy>) -> bool {
         if !is_http(&url) || !self.doc.is_connected(node) {
             return false;
         }
@@ -573,7 +629,7 @@ impl Page {
         self.xdoc.data_held.remove(&node);
         self.blob.frames.remove(node);
         self.frame_requests.retain(|r| r.node != node);
-        self.frame_requests.push(FrameRequest { node, url, body, by, from });
+        self.frame_requests.push(FrameRequest { node, url, body, by, from, referrer_policy });
         true
     }
 

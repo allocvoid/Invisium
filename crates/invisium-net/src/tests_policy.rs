@@ -102,7 +102,8 @@ fn referer_is_trimmed_to_origin_cross_site() {
     let heads = srv.heads();
     let referer = |h: &str| h.lines().find_map(|l| l.strip_prefix("Referer: ")).map(String::from);
     assert_eq!(referer(&heads[0]), Some(format!("http://site-a.test:{}/", srv.port)));
-    assert_eq!(referer(&heads[1]), Some(format!("http://site-a.test:{}/page?q=1", srv.port)));
+    // (another origin of the same site: the origin only, the default policy's rule)
+    assert_eq!(referer(&heads[1]), Some(format!("http://site-a.test:{}/", srv.port)));
     assert_eq!(referer(&heads[2]), None);
 }
 

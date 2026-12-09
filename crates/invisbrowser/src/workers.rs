@@ -382,6 +382,7 @@ impl WorkerPool {
         // (the tab's top as for the page's own requests: `loader::tab_top`)
         let top = crate::loader::tab_top(&page.url);
         let owner_local = owner_local(page, &req.document_url, top_local);
+        let (referrer_policy, foreign_ancestor) = owner_facts(page, &req.document_url);
         let (to, rx) = channel::<ToWorker>();
         let flight = Arc::new(Flight::default());
         let label = if req.name.is_empty() { format!("#{id}") } else { req.name.chars().take(40).collect() };
@@ -396,6 +397,8 @@ impl WorkerPool {
             top_local,
             owner_local,
             shown: self.shown.clone(),
+            referrer_policy,
+            foreign_ancestor,
         };
         // registered before its thread runs, so a tab-wide stop from now on reaches it
         self.stops.add(id, req.stop.clone());
@@ -509,6 +512,24 @@ fn owner_local(page: &mut Page, doc_url: &str, top_local: bool) -> bool {
         }
     });
     all.unwrap_or(false)
+}
+
+/// The referrer policy of the document at `doc_url` and whether a document above it is
+/// foreign (`doc_facts.rs`). Several documents at that address: the strictest of them; none:
+/// no referrer, and foreign.
+pub(crate) fn owner_facts(page: &mut Page, doc_url: &str) -> (Option<invisium_net::RefPolicy>, bool) {
+    let mut found: Option<(Option<invisium_net::RefPolicy>, bool)> = None;
+    page.for_each_page(&mut |p| {
+        if p.url == doc_url {
+            let policy = p.referrer_policy().map(crate::nav_referrer::net_policy);
+            let foreign = crate::doc_facts::foreign_above(&p.origin(), p.above_origins());
+            found = Some(match found {
+                Some((q, f)) => (if q == policy { q } else { Some(invisium_net::RefPolicy::NoReferrer) }, f || foreign),
+                None => (policy, foreign),
+            });
+        }
+    });
+    found.unwrap_or((Some(invisium_net::RefPolicy::NoReferrer), true))
 }
 
 /// A worker's console line, cut to `MAX_CONSOLE_LINE` bytes (on a character boundary).

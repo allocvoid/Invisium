@@ -5,14 +5,17 @@
 use crate::app::Browser;
 use crate::loader::{self, NetEvent, Sink};
 use crate::settings::Settings;
-use invisium_net::{BlockReason, NetError};
+use invisium_net::NetError;
 use std::io::{Read, Write};
 use std::net::TcpListener;
 use std::sync::mpsc::{channel, Receiver};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-const PRIVATE: NetError = NetError::Blocked(BlockReason::PrivateNetwork);
+/// A tab's document kept from `to`, a local address, as page content asked.
+fn refused(to: &str) -> NetError {
+    NetError::LocalNetwork { to: to.into(), by_user: false }
+}
 
 /// A server on 127.0.0.1 answering every request with a small document; it records each head.
 fn serve() -> (u16, Arc<Mutex<Vec<String>>>) {
@@ -106,20 +109,20 @@ fn a_public_page_never_sends_a_tab_to_a_local_address_and_the_user_may() {
     let target = format!("http://127.0.0.1:{port}/router/settings");
     // a link or script, a form's POST, a new-tab link (the right-click menu's too)
     assert_eq!(b.navigate_from_page(idx, from, &target, None, false), Some(idx));
-    assert_eq!(settle(&mut b, &rx, idx), Err(PRIVATE));
+    assert_eq!(settle(&mut b, &rx, idx), Err(refused(&target)));
     // the tab shows the browser's error page, at the address that was asked for
     assert_eq!((b.tabs[idx].url.as_str(), b.tabs[idx].docs.back().map(|d| d.1.as_str())), (target.as_str(), Some("invis://internal")));
     let idx = tab_at(&mut b, from, false);
     assert_eq!(b.navigate_from_page(idx, from, &target, Some((b"dns=1".to_vec(), None)), false), Some(idx));
-    assert_eq!(settle(&mut b, &rx, idx), Err(PRIVATE));
+    assert_eq!(settle(&mut b, &rx, idx), Err(refused(&target)));
     let idx = tab_at(&mut b, from, false);
     let opened = b.navigate_from_page(idx, from, &target, None, true).expect("a new tab");
     assert_ne!(opened, idx);
-    assert_eq!(settle(&mut b, &rx, opened), Err(PRIVATE));
+    assert_eq!(settle(&mut b, &rx, opened), Err(refused(&target)));
     let idx = tab_at(&mut b, from, false);
     b.context_open(idx, from, &target);
     let opened = b.tabs.len() - 1;
-    assert_eq!(settle(&mut b, &rx, opened), Err(PRIVATE));
+    assert_eq!(settle(&mut b, &rx, opened), Err(refused(&target)));
     assert!(heads.lock().unwrap().is_empty(), "nothing reached the local address");
     // the user goes there: typed, and Reload of the error page
     b.navigate(opened, &target, true, None);
@@ -136,6 +139,14 @@ fn a_page_navigation_says_who_asked_and_the_users_own_does_not() {
     // a page that is itself local may navigate the tab to a local address
     let from = format!("http://127.0.0.1:{port}/a?q=1");
     let idx = tab_at(&mut b, &from, true);
+    // (its page tells the loader its referrer policy on its first fetch round)
+    let until = std::time::Instant::now() + Duration::from_secs(20);
+    while !crate::nav_referrer::told(b.tabs[idx].id, &from) {
+        assert!(std::time::Instant::now() < until, "the page never told its policy");
+        b.active = idx;
+        b.frame_active();
+        std::thread::sleep(Duration::from_millis(10));
+    }
     let to = format!("http://127.0.0.1:{port}/b");
     b.navigate_from_page(idx, &from, &to, None, false);
     assert_eq!(settle(&mut b, &rx, idx), Ok(()));
@@ -179,10 +190,52 @@ fn a_navigation_in_headless_mode_says_who_asked() {
 
 #[test]
 fn the_error_page_names_the_local_address_as_text() {
-    let html = loader::error_html(&PRIVATE, "http://192.168.0.1/admin?x=<b>");
+    let local = "http://192.168.0.1/admin?x=<b>";
+    let html = loader::error_html(&refused(local), "http://public.example/page");
     assert!(html.contains("A page tried to open an address on your local network"), "{html}");
+    assert!(html.contains("A web page (not you)"), "{html}");
+    // the address refused, not the one the page asked for
     assert!(html.contains("http://192.168.0.1/admin?x=&lt;b&gt;"), "{html}");
+    assert!(!html.contains("public.example"), "{html}");
     assert!(!html.contains("invis://retry"), "no one-click way past it");
+}
+
+/// The address of the only link of an error page that leads off it (`invis://retry?url=`).
+fn way_on(html: &str) -> Vec<String> {
+    html.split("href=\"").skip(1).filter_map(|h| h.split('"').next()).filter(|h| h.starts_with("invis://retry")).map(str::to_string).collect()
+}
+
+#[test]
+fn the_user_sent_to_a_local_address_is_offered_exactly_that_address() {
+    let (port, heads) = serve();
+    let (mut b, rx) = browser();
+    let local = format!("http://127.0.0.1:{port}/router?a=1&b=<2>");
+    let err = NetError::LocalNetwork { to: local.clone(), by_user: true };
+    let html = loader::error_html(&err, "http://public.example/start");
+    assert!(html.contains("A site sent you on to your local network"), "{html}");
+    assert!(html.contains("You opened http://public.example/start"), "{html}");
+    assert!(html.contains(&format!("Open http://127.0.0.1:{port}/router?a=1&amp;b=&lt;2&gt;")), "{html}");
+    let links = way_on(&html);
+    assert_eq!(links.len(), 1, "{html}");
+    assert_eq!(loader::query_param(&links[0], "url").as_deref(), Some(local.as_str()));
+    // a web page cannot open that link (only the browser's own pages link to invis://)
+    let from = "http://public.example/page";
+    let idx = tab_at(&mut b, from, false);
+    assert_eq!(b.navigate_from_page(idx, from, &links[0], None, false), None);
+    assert!(b.navigate_from_page(idx, from, &links[0], None, true).is_none());
+    assert!(heads.lock().unwrap().is_empty());
+    // a click on the error page (which asks as the browser's own page): the user's own GET of
+    // exactly that address, naming nobody, with no referrer and no body
+    let idx = tab_at(&mut b, "invis://internal", false);
+    b.install(idx, b.tabs[idx].nav, "http://public.example/start".into(), html, true, false);
+    assert_eq!(b.navigate_from_page(idx, "invis://internal", &links[0], None, false), Some(idx));
+    assert_eq!(settle(&mut b, &rx, idx), Ok(()));
+    let heads = heads.lock().unwrap().clone();
+    assert_eq!(heads.len(), 1);
+    assert!(heads[0].starts_with("GET /router?a=1&b=%3C2%3E HTTP/1.1\r\n"), "{}", heads[0]);
+    for name in ["Referer", "Sec-Fetch-Site", "Content-Length", "Origin", "Cookie"] {
+        assert_eq!(hdr(&heads[0], name), None, "{name}");
+    }
 }
 
 #[test]

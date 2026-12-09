@@ -5,11 +5,12 @@
 
 var pendingFetches = Object.create(null);
 // `body` is a string, an ArrayBuffer, null, or (with `inParts`) a list of multipart pieces.
-function startFetch(method, url, headers, body, sameOrigin, credentials, done, inParts) {
+// `policy`: the request's own referrer policy ('' = the document's); it may only send less.
+function startFetch(method, url, headers, body, sameOrigin, credentials, done, inParts, policy) {
   var flat = [];
   headers.forEach(function (v, k) { flat.push(k, v); });
   if (NET_TRACE && body !== null && !inParts) netTrace('request', method, url, 0, headers, body);
-  var id = n.fetch(method, url, flat, body, sameOrigin, credentials, !!inParts);
+  var id = n.fetch(method, url, flat, body, sameOrigin, credentials, !!inParts, policy || '');
   pendingFetches[id] = done;
   return id;
 }
@@ -365,6 +366,9 @@ class Response {
   }
 }
 
+var REFERRER_POLICIES = ['', 'no-referrer', 'no-referrer-when-downgrade', 'same-origin', 'origin', 'strict-origin',
+  'origin-when-cross-origin', 'strict-origin-when-cross-origin', 'unsafe-url'];
+
 class Request {
   constructor(input, init) {
     init = init || {};
@@ -377,7 +381,11 @@ class Request {
     this.mode = init.mode !== undefined ? String(init.mode) : from ? from.mode : 'cors';
     this.credentials = init.credentials !== undefined ? String(init.credentials) : from ? from.credentials : 'same-origin';
     this.signal = init.signal !== undefined ? init.signal : from ? from.signal : null;
-    this.cache = 'default'; this.redirect = 'follow'; this.referrer = 'about:client'; this.destination = '';
+    this.cache = 'default'; this.redirect = 'follow'; this.destination = '';
+    // `referrer: ''` asks for none; any other value keeps the document's (never more)
+    this.referrer = init.referrer !== undefined ? (String(init.referrer) === '' ? '' : 'about:client') : from ? from.referrer : 'about:client';
+    var rp = init.referrerPolicy !== undefined ? String(init.referrerPolicy) : from ? from.referrerPolicy : '';
+    this.referrerPolicy = REFERRER_POLICIES.indexOf(rp) >= 0 ? rp : '';
     hide(this, '_body', init.body !== undefined ? init.body : from ? from._body : null);
   }
   clone() { return new Request(this); }
@@ -400,7 +408,7 @@ function fetch(input, init) {
       if (NET_TRACE) hide(r, '_tm', req.method);
       r.url = url; r.redirected = url !== req.url; r.type = 'basic';
       resolve(r);
-    }, enc[2]);
+    }, enc[2], req.referrer === '' ? 'no-referrer' : req.referrerPolicy);
     if (signal && typeof signal.addEventListener === 'function') {
       signal.addEventListener('abort', function () { cancelFetch(id); reject(signal.reason); });
     }

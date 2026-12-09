@@ -9,7 +9,7 @@ use std::rc::Rc;
 /// Cookie hooks that answer `k=v` whatever the address (so only the engine's own rule keeps
 /// a document from them).
 fn jar() -> CookieAccess {
-    (Rc::new(|_: &str| "k=v".to_string()), Rc::new(|_: &str, _: &str| {}))
+    (Rc::new(|_: &str, _: &[String]| "k=v".to_string()), Rc::new(|_: &str, _: &[String], _: &str| {}))
 }
 
 #[test]
@@ -94,4 +94,49 @@ fn a_data_document_the_user_opened_may_reload_itself_and_nothing_more() {
         let a = t.p.take_action();
         assert!(matches!(a, None | Some(crate::page::PageAction::None)), "{code}: {a:?}");
     }
+}
+
+#[test]
+fn the_cookie_jar_is_told_every_document_above() {
+    use std::cell::RefCell;
+    let seen: Rc<RefCell<Vec<String>>> = Rc::default();
+    let s = seen.clone();
+    let jar: CookieAccess = (Rc::new(move |doc: &str, above: &[String]| {
+        s.borrow_mut().push(format!("{doc} <- {}", above.join(" <- ")));
+        String::new()
+    }), Rc::new(|_: &str, _: &[String], _: &str| {}));
+    let mut t = T::new("");
+    t.p = Page::new("https://example.test/", "<body><iframe src='https://w.test/mid'></iframe>", super::tests::join(), (800.0, 600.0), crate::page::PageConfig { scripting: true, ..Default::default() });
+    t.p.set_cookie_access(jar);
+    let r = t.p.take_frame_requests().pop().expect("the frame");
+    t.p.frame_loaded(r.node, &r.url, "<iframe src='https://example.test/inner'></iframe>", false);
+    run(&mut t, 1, 2);
+    let mid = t.p.frames.get_mut(&r.node).expect("shown");
+    let inner = mid.page.take_frame_requests().pop().expect("the frame inside");
+    mid.page.frame_loaded(inner.node, &inner.url, "<script>document.cookie;</script>", false);
+    run(&mut t, 3, 2);
+    assert_eq!(*seen.borrow(), vec!["https://example.test/inner <- https://w.test <- https://example.test".to_string()]);
+}
+
+#[test]
+fn a_new_tab_a_framed_document_asks_for_names_that_document() {
+    let mut t = T::new("");
+    let cfg = crate::page::PageConfig { scripting: true, ..Default::default() };
+    t.p = Page::new("https://example.test/", "<body style='margin:0'><iframe style='border:0' src='https://widget.test/mid'></iframe>", super::tests::join(), (800.0, 600.0), cfg);
+    let r = t.p.take_frame_requests().pop().expect("the frame");
+    t.p.frame_loaded(r.node, &r.url, "<body style='margin:0'><iframe style='border:0' src='https://example.test/inner'></iframe>", false);
+    run(&mut t, 1, 2);
+    let mid = t.p.frames.get_mut(&r.node).expect("shown");
+    let inner = mid.page.take_frame_requests().pop().expect("the frame inside");
+    let link = "<body style='margin:0'><a target=_blank referrerpolicy=origin href='https://example.test/new' style='display:block;width:100px;height:20px'>n</a>";
+    mid.page.frame_loaded(inner.node, &inner.url, link, true);
+    run(&mut t, 2, 2);
+    let a = t.p.click(10.0, 10.0, false);
+    assert_eq!(a, crate::page::PageAction::Navigate { url: "https://example.test/new".into(), new_tab: true });
+    let o = t.p.take_frame_opener("https://example.test/new").expect("the framed document asked");
+    assert_eq!((o.origin.as_str(), o.address.as_str(), o.local), ("https://example.test", "https://example.test/inner", true));
+    assert_eq!(o.above, vec!["https://widget.test".to_string(), "https://example.test".to_string()]);
+    assert_eq!(o.policy, Some(crate::page::ReferrerPolicy::Origin));
+    // taken once, and only for that address
+    assert!(t.p.take_frame_opener("https://example.test/new").is_none());
 }

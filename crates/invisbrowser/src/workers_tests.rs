@@ -393,7 +393,7 @@ fn classic_import_scripts_asks_as_a_pages_classic_script() {
     use invisium_net::{Credentials, FetchMode, Request, ResourceKind, Url};
     let page = Url::parse("https://example.test/page").expect("url");
     let cdn = Url::parse("https://cdn.example.org/lib.js").expect("url");
-    let asker = Asker { referrer: Some(page.clone()), top_level: page.clone(), initiator: Some(page.clone()), top_local: false, initiator_local: false, opaque: false };
+    let asker = Asker { referrer: Some(page.clone()), top_level: page.clone(), initiator: Some(page.clone()), top_local: false, initiator_local: false, opaque: false, referrer_policy: None, foreign_ancestor: false };
     // what the page does for a classic cross-origin `<script src>`
     let mut by_page = Request::get(cdn.clone(), ResourceKind::Script);
     asker.stamp(&mut by_page);
@@ -509,6 +509,8 @@ fn ctx(origin: &str, document_url: &str, top: &str) -> crate::worker_thread::Ctx
         top_local: false,
         owner_local: true,
         shown: Arc::new(std::sync::atomic::AtomicBool::new(true)),
+        referrer_policy: None,
+        foreign_ancestor: false,
     }
 }
 
@@ -529,7 +531,7 @@ fn a_workers_requests_carry_its_own_origin() {
     assert_eq!(a.initiator.as_ref().map(|u| u.scheme().to_string()), Some("data".to_string()));
     assert!(a.referrer.is_none());
     assert!(!a.initiator_local);
-    let f = invisium::page::ScriptFetch { id: 1, url: "https://example.test/x".into(), method: "GET".into(), headers: Vec::new(), body: None, same_origin: false, credentials: 2 };
+    let f = invisium::page::ScriptFetch { id: 1, url: "https://example.test/x".into(), method: "GET".into(), headers: Vec::new(), body: None, same_origin: false, credentials: 2, referrer_policy: None };
     let req = crate::loader::script_request(f, &a).expect("a request");
     assert_eq!(req.credentials, invisium_net::Credentials::Omit, "an opaque worker sends no cookies");
     // a framed document's worker: the frame's origin asks, the tab's document partitions
@@ -614,4 +616,58 @@ fn a_failed_fetch_of_a_worker_rejects_and_says_so_in_the_pages_console() {
         }
         std::thread::sleep(Duration::from_millis(1));
     }
+}
+
+#[test]
+fn a_workers_requests_follow_its_documents_place_and_referrer_policy() {
+    use crate::worker_thread::{fetch_script, worker_asker};
+    use invisium_net::{RefPolicy, Url};
+    use std::io::{Read, Write};
+    let l = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+    let port = l.local_addr().unwrap().port();
+    let heads = Arc::new(Mutex::new(Vec::<String>::new()));
+    let seen = heads.clone();
+    std::thread::spawn(move || {
+        for s in l.incoming() {
+            let Ok(mut s) = s else { continue };
+            let _ = s.set_read_timeout(Some(Duration::from_secs(5)));
+            let (mut buf, mut b) = (Vec::new(), [0u8; 1024]);
+            while !buf.windows(4).any(|w| w == b"\r\n\r\n") {
+                match s.read(&mut b) {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => buf.extend_from_slice(&b[..n]),
+                }
+            }
+            seen.lock().unwrap().push(String::from_utf8_lossy(&buf).to_string());
+            let _ = s.write_all(b"HTTP/1.1 200 OK\r\nContent-Type: text/javascript\r\nContent-Length: 1\r\nConnection: close\r\n\r\n1");
+        }
+    });
+    let base = format!("http://127.0.0.1:{port}");
+    let doc = format!("{base}/doc");
+    // (plain HTTP allowed: the server speaks no TLS)
+    let net = Arc::new(NetService::new(invisium_net::NetConfig { https_only: false, ..Settings::default().net_config() }));
+    let cases = [(false, None), (true, Some(RefPolicy::NoReferrer))];
+    for (i, (foreign, policy)) in cases.into_iter().enumerate() {
+        let mut c = ctx(&base, &doc, &doc);
+        c.req.url = format!("{base}/w{i}.js");
+        c.net = net.clone();
+        c.foreign_ancestor = foreign;
+        c.referrer_policy = policy;
+        let at = Url::parse(&doc).unwrap();
+        c.net.set_script_cookie(&at, &at, "k=v");
+        let got = fetch_script(&c);
+        assert!(got.is_ok(), "{got:?}");
+        // and what the worker itself asks for
+        let a = worker_asker(&c, &c.req.url).expect("an asker");
+        assert_eq!((a.foreign_ancestor, a.referrer_policy), (foreign, policy));
+    }
+    let heads = heads.lock().unwrap().clone();
+    let get = |path: &str, name: &str| {
+        let h = heads.iter().find(|h| h.starts_with(&format!("GET {path} "))).expect("asked for");
+        h.lines().find_map(|l| l.split_once(':').filter(|(n, _)| n.eq_ignore_ascii_case(name)).map(|(_, v)| v.trim().to_string()))
+    };
+    // a document of the tab's own: its cookie, its address as the referrer
+    assert_eq!((get("/w0.js", "Cookie"), get("/w0.js", "Referer")), (Some("k=v".to_string()), Some(doc.clone())));
+    // one below a frame of another site, with `no-referrer`: neither
+    assert_eq!((get("/w1.js", "Cookie"), get("/w1.js", "Referer")), (None, None));
 }

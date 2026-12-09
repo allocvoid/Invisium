@@ -177,6 +177,15 @@ pub fn downloads(rows: &[(String, String)], folder: &str) -> String {
     document("Downloads", "downloads", &b)
 }
 
+/// An error page whose one way on is a link "Open <open>" that opens exactly that address as
+/// the user's own navigation (through `invis://retry?url=`, as `error`'s retry link).
+pub fn error_open(title: &str, detail: &str, url: &str, open: &str) -> String {
+    let mut b = format!("<div class=\"error\"><h1>{}</h1><p>{}</p><p><span class=\"error-url\">{}</span></p>", esc(title), esc(detail), esc(url));
+    let _ = write!(b, "<p><a class=\"btn-primary\" href=\"invis://retry?url={}\">Open {}</a></p>", enc(open), esc(open));
+    b.push_str("</div>");
+    document(title, "", &b)
+}
+
 /// `retry_url` becomes an `invis://retry?url=` link, so the page itself never links off-device.
 pub fn error(title: &str, detail: &str, url: &str, retry_url: Option<&str>) -> String {
     let mut b = format!("<div class=\"error\"><h1>{}</h1><p>{}</p><p><span class=\"error-url\">{}</span></p>", esc(title), esc(detail), esc(url));

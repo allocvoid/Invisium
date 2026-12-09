@@ -116,7 +116,7 @@ fn loose_ipv4(host: &str) -> Loose {
 /// Whether a URL host is local by itself: `localhost`, `*.localhost`, or an IP literal (in any
 /// notation) that is loopback, private, link-local or unspecified. `None` when the host looks
 /// like an address but cannot be understood.
-fn classify(host: &str) -> Option<bool> {
+pub(crate) fn classify(host: &str) -> Option<bool> {
     let h = host.strip_suffix('.').unwrap_or(host).to_ascii_lowercase();
     if h.is_empty() {
         return Some(false);

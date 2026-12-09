@@ -29,7 +29,7 @@ mod animating;
 pub(crate) mod canvas;
 #[path = "page_frames.rs"]
 pub(crate) mod frames;
-pub use frames::FrameRequest;
+pub use frames::{FrameOpener, FrameRequest};
 #[path = "page_sockets.rs"]
 pub(crate) mod sockets;
 pub use sockets::{PageSocket, SocketEvent, SocketRequest};
@@ -96,6 +96,9 @@ pub(crate) use dropdown::list_box_rows;
 pub use dropdown::{DropdownAsk, MAX_OPTIONS, MAX_OPTION_LABEL};
 #[path = "page_cssom.rs"]
 pub(crate) mod cssom;
+#[path = "page_referrer.rs"]
+pub mod referrer;
+pub use referrer::{RefChoice, ReferrerPolicy};
 
 /// Resolves a reference against a base URL: `(base, reference) -> absolute`.
 pub type UrlJoin = Rc<dyn Fn(&str, &str) -> Option<String>>;
@@ -135,6 +138,9 @@ pub struct ResourceRequest {
     /// success with `image_pixels_from(.., cors: true, ..)`. 0 = `anonymous` (cookies only to
     /// the document's own origin), 1 = `use-credentials` (cookies to the other origin too).
     pub cors: Option<u8>,
+    /// The asking element's own referrer policy (`referrerpolicy`, `rel="noreferrer"`);
+    /// `None`: the document's (`Page::referrer_policy`).
+    pub referrer_policy: Option<ReferrerPolicy>,
 }
 
 /// A network request started by page script (`fetch`, `XMLHttpRequest`). The embedder must
@@ -153,6 +159,9 @@ pub struct ScriptFetch {
     pub same_origin: bool,
     /// 0 = never send cookies, 1 = only to the page's own origin, 2 = also cross-origin.
     pub credentials: u8,
+    /// The request's own referrer policy (`fetch`'s `referrerPolicy`, or `no-referrer` for
+    /// `referrer: ''`); `None`: the document's. It may only send less than the document's.
+    pub referrer_policy: Option<ReferrerPolicy>,
 }
 
 /// The response to a `ScriptFetch`, already filtered by the network stack.
@@ -167,7 +176,9 @@ pub struct FetchResult {
 
 /// `document.cookie` access provided by the embedder: (read cookies for a document address,
 /// store a cookie string for a document address).
-pub type CookieAccess = (Rc<dyn Fn(&str) -> String>, Rc<dyn Fn(&str, &str)>);
+/// Both are given the document's address and the origins of the documents above it (nearest
+/// first; empty for a tab's own document): a frame below a frame of another site is third party.
+pub type CookieAccess = (Rc<dyn Fn(&str, &[String]) -> String>, Rc<dyn Fn(&str, &[String], &str)>);
 
 #[derive(Clone, Debug)]
 pub struct PageConfig {
@@ -882,9 +893,19 @@ impl Page {
     }
 
     fn request(&mut self, url: String, kind: ResKind) -> u32 {
+        self.request_as(url, kind, None)
+    }
+
+    /// `request` for element `n` (`NO_NODE`: none), with its own referrer policy.
+    pub(crate) fn request_for(&mut self, url: String, kind: ResKind, n: NodeId) -> u32 {
+        let policy = if n == NO_NODE { None } else { self.element_referrer(n) };
+        self.request_as(url, kind, policy)
+    }
+
+    fn request_as(&mut self, url: String, kind: ResKind, referrer_policy: Option<ReferrerPolicy>) -> u32 {
         let id = self.next_req;
         self.next_req += 1;
-        let r = ResourceRequest { id, url, kind, local: None, cors: None };
+        let r = ResourceRequest { id, url, kind, local: None, cors: None, referrer_policy };
         // the page answers `blob:` addresses itself, on its next `pump`, with what the
         // address names now that the load starts
         if blobs::is_blob(&r.url) {
@@ -913,7 +934,8 @@ impl Page {
             }
         }
         if self.requested_images.insert(url.clone()) {
-            let id = self.request(url.clone(), ResKind::Image);
+            // (one request per address: the first element to ask for it chooses the policy)
+            let id = self.request_for(url.clone(), ResKind::Image, node);
             self.img.reqs.insert(id, url);
         }
     }
@@ -1071,7 +1093,7 @@ impl Page {
                 let base = self.base_url.clone();
                 self.add_inline_sheet(&css, &base, media, None, n, key, (base_key, sid, None));
             } else if let Some(abs) = self.doc.attr(n, a::HREF).and_then(|h| self.resolve(h)) {
-                let id = self.request(abs.clone(), ResKind::Stylesheet);
+                let id = self.request_for(abs.clone(), ResKind::Stylesheet, n);
                 self.sheet_urls.insert(id, abs.clone());
                 self.slots.push(Slot { owner: n, key, state: SlotState::Pending { id, media }, base: base_key, sid, import_of: None, url: abs });
             }
@@ -1095,6 +1117,7 @@ impl Page {
             match self.doc.tag(n) {
                 a::SCRIPT if self.cfg.scripting => self.discover_script(n, parser),
                 a::IFRAME => self.discover_frame(n),
+                a::META => self.discover_meta(n),
                 a::IMG => {
                     let own = self.doc.attr(n, a::SRC).filter(|s| !s.trim().is_empty()).or_else(|| self.doc.attr(n, a::SRCSET).and_then(srcset_pick));
                     let named = self.doc.attr(n, a::SRC).is_some() || own.is_some();
@@ -2021,7 +2044,10 @@ impl Page {
                     return action;
                 }
                 match self.link_at(at) {
-                    Some((_, url)) if proceed => self.outgoing(PageAction::Navigate { url, new_tab: true }),
+                    Some((anchor, url)) if proceed => {
+                        self.note_nav_referrer(anchor, &url);
+                        self.outgoing(PageAction::Navigate { url, new_tab: true })
+                    }
                     _ => redraw(self),
                 }
             }
@@ -2159,6 +2185,7 @@ impl Page {
                     return a;
                 }
             }
+            self.note_nav_referrer(anchor, &url);
             return self.outgoing(PageAction::Navigate { url, new_tab: new_tab || blank });
         }
         if self.needs_update() {
@@ -2425,7 +2452,7 @@ impl Page {
         }
         let post =self.doc.attr(form, a::METHOD).map_or(false, |m| m.eq_ignore_ascii_case("post"));
         let multipart = post && self.doc.attr(form, a::ENCTYPE).map_or(false, |e| e.trim().eq_ignore_ascii_case("multipart/form-data"));
-        if multipart {
+        let out = if multipart {
             let (body, boundary) = multipart_body(&pairs, &files);
             PageAction::Submit { url: abs, body: Some(body), content_type: Some(format!("multipart/form-data; boundary={boundary}")) }
         } else if post {
@@ -2433,7 +2460,12 @@ impl Page {
         } else {
             let base = abs.split('#').next().unwrap_or("").split('?').next().unwrap_or("").to_string();
             PageAction::Submit { url: format!("{base}?{encoded}"), body: None, content_type: None }
+        };
+        if let PageAction::Submit { url, .. } = &out {
+            let url = url.clone();
+            self.note_nav_referrer(form, &url);
         }
+        out
     }
 
     fn pick_action(&self, control: NodeId) -> PageAction {

@@ -157,6 +157,7 @@ pub(crate) fn ws_request(url: &str, top: &str) -> WsRequest {
         initiator: None,
         top_local: false,
         initiator_local: false,
+        foreign_ancestor: false,
     }
 }
 

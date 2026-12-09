@@ -147,6 +147,7 @@ fn http2_off_and_websockets_offer_only_http11() {
         initiator: None,
         top_local: false,
         initiator_local: false,
+        foreign_ancestor: false,
     };
     let _handle = svc.websocket(ws, |_| {});
     let start = Instant::now();

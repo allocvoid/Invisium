@@ -50,7 +50,7 @@ impl Page {
         let pending = match self.doc.attr(n, a::SRC).map(|s| s.to_string()) {
             Some(src) => {
                 let Some(abs) = self.resolve(&src).filter(|_| !src.trim().is_empty()) else { return };
-                let id = self.request(abs.clone(), ResKind::Script);
+                let id = self.request_for(abs.clone(), ResKind::Script, n);
                 PendingScript { node: n, url: abs, source: None, req: Some(id), failed: false, seq: 0, deferred: false }
             }
             None => {
@@ -420,6 +420,8 @@ impl Page {
                 (a::SCRIPT, a::SRC) => self.discover_node(n, false),
                 // a frame given another address (or inline document) loads it
                 (a::IFRAME, _) if name == a::SRC || name.as_str() == "srcdoc" => self.discover_node(n, false),
+                // a referrer `<meta>` given another `content` (or made one) is read again
+                (a::META, a::NAME | a::CONTENT) => self.discover_meta(n),
                 (a::BASE, _) => {
                     if let Some(abs) = self.doc.attr(n, a::HREF).and_then(|h| (self.join)(&self.url, h)) {
                         self.base_url = abs;

@@ -511,7 +511,8 @@ impl Page {
             let room = self.real_frames() + self.frame_requests.len() + self.blob.frames.len() < super::frames::MAX_FRAMES;
             if room && self.frame_srcs.get(&n) == Some(&super::frames::src_key(&w.url)) && !self.frame_requests.iter().any(|r| r.node == n) {
                 let by = self.origin();
-                self.frame_requests.push(FrameRequest { node: n, url: w.url, body: None, by, from: None });
+                let referrer_policy = self.element_referrer(n);
+                self.frame_requests.push(FrameRequest { node: n, url: w.url, body: None, by, from: None, referrer_policy });
             }
             return;
         }

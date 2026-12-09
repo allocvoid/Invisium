@@ -92,10 +92,21 @@ fn e8_origin_cookies_and_clear_site_data() {
     let (ws, rx) = open(&svc, req.clone());
     opened(&rx);
     ws.close(Some(1000), "");
-    // From a frame: Origin is the frame's origin; cookies still follow the tab.
-    req.initiator = Some(Url::parse("http://site-b.test:9000/frame").unwrap());
-    let (ws, rx) = open(&svc, req);
+    // From a frame of another site: Origin is the frame's origin; cross-site, so no cookie.
+    let mut framed = req.clone();
+    framed.initiator = Some(Url::parse("http://site-b.test:9000/frame").unwrap());
+    let (ws, rx) = open(&svc, framed);
     opened(&rx);
+    // From a frame of the tab's site below a frame of another site: no cookie either.
+    let mut below = req.clone();
+    below.initiator = Some(Url::parse("http://site-a.test/inner").unwrap());
+    below.foreign_ancestor = true;
+    let (ws2, rx2) = open(&svc, below);
+    opened(&rx2);
+    // ... and without that document above: the tab's cookie
+    req.initiator = Some(Url::parse("http://site-a.test/inner").unwrap());
+    let (ws4, rx4) = open(&svc, req);
+    opened(&rx4);
     // Third-party socket under FirstPartyOnly: no cookie.
     let (ws3, rx3) = open(&svc, ws_request(&format!("ws://site-a.test:{p}/"), "http://site-b.test/"));
     opened(&rx3);
@@ -103,8 +114,10 @@ fn e8_origin_cookies_and_clear_site_data() {
     assert_eq!(hdr(&heads[0], "Origin"), Some("http://site-a.test"));
     assert_eq!(hdr(&heads[0], "Cookie"), Some("sid=42"));
     assert_eq!(hdr(&heads[1], "Origin"), Some("http://site-b.test:9000"));
-    assert_eq!(hdr(&heads[1], "Cookie"), Some("sid=42"));
+    assert_eq!(hdr(&heads[1], "Cookie"), None);
     assert_eq!(hdr(&heads[2], "Cookie"), None);
+    assert_eq!(hdr(&heads[3], "Cookie"), Some("sid=42"));
+    assert_eq!(hdr(&heads[4], "Cookie"), None);
     // The fixed header set, identical for every user.
     for name in ["User-Agent", "Accept-Language", "Sec-WebSocket-Version", "Upgrade", "Connection"] {
         assert!(hdr(&heads[0], name).is_some(), "{name}");
@@ -112,10 +125,10 @@ fn e8_origin_cookies_and_clear_site_data() {
     assert!(!heads[0].contains("Sec-WebSocket-Extensions"));
     // clear_site_data closes every open socket with 1001.
     svc.clear_site_data();
-    for rx in [&rx, &rx3] {
+    for rx in [&rx, &rx2, &rx4, &rx3] {
         assert_eq!(next(rx), WsEvent::Closed { code: 1001, reason: String::new(), clean: true });
     }
-    drop((ws, ws3));
+    drop((ws, ws2, ws4, ws3));
 }
 
 #[test]

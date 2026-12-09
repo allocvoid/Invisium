@@ -148,7 +148,11 @@ pub(crate) async fn handshake(inner: &Inner, req: &WsRequest) -> Result<Establis
     // Scheme rules (HTTPS-only upgrades ws, mixed content), tracker list, third-party policy.
     let upgraded = policy::check(&cfg, &mut url, Some(top), ResourceKind::Xhr)?;
     // (a document of no origin is third party to every site, as for requests)
-    let third = policy::is_third_party(Some(top), &url) || policy::of_no_origin(req.initiator.as_ref());
+    let third = policy::is_third_party(Some(top), &url)
+        || policy::of_no_origin(req.initiator.as_ref())
+        // (an asking document of another site, or one below a document of another site)
+        || req.foreign_ancestor
+        || req.initiator.as_ref().is_some_and(|i| i.is_http() && !crate::psl::same_site(i, &url));
     let partition = registrable_domain(top.host()).to_string();
     let ctx = Ctx { partition: &partition, url: &url, cross_site: third, top_level_get: false, now: unix_now() };
     let cookies_ok = policy::cookies_allowed(&cfg, third);

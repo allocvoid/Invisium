@@ -194,6 +194,10 @@ pub(crate) struct XDoc {
     /// A blank, inline or `data:` document: no response said where it came from, so it is in
     /// the address space of the document that embeds it (`Page::set_served_local`).
     pub inherits_space: bool,
+    /// This document's referrer policy words (`page_referrer.rs`).
+    pub referrer: super::referrer::RefState,
+    /// The framed document that asked for the new tab this page's last action returned.
+    pub opener: Option<super::frames::FrameOpener>,
 }
 
 /// True for an address that names the blank document (`about:blank`, with any query or

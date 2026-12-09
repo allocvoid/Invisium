@@ -59,13 +59,17 @@ fn e2_cookies_stay_partitioned_by_the_tab() {
     });
     let svc = service(local_cfg());
     let (a, b) = (srv.url("site-a.test", "/top"), srv.url("site-b.test", "/frame"));
-    // A site-b frame inside site-a's tab talks to site-a: first-party for the tab (third-party
-    // decisions stay with the tab), and stored in site-a's partition, not the frame's.
+    // A site-b frame inside site-a's tab talks to site-a: the frame is of another site, so the
+    // request is cross-site (third party): under FirstPartyOnly nothing is stored or sent.
     let in_frame = |path: &str| framed(sub(&srv.url("site-a.test", path), &a, ResourceKind::Image), &b);
     fetch(&svc, in_frame("/set")).unwrap();
-    assert_eq!(fetch(&svc, in_frame("/echo")).unwrap().body, b"f=1");
-    let tab_a = sub(&srv.url("site-a.test", "/echo"), &a, ResourceKind::Image);
-    assert_eq!(fetch(&svc, tab_a).unwrap().body, b"f=1");
+    assert_eq!(fetch(&svc, in_frame("/echo")).unwrap().body, b"-");
+    // the tab's own requests are first party, and stored in site-a's partition
+    let tab_a = |path: &str| sub(&srv.url("site-a.test", path), &a, ResourceKind::Image);
+    fetch(&svc, tab_a("/set")).unwrap();
+    assert_eq!(fetch(&svc, tab_a("/echo")).unwrap().body, b"f=1");
+    // and the frame of another site still gets none of it
+    assert_eq!(fetch(&svc, in_frame("/echo")).unwrap().body, b"-");
     // A tab of the frame's own site has a partition of its own.
     let tab_b = sub(&srv.url("site-a.test", "/echo"), &b, ResourceKind::Image);
     assert_eq!(fetch(&svc, tab_b).unwrap().body, b"-");

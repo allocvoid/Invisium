@@ -201,6 +201,26 @@ pub struct Request {
     /// For a frame's document: the document that started the navigation (`Sec-Fetch-Site`).
     /// `None`: not known, and no `Sec-Fetch-*` header is sent.
     pub navigated_by: Option<NavInitiator>,
+    /// The referrer policy the asking document (or element) chose for `referrer`; `None`: the
+    /// default (`strict-origin-when-cross-origin`). Applied at every hop (`referrer.rs`).
+    pub referrer_policy: Option<RefPolicy>,
+    /// A document above the asking one (in the tab's tree of frames) is of another site than
+    /// it, or of no origin: whatever it asks for is cross-site (SameSite cookies, third party).
+    pub foreign_ancestor: bool,
+}
+
+/// A document's or element's referrer policy (the `Referrer-Policy` values). None is ever
+/// allowed to send more than the default would: see `referrer.rs`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum RefPolicy {
+    NoReferrer,
+    NoReferrerWhenDowngrade,
+    Origin,
+    OriginWhenCrossOrigin,
+    SameOrigin,
+    StrictOrigin,
+    StrictOriginWhenCrossOrigin,
+    UnsafeUrl,
 }
 
 /// The document that started a frame's navigation.
@@ -228,6 +248,8 @@ impl Request {
             top_local: false,
             initiator_local: false,
             navigated_by: None,
+            referrer_policy: None,
+            foreign_ancestor: false,
         }
     }
 }
@@ -273,6 +295,8 @@ pub struct WsRequest {
     /// As in `Request`.
     pub top_local: bool,
     pub initiator_local: bool,
+    /// As in `Request`.
+    pub foreign_ancestor: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -361,6 +385,10 @@ pub enum NetError {
     TooManyRedirects,
     Protocol(String),
     Cancelled,
+    /// A tab's document was kept from an address on the local network (private-network
+    /// protection): `to` is the exact address refused. `by_user`: the user's own navigation,
+    /// sent there by a public server's redirect (else page content started it).
+    LocalNetwork { to: String, by_user: bool },
 }
 
 impl fmt::Display for NetError {
@@ -378,6 +406,7 @@ impl fmt::Display for NetError {
             NetError::TooManyRedirects => f.write_str("too many redirects"),
             NetError::Protocol(s) => write!(f, "protocol error: {s}"),
             NetError::Cancelled => f.write_str("cancelled"),
+            NetError::LocalNetwork { by_user, .. } => write!(f, "blocked: PrivateNetwork (tab document, {})", if *by_user { "user" } else { "page" }),
         }
     }
 }

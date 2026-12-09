@@ -433,8 +433,8 @@ fn document_cookie_uses_the_embedders_jar() {
     let mut p = Page::new("https://example.test/", html, join(), (800.0, 600.0), cfg);
     let (r, w) = (jar.clone(), jar.clone());
     p.set_cookie_access((
-        Rc::new(move |url: &str| format!("{} @{}", r.borrow().join("; "), url)),
-        Rc::new(move |_url: &str, cookie: &str| w.borrow_mut().push(cookie.split(';').next().unwrap_or("").to_string())),
+        Rc::new(move |url: &str, _: &[String]| format!("{} @{}", r.borrow().join("; "), url)),
+        Rc::new(move |_url: &str, _: &[String], cookie: &str| w.borrow_mut().push(cookie.split(';').next().unwrap_or("").to_string())),
     ));
     p.pump(0.0);
     let log: Vec<String> = p.take_console().into_iter().map(|m| m.text).collect();

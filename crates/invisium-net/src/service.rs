@@ -328,16 +328,27 @@ impl NetService {
     /// What `document.cookie` returns for a document at `url` whose tab shows `top_level`.
     /// Never includes `HttpOnly` cookies; obeys the cookie policy and partitioning.
     pub fn script_cookies(&self, url: &Url, top_level: &Url) -> String {
+        self.script_cookies_in(url, top_level, &[])
+    }
+
+    /// `script_cookies` for a framed document: `above` are the documents above it (`None`: one
+    /// of no web origin). Third party if the tab's document or ANY of them is of another site.
+    pub fn script_cookies_in(&self, url: &Url, top_level: &Url, above: &[Option<Url>]) -> String {
         let cfg = self.inner.config();
-        let Some(access) = ScriptCookieAccess::new(&cfg, url, top_level) else { return String::new() };
+        let Some(access) = ScriptCookieAccess::new(&cfg, url, top_level, foreign_above(url, above)) else { return String::new() };
         lock(&self.inner.jar).script_string(&access.ctx(url))
     }
 
     /// `document.cookie = "..."`: stored like a `Set-Cookie` header from `url`, except that
     /// `HttpOnly` cookies cannot be created or overwritten from script.
     pub fn set_script_cookie(&self, url: &Url, top_level: &Url, cookie: &str) {
+        self.set_script_cookie_in(url, top_level, &[], cookie)
+    }
+
+    /// `set_script_cookie` for a framed document (`above` as for `script_cookies_in`).
+    pub fn set_script_cookie_in(&self, url: &Url, top_level: &Url, above: &[Option<Url>], cookie: &str) {
         let cfg = self.inner.config();
-        let Some(access) = ScriptCookieAccess::new(&cfg, url, top_level) else { return };
+        let Some(access) = ScriptCookieAccess::new(&cfg, url, top_level, foreign_above(url, above)) else { return };
         lock(&self.inner.jar).store_from_script(&access.ctx(url), cookie);
     }
 
@@ -394,14 +405,19 @@ impl NetService {
 }
 
 /// Whether, and in which partition, a document's script may touch cookies.
+/// A document above `url` is of another site (or of none).
+fn foreign_above(url: &Url, above: &[Option<Url>]) -> bool {
+    above.iter().any(|a| a.as_ref().map_or(true, |a| !a.is_http() || !same_site(a, url)))
+}
+
 struct ScriptCookieAccess {
     partition: String,
     cross_site: bool,
 }
 
 impl ScriptCookieAccess {
-    fn new(cfg: &NetConfig, url: &Url, top_level: &Url) -> Option<ScriptCookieAccess> {
-        let cross_site = policy::is_third_party(Some(top_level), url);
+    fn new(cfg: &NetConfig, url: &Url, top_level: &Url, foreign_above: bool) -> Option<ScriptCookieAccess> {
+        let cross_site = policy::is_third_party(Some(top_level), url) || foreign_above;
         (url.is_http() && policy::cookies_allowed(cfg, cross_site)).then(|| ScriptCookieAccess {
             partition: registrable_domain(top_level.host()).to_string(),
             cross_site,
@@ -556,6 +572,15 @@ impl Wire<'_> {
     }
 }
 
+/// A tab's document kept from a local address says which address, and whether the user's own
+/// navigation was redirected there (else page content started it).
+fn tab_refusal(e: NetError, tab_doc: bool, req: &Request, url: &Url) -> NetError {
+    match e {
+        NetError::Blocked(BlockReason::PrivateNetwork) if tab_doc => NetError::LocalNetwork { to: url.to_string(), by_user: req.navigated_by.is_none() },
+        e => e,
+    }
+}
+
 async fn run(inner: &Inner, req: Request, mut on_head: Option<OnHead>) -> Result<Response, NetError> {
     let (cfg, generation) = inner.snapshot();
     let epoch = inner.epoch();
@@ -571,8 +596,12 @@ async fn run(inner: &Inner, req: Request, mut on_head: Option<OnHead>) -> Result
     // document that started it decides its SameSite cookies, its `Sec-Fetch-*` and whether it
     // may reach the local network. One the user made has no `navigated_by` and none of this.
     let page_nav = top.is_none() && req.kind == ResourceKind::Document && req.navigated_by.is_some();
-    let guard_local = privnet::guards_for(top, req.top_local, req.initiator.as_ref(), req.initiator_local)
+    let mut guard_local = privnet::guards_for(top, req.top_local, req.initiator.as_ref(), req.initiator_local)
         || (page_nav && privnet::guards_navigation(req.navigated_by.as_ref(), req.initiator_local));
+    // A tab's document, the user's own navigation included: the address asked for may be
+    // local, and so may the next hop that a local server redirects to; once a public server
+    // has redirected, no hop may be local (it must not send the browser into the user's router).
+    let tab_doc = top.is_none() && req.kind == ResourceKind::Document;
     let mut url = req.url.clone();
     let mut method = req.method;
     let mut body = req.body.clone();
@@ -583,7 +612,7 @@ async fn run(inner: &Inner, req: Request, mut on_head: Option<OnHead>) -> Result
     let mut site = 0usize;
     loop {
         // Private-network protection comes first on every hop, in every mode.
-        privnet::check_host(guard_local, url.host())?;
+        privnet::check_host(guard_local, url.host()).map_err(|e| tab_refusal(e, tab_doc, &req, &url))?;
         let upgraded = policy::check(&cfg, &mut url, top, req.kind)?;
         if let Some(by) = &req.navigated_by {
             site = site.max(policy::site_of(by, &url));
@@ -603,7 +632,10 @@ async fn run(inner: &Inner, req: Request, mut on_head: Option<OnHead>) -> Result
         // Rules 1-3: refuses a hop the script may not make before anything is sent.
         let hop = cors::plan_hop(page, &url, req.mode, req.credentials, chain)?;
         let opaque_asker = policy::of_no_origin(req.initiator.as_ref());
-        let third = policy::is_third_party(top, &url);
+        // The asking document is of another site than the address, or one above it is of
+        // another site (or of none): cross-site, as a request to another site than the tab's is.
+        let foreign = req.foreign_ancestor || req.initiator.as_ref().is_some_and(|i| i.is_http() && !same_site(i, &url));
+        let third = policy::is_third_party(top, &url) || (top.is_some() && foreign);
         let partition = registrable_domain(top.unwrap_or(&url).host()).to_string();
         let cache_key = url.without_fragment().to_string();
         // Script requests are never cached: no response crosses (origin, mode, credentials);
@@ -626,7 +658,8 @@ async fn run(inner: &Inner, req: Request, mut on_head: Option<OnHead>) -> Result
             || opaque_asker
             || (top.is_none() && req.referrer.as_ref().is_some_and(|r| !same_site(r, &url)))
             // (`site`: the farthest of every hop so far, 2 = cross-site; a chain with one such hop is)
-            || (page_nav && site == 2);
+            || (page_nav && site == 2)
+            || foreign;
         let ctx = Ctx {
             partition: &partition,
             url: &url,
@@ -636,7 +669,7 @@ async fn run(inner: &Inner, req: Request, mut on_head: Option<OnHead>) -> Result
         };
         let isolation = if cfg.tor_isolate_by_site { partition.as_str() } else { "*" };
         let wire = Wire { inner, cfg: &cfg, generation, url: &url, isolation, guard_local, upgraded };
-        let referer = policy::referer(cfg.referrer, req.referrer.as_ref(), &url);
+        let referer = crate::referrer::referer(cfg.referrer, req.referrer.as_ref(), req.referrer_policy, &url);
         if let Some(origin) = hop.origin.as_deref() {
             let unsafe_names = cors::unsafe_header_names(&extra);
             if cors::needs_preflight(method, &unsafe_names) {
@@ -680,7 +713,7 @@ async fn run(inner: &Inner, req: Request, mut on_head: Option<OnHead>) -> Result
                     .map(|_| policy::SITES[site]),
             },
         );
-        let Answer { got, route, local_peer } = wire.send(&head, method == Method::Head, on_head.is_some()).await?;
+        let Answer { got, route, local_peer } = wire.send(&head, method == Method::Head, on_head.is_some()).await.map_err(|e| tab_refusal(e, tab_doc, &req, &url))?;
         // The CORS check covers every cross-origin response, redirects included, and runs
         // before anything from the response is used or stored.
         if let Some(origin) = hop.origin.as_deref() {
@@ -689,7 +722,9 @@ async fn run(inner: &Inner, req: Request, mut on_head: Option<OnHead>) -> Result
             }
         }
         if cookies_ok {
-            inner.store_cookies(&ctx, got.headers().get_all("set-cookie"), epoch);
+            // (a top-level navigation's response sets its SameSite cookies, whoever started it)
+            let store = Ctx { cross_site: cross_site && top.is_some(), ..ctx };
+            inner.store_cookies(&store, got.headers().get_all("set-cookie"), epoch);
         }
         let status = got.status();
         if matches!(status, 301 | 302 | 303 | 307 | 308) {
@@ -713,6 +748,11 @@ async fn run(inner: &Inner, req: Request, mut on_head: Option<OnHead>) -> Result
                     if !cors::same_origin(&url, &next) {
                         extra.retain(|(n, _)| !n.eq_ignore_ascii_case("authorization"));
                     }
+                }
+                // (a hop is local by its address, or by the address actually connected to,
+                // whatever the route: a proxy between two local servers changes nothing)
+                if tab_doc && !(privnet::classify(url.host()) == Some(true) || local_peer) {
+                    guard_local = true;
                 }
                 url = next;
                 continue;

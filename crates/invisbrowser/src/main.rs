@@ -38,6 +38,8 @@ mod loader;
 mod local_time;
 mod downloads_view;
 mod msg;
+mod nav_referrer;
+mod doc_facts;
 #[cfg(test)]
 mod nav_asker_tests;
 mod pages;

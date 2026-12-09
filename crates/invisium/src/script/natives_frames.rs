@@ -217,7 +217,7 @@ fn n_frame_navigate(rt: &mut Runtime, cx: &Cx, args: &[Value]) -> NRes {
             if p.document().is_valid(n) && p.document().is_connected(n) && p.document().tag(n) == crate::atom::a::IFRAME {
                 let by = p.origin();
                 // (the frame's caps and the bound on queued requests hold: `navigate_frame`)
-                return Ok(Value::Bool(p.navigate_frame(n, abs, None, by, None)));
+                return Ok(Value::Bool(p.navigate_frame(n, abs, None, by, None, None)));
             }
         }
     }

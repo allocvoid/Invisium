@@ -48,6 +48,10 @@ pub(crate) struct Ctx {
     pub owner_local: bool,
     /// The page is shown (`WorkerPool::set_shown`).
     pub shown: Arc<std::sync::atomic::AtomicBool>,
+    /// The owner document's referrer policy (`None`: the default).
+    pub referrer_policy: Option<invisium_net::RefPolicy>,
+    /// A document above the owner document is of another site, or of no origin.
+    pub foreign_ancestor: bool,
 }
 
 /// Counts one more thread on `live` if fewer than `max` are there.
@@ -436,7 +440,7 @@ pub(crate) fn worker_asker(ctx: &Ctx, script_url: &str) -> Option<Asker> {
     };
     // an opaque origin is named by an address without one
     let initiator = if opaque { Url::parse("data:,").ok() } else { origin };
-    Some(Asker { referrer, top_level: top, initiator, top_local: ctx.top_local, initiator_local: !opaque && ctx.owner_local, opaque })
+    Some(Asker { referrer, top_level: top, initiator, top_local: ctx.top_local, initiator_local: !opaque && ctx.owner_local, opaque, referrer_policy: ctx.referrer_policy, foreign_ancestor: ctx.foreign_ancestor })
 }
 
 /// Is this (a response's) type a JavaScript MIME type?
@@ -508,12 +512,12 @@ fn wait_fetch(net: &NetService, req: Request, stop: &StopHandle, timeout: Durati
 /// The worker's script, fetched as a request of its owner document: same-origin on every hop
 /// (the network stack refuses a redirect elsewhere), cookies as for the owner, and the final
 /// address checked again here. Returns (final address, text).
-fn fetch_script(ctx: &Ctx) -> Result<(String, String), String> {
+pub(crate) fn fetch_script(ctx: &Ctx) -> Result<(String, String), String> {
     let doc = Url::parse(&ctx.req.document_url).ok().filter(|u| u.is_http()).ok_or("the page has no network address")?;
     let top = ctx.top.clone().ok_or("the page has no network address")?;
     let url = Url::parse(&ctx.req.url).map_err(|e| format!("{e:?}"))?;
     let mut req = Request::get(url, ResourceKind::Script);
-    let asker = Asker { referrer: Some(doc.clone()), top_level: top, initiator: Some(doc.clone()), top_local: ctx.top_local, initiator_local: ctx.owner_local, opaque: false };
+    let asker = Asker { referrer: Some(doc.clone()), top_level: top, initiator: Some(doc.clone()), top_local: ctx.top_local, initiator_local: ctx.owner_local, opaque: false, referrer_policy: ctx.referrer_policy, foreign_ancestor: ctx.foreign_ancestor };
     asker.stamp(&mut req);
     req.mode = FetchMode::SameOrigin;
     req.credentials = Credentials::SameOrigin;

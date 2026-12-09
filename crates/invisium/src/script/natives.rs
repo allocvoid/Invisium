@@ -593,7 +593,7 @@ fn attr_effects(st: &mut HostState, n: NodeId, name: Atom) {
             st.page.forget_sheet_text(n, false);
         }
     }
-    if matches!(name, a::SRC | a::SRCSET | a::HREF | a::VALUE | a::CHECKED) || tag == a::BASE || (tag == a::IFRAME && name.as_str() == "srcdoc") {
+    if matches!(name, a::SRC | a::SRCSET | a::HREF | a::VALUE | a::CHECKED) || tag == a::BASE || (tag == a::IFRAME && name.as_str() == "srcdoc") || (tag == a::META && matches!(name, a::NAME | a::CONTENT)) {
         st.fx.attr_changed.push((n, name));
     }
 }

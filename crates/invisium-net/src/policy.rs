@@ -116,18 +116,6 @@ pub(crate) fn cookies_allowed(cfg: &NetConfig, third_party: bool) -> bool {
     }
 }
 
-pub(crate) fn referer(policy: ReferrerPolicy, referrer: Option<&Url>, target: &Url) -> Option<String> {
-    let r = referrer?;
-    if !r.is_http() || (r.is_secure() && !target.is_secure()) {
-        return None;
-    }
-    match policy {
-        ReferrerPolicy::Never => None,
-        ReferrerPolicy::Full => Some(r.referrer_string()),
-        ReferrerPolicy::OriginOnCrossSite if same_site(r, target) => Some(r.referrer_string()),
-        ReferrerPolicy::OriginOnCrossSite => Some(format!("{}/", r.origin())),
-    }
-}
 
 fn accept_for(kind: ResourceKind) -> &'static str {
     match kind {

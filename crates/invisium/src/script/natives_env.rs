@@ -444,10 +444,10 @@ fn n_cookie(rt: &mut Runtime, cx: &Cx, _args: &[Value]) -> NRes {
     }
     let hook = {
         let st = cx.st.borrow();
-        st.cookie_access.as_ref().map(|(get, _)| (get.clone(), st.page.url.clone()))
+        st.cookie_access.as_ref().map(|(get, _)| (get.clone(), st.page.url.clone(), st.page.xdoc.above.clone()))
     };
-    if let Some((get, url)) = hook {
-        let s = get(&url);
+    if let Some((get, url, above)) = hook {
+        let s = get(&url, &above);
         return Ok(rt.string(&s));
     }
     let s = cx.st.borrow().cookies.iter().map(|(k, v)| if k.is_empty() { v.clone() } else { format!("{k}={v}") }).collect::<Vec<_>>().join("; ");
@@ -461,10 +461,10 @@ fn n_set_cookie(rt: &mut Runtime, cx: &Cx, args: &[Value]) -> NRes {
     }
     let hook = {
         let st = cx.st.borrow();
-        st.cookie_access.as_ref().map(|(_, set)| (set.clone(), st.page.url.clone()))
+        st.cookie_access.as_ref().map(|(_, set)| (set.clone(), st.page.url.clone(), st.page.xdoc.above.clone()))
     };
-    if let Some((set, url)) = hook {
-        set(&url, &text);
+    if let Some((set, url, above)) = hook {
+        set(&url, &above, &text);
         return Ok(Value::Undefined);
     }
     let mut parts = text.split(';');
@@ -592,6 +592,8 @@ fn n_fetch(rt: &mut Runtime, cx: &Cx, args: &[Value]) -> NRes {
     };
     let same_origin = rt.to_boolean(arg(args, 4));
     let credentials = (rt.to_number(arg(args, 5)) as i32).clamp(0, 2) as u8;
+    // the request's own referrer policy (none: the document's)
+    let referrer_policy = crate::page::ReferrerPolicy::token(&rt.to_string_lossy(arg(args, 7)));
     let id = {
         let mut st = cx.st.borrow_mut();
         let abs = st.resolve(&url).filter(|u| {
@@ -609,7 +611,7 @@ fn n_fetch(rt: &mut Runtime, cx: &Cx, args: &[Value]) -> NRes {
                     let found = if method == "GET" { st.page.find_blob(&abs) } else { None };
                     st.page.blob.resolved.insert(id, found);
                 }
-                st.fx.fetches.push(crate::page::ScriptFetch { id, url: abs, method, headers, body, same_origin, credentials });
+                st.fx.fetches.push(crate::page::ScriptFetch { id, url: abs, method, headers, body, same_origin, credentials, referrer_policy });
                 Some(id)
             }
             _ => None,
@@ -719,7 +721,7 @@ fn n_submit(rt: &mut Runtime, cx: &Cx, args: &[Value]) -> NRes {
 pub(crate) fn install(rt: &mut Runtime, n: Value, cx: &Rc<Cx>) {
     let table: &[(&str, u32, Native)] = &[
         ("submit", 2, n_submit),
-        ("fetch", 7, n_fetch),
+        ("fetch", 8, n_fetch),
         ("abortFetch", 1, n_abort_fetch),
         ("pickFiles", 1, n_pick_files),
         ("clearFiles", 1, n_clear_files),

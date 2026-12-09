@@ -201,12 +201,16 @@ impl CookieJar {
             .iter()
             .position(|o| o.name == c.name && o.domain == c.domain && o.path == c.path);
         if from_script {
-            // No HttpOnly cookie is created, replaced or deleted from script, and a document
-            // embedded cross-site cannot plant SameSite cookies.
+            // No HttpOnly cookie is created, replaced or deleted from script.
             let protected = existing.is_some_and(|i| list[i].http_only);
-            if c.http_only || protected || (ctx.cross_site && c.same_site != SameSite::None) {
+            if c.http_only || protected {
                 return;
             }
+        }
+        // A cross-site context (a document embedded cross-site, or what it asks for) cannot
+        // plant SameSite cookies; a top-level navigation's response is never one (its `Ctx`).
+        if ctx.cross_site && c.same_site != SameSite::None {
+            return;
         }
         if let Some(i) = existing {
             if list[i].secure && !secure_origin {

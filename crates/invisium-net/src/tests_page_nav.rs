@@ -6,7 +6,6 @@ use crate::tests_cors::{hdr, reply};
 use crate::tests_service::*;
 use crate::*;
 
-const PRIVATE: NetError = NetError::Blocked(BlockReason::PrivateNetwork);
 
 /// A tab navigation to `url`, started by `by` (`None`: the user), a POST if `post`.
 fn nav(url: &str, by: Option<NavInitiator>, local: bool, post: bool) -> Request {
@@ -83,12 +82,14 @@ fn a_public_page_never_sends_the_tab_to_a_local_address() {
     let local = srv.url("127.0.0.1", "/settings");
     let public = by("http://site-a.test/page");
     // by any method, from a public page or a document of no origin, directly or by a redirect
+    // (the error names the address refused, as a navigation page content started)
+    let refused = Some(NetError::LocalNetwork { to: local.clone(), by_user: false });
     for post in [false, true] {
-        assert_eq!(fetch(&svc, nav(&local, public.clone(), false, post)).err(), Some(PRIVATE));
-        assert_eq!(fetch(&svc, nav(&local, Some(NavInitiator::Opaque), false, post)).err(), Some(PRIVATE));
+        assert_eq!(fetch(&svc, nav(&local, public.clone(), false, post)).err(), refused);
+        assert_eq!(fetch(&svc, nav(&local, Some(NavInitiator::Opaque), false, post)).err(), refused);
     }
     assert!(srv.heads().is_empty(), "nothing reached the local address");
-    assert_eq!(fetch(&svc, nav(&srv.url("site-a.test", "/bounce"), public.clone(), false, false)).err(), Some(PRIVATE));
+    assert_eq!(fetch(&svc, nav(&srv.url("site-a.test", "/bounce"), public.clone(), false, false)).err(), refused);
     assert_eq!(srv.heads().len(), 1, "only the public hop was sent");
     // the user goes there freely; so does a page that is itself local (by address or by where
     // it was served from)

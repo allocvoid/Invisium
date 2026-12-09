@@ -135,6 +135,8 @@ mod tests_frames5;
 #[cfg(test)]
 mod tests_pagefix;
 mod natives_history;
+#[cfg(test)]
+mod tests_referrer;
 
 pub use host::{ConsoleLevel, ConsoleMessage};
 pub use stop::StopHandle;

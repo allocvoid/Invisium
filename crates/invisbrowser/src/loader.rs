@@ -440,6 +440,15 @@ pub type FormBody = (Vec<u8>, Option<String>);
 /// (see `page_navigation`).
 #[allow(clippy::too_many_arguments)]
 pub fn fetch_document(net: &NetService, sink: &Sink, tab: u64, nav: u64, url: Url, body: Option<FormBody>, by: Option<(&str, bool)>, downloads: bool) -> RequestHandle {
+    fetch_document_as(net, sink, tab, nav, url, body, by, None, downloads)
+}
+
+/// `fetch_document` with the asking page's referrer choice for this navigation
+/// (`Page::take_nav_referrer`: its link's or form's policy, else its document's). Without one
+/// the asking document's policy is the one its page last told the loader, and if that is not
+/// known no referrer is sent (`nav_referrer::navigation_policy`).
+#[allow(clippy::too_many_arguments)]
+pub fn fetch_document_as(net: &NetService, sink: &Sink, tab: u64, nav: u64, url: Url, body: Option<FormBody>, by: Option<(&str, bool)>, choice: Option<invisium::page::RefChoice>, downloads: bool) -> RequestHandle {
     // `Browser::navigate` refuses object addresses before this, and the network stack's
     // policy blocks any scheme but http(s) and data
     let mut req = Request::get(url, ResourceKind::Document);
@@ -448,7 +457,8 @@ pub fn fetch_document(net: &NetService, sink: &Sink, tab: u64, nav: u64, url: Ur
         req.headers.push(("Content-Type".to_string(), content_type.unwrap_or_else(|| "application/x-www-form-urlencoded".to_string())));
         req.body = Some(b);
     }
-    page_navigation(&mut req, by);
+    let policy = by.and_then(|(from, _)| crate::nav_referrer::navigation_policy(tab, from, choice));
+    page_navigation(&mut req, by, policy);
     // a data: address's own text is no file name: the window names it (`save_image.rs`)
     let data = req.url.scheme().eq_ignore_ascii_case("data");
     // 0 until the response has become a download, then that download's id
@@ -485,11 +495,13 @@ pub fn fetch_document(net: &NetService, sink: &Sink, tab: u64, nav: u64, url: Ur
 /// sending the tab to a local address, and sends a referrer as the referrer policy allows. A
 /// document without a web address is of no origin (cross-site to everything, no referrer).
 /// The user's own navigations (`by` is `None`: typed, a bookmark, history, Back / Forward /
-/// Reload, the browser's own pages) carry none of it.
-pub(crate) fn page_navigation(req: &mut Request, by: Option<(&str, bool)>) {
+/// Reload, the browser's own pages) carry none of it. `policy`: the asking document's (or its
+/// link's) referrer policy, applied by the network stack at every hop.
+pub(crate) fn page_navigation(req: &mut Request, by: Option<(&str, bool)>, policy: Option<invisium_net::RefPolicy>) {
     let Some((from, local)) = by else { return };
     let from = Url::parse(from).ok().filter(Url::is_http);
     req.referrer = from.clone();
+    req.referrer_policy = policy;
     req.navigated_by = Some(from.map_or(invisium_net::NavInitiator::Opaque, invisium_net::NavInitiator::Origin));
     req.initiator_local = local;
 }
@@ -615,7 +627,21 @@ fn fetch_for(net: &NetService, sink: &Sink, tab: u64, nav: u64, page: &mut Page,
     // Who asks: the tab's document decides partitioning and what counts as third party; a
     // framed document is named as the initiator (by its effective origin), so origin checks
     // are made against it. See `doc_asker`.
-    let asker = doc_asker(&page.origin(), &page.url, page.served_local, framed, top, top_local);
+    let mut asker = doc_asker(&page.origin(), &page.url, page.served_local, framed, top, top_local);
+    // the document's referrer policy for everything it asks for (an element may choose its own)
+    let doc_policy = page.referrer_policy().map(crate::nav_referrer::net_policy);
+    // and whether a document above it is of another site (what it asks for is then cross-site)
+    let foreign = crate::doc_facts::foreign_above(&page.origin(), page.above_origins());
+    if let Some(a) = asker.as_mut() {
+        a.referrer_policy = doc_policy;
+        a.foreign_ancestor = foreign;
+    }
+    if let Some(t) = top {
+        crate::doc_facts::note(t.as_str(), &page.origin(), framed, doc_policy, foreign);
+    }
+    if !framed {
+        crate::nav_referrer::note_tab_document(tab, &page.url, page.referrer_policy());
+    }
     let internal = !framed && is_internal(&page.url);
     let stamp = |req: &mut Request| -> bool { may_send(asker.as_ref(), internal, req) };
     for r in page.take_requests() {
@@ -651,6 +677,9 @@ fn fetch_for(net: &NetService, sink: &Sink, tab: u64, nav: u64, page: &mut Page,
             // not sent: it fails as a refused load would
             page.resource_failed(r.id);
             continue;
+        }
+        if let Some(p) = r.referrer_policy {
+            req.referrer_policy = Some(crate::nav_referrer::net_policy(p));
         }
         // `<img crossorigin>`: a CORS request, as a script's `fetch` is made
         let cors = r.kind == ResKind::Image && r.cors.is_some();
@@ -700,13 +729,24 @@ fn fetch_for(net: &NetService, sink: &Sink, tab: u64, nav: u64, page: &mut Page,
         // the document that started the navigation asks: the frame's own when its content
         // navigates it (its address is the referrer), else this one
         let sent = match &fr.from {
-            Some((addr, local)) => may_send(doc_asker(&fr.by, addr, *local, true, top, top_local).as_ref(), false, &mut req),
+            Some((addr, local)) => {
+                // (the frame's document has this one above it, and what is above this one)
+                let above: Vec<String> = std::iter::once(page.origin()).chain(page.above_origins().iter().cloned()).collect();
+                let asker = doc_asker(&fr.by, addr, *local, true, top, top_local).map(|a| Asker { foreign_ancestor: crate::doc_facts::foreign_above(&fr.by, &above), ..a });
+                may_send(asker.as_ref(), false, &mut req)
+            }
             None => stamp(&mut req),
         };
         if !sent {
             page.frame_failed(fr.node);
             continue;
         }
+        // the `<iframe>`'s own policy, or the navigating frame document's; else this document's
+        req.referrer_policy = match (&fr.from, fr.referrer_policy) {
+            (_, Some(p)) => Some(crate::nav_referrer::net_policy(p)),
+            (Some(_), None) => None,
+            (None, None) => doc_policy,
+        };
         // `Sec-Fetch-Site` is reckoned from the document that started the navigation
         req.navigated_by = Some(match Url::parse(&fr.by) {
             Ok(o) if fr.by != "null" && o.is_http() => invisium_net::NavInitiator::Origin(o),
@@ -802,18 +842,18 @@ pub(crate) fn doc_asker(origin: &str, url: &str, local: bool, framed: bool, top:
     if !framed {
         let Some(d) = Url::parse(url).ok().filter(|d| d.is_http()) else {
             // its own top, of no origin; public (only a response says a document is local)
-            return Some(Asker { referrer: None, top_level: top, initiator: no_origin(), top_local: false, initiator_local: false, opaque: true });
+            return Some(Asker { referrer: None, top_level: top, initiator: no_origin(), top_local: false, initiator_local: false, opaque: true, referrer_policy: None, foreign_ancestor: false });
         };
         let opaque = origin == "null";
-        return Some(Asker { referrer: (!opaque).then(|| d.clone()), top_level: top, initiator: opaque.then(no_origin).flatten(), top_local, initiator_local: false, opaque });
+        return Some(Asker { referrer: (!opaque).then(|| d.clone()), top_level: top, initiator: opaque.then(no_origin).flatten(), top_local, initiator_local: false, opaque, referrer_policy: None, foreign_ancestor: false });
     }
     if origin == "null" {
-        return Some(Asker { referrer: None, top_level: top, initiator: no_origin(), top_local, initiator_local: local, opaque: true });
+        return Some(Asker { referrer: None, top_level: top, initiator: no_origin(), top_local, initiator_local: local, opaque: true, referrer_policy: None, foreign_ancestor: false });
     }
     // its own address when it has a web one (an inline document has its creator's), else its
     // origin (a blank document)
     let own = Url::parse(url).ok().filter(|u| u.is_http()).or_else(|| Url::parse(origin).ok().filter(|u| u.is_http()))?;
-    Some(Asker { referrer: Some(own.clone()), top_level: top, initiator: Some(own), top_local, initiator_local: local, opaque: false })
+    Some(Asker { referrer: Some(own.clone()), top_level: top, initiator: Some(own), top_local, initiator_local: local, opaque: false, referrer_policy: None, foreign_ancestor: false })
 }
 
 /// Who a download a page asked for comes from: the document that asked (origin `by`, address
@@ -824,8 +864,11 @@ pub(crate) fn download_asker(tab_doc: &str, tab_local: bool, by: &str, by_local:
     let top_local = top.is_http() && tab_local;
     // the tab's own document asks with its own address; another (a frame) with its origin
     let tab_origin = top.is_http().then(|| top.origin());
-    let url = if tab_origin.as_deref() == Some(by) { tab_doc } else { by };
-    doc_asker(by, url, by_local, true, Some(&top), top_local)
+    let own = tab_origin.as_deref() == Some(by);
+    let url = if own { tab_doc } else { by };
+    // its referrer policy and the documents above it, as its page last told (`doc_facts.rs`)
+    let (referrer_policy, foreign_ancestor) = crate::doc_facts::facts(top.as_str(), by, own);
+    doc_asker(by, url, by_local, true, Some(&top), top_local).map(|a| Asker { referrer_policy, foreign_ancestor, ..a })
 }
 
 /// Stamp `req` with who asks, or say it may not be sent. Without an asker only the browser's
@@ -856,6 +899,10 @@ pub struct Asker {
     pub initiator_local: bool,
     /// The asker's origin is opaque ("null"): no cookies, whatever the script asked for.
     pub opaque: bool,
+    /// The asking document's referrer policy (`None`: the default).
+    pub referrer_policy: Option<invisium_net::RefPolicy>,
+    /// A document above the asking one is of another site, or of no origin (`doc_facts.rs`).
+    pub foreign_ancestor: bool,
 }
 
 impl Asker {
@@ -865,6 +912,8 @@ impl Asker {
         req.top_local = self.top_local;
         req.initiator = self.initiator.clone();
         req.initiator_local = self.initiator.is_some() && self.initiator_local;
+        req.referrer_policy = self.referrer_policy;
+        req.foreign_ancestor = self.foreign_ancestor;
     }
 }
 
@@ -885,6 +934,10 @@ pub fn script_request(f: invisium::page::ScriptFetch, asker: &Asker) -> Option<R
     };
     req.headers = f.headers;
     req.body = f.body;
+    // the request's own referrer policy may only take away from its document's
+    if let Some(p) = f.referrer_policy {
+        req.referrer_policy = invisium_net::referrer_at_most(asker.referrer_policy, Some(crate::nav_referrer::net_policy(p)));
+    }
     req.mode = if f.same_origin { FetchMode::SameOrigin } else { FetchMode::Cors };
     req.credentials = match f.credentials {
         _ if asker.opaque => Credentials::Omit,
@@ -905,6 +958,7 @@ pub fn socket_request(s: &invisium::page::SocketRequest, asker: &Asker) -> Optio
         initiator: asker.initiator.clone(),
         top_local: asker.top_local,
         initiator_local: asker.initiator.is_some() && asker.initiator_local,
+        foreign_ancestor: asker.foreign_ancestor,
     })
 }
 
@@ -930,20 +984,23 @@ pub fn fetch_result(result: Result<Response, NetError>) -> Option<FetchResult> {
 /// judged as its network requests are (`tab_top`): a frame of another site is third party
 /// under the tab's document, so under the default policy it reads "" and its writes are
 /// dropped, and where partitioned cookies are allowed it sees the partition of (the tab's
-/// site, its own). The browser's own pages have none.
+/// site, its own). The browser's own pages have none. A frame below a frame of another site
+/// (or of none) is third party too, whatever the tab's document is.
 pub fn cookie_access(net: Arc<NetService>, tab_doc: &str) -> CookieAccess {
     let reader = net.clone();
     let top = Rc::new(tab_top(tab_doc));
     let writer_top = top.clone();
+    // (an origin that is no web address, "null" included, counts as another site)
+    let above = |origins: &[String]| -> Vec<Option<Url>> { origins.iter().map(|o| Url::parse(o).ok().filter(Url::is_http)).collect() };
     (
-        Rc::new(move |doc: &str| match (Url::parse(doc), top.as_ref()) {
-            (Ok(u), Some(top)) if u.is_http() => reader.script_cookies(&u, top),
+        Rc::new(move |doc: &str, up: &[String]| match (Url::parse(doc), top.as_ref()) {
+            (Ok(u), Some(top)) if u.is_http() => reader.script_cookies_in(&u, top, &above(up)),
             _ => String::new(),
         }),
-        Rc::new(move |doc: &str, cookie: &str| {
+        Rc::new(move |doc: &str, up: &[String], cookie: &str| {
             if let (Ok(u), Some(top)) = (Url::parse(doc), writer_top.as_ref()) {
                 if u.is_http() {
-                    net.set_script_cookie(&u, top, cookie);
+                    net.set_script_cookie_in(&u, top, &above(up), cookie);
                 }
             }
         }),
@@ -990,6 +1047,11 @@ fn broken_image_document(url: &str) -> String {
 
 /// The document to show for a successful response.
 pub fn document_html(resp: &Response) -> String {
+    crate::nav_referrer::with_header_policy(document_markup(resp), &resp.headers)
+}
+
+/// `document_html` before the document's `Referrer-Policy` header is put in.
+fn document_markup(resp: &Response) -> String {
     let mime = resp.mime.as_str();
     let sniff_html = || {
         let head = String::from_utf8_lossy(&resp.body[..resp.body.len().min(512)]).to_ascii_lowercase();
@@ -1036,13 +1098,31 @@ pub fn error_html(err: &NetError, url: &str) -> String {
         NetError::Blocked(BlockReason::ThirdParty) => ("Blocked by your third-party policy", "Your settings do not allow this request.".into(), false),
         NetError::Blocked(BlockReason::Scheme) => ("Unsupported address", "InvisBrowser only opens http, https and data addresses.".into(), false),
         NetError::Blocked(BlockReason::MixedContent) => ("Blocked: insecure content", "A secure page tried to load this over plain HTTP.".into(), false),
-        // only a page's own navigation is ever refused this way (the user's are free): no retry
-        // button, the address stays as text to copy and type in if it was meant
+        // a request kept from the local network (a tab's document says more: below)
         NetError::Blocked(BlockReason::PrivateNetwork) => (
-            "A page tried to open an address on your local network",
-            "A web page tried to send this tab to a device on your local network (a router, a printer, this computer). InvisBrowser refused it. If you meant to go there, copy the address below and type or paste it into the address bar yourself.".into(),
+            "Blocked: an address on your local network",
+            "InvisBrowser kept this request from reaching a device on your local network (a router, a printer, this computer).".into(),
             false,
         ),
+        // the user's own navigation, sent on by a public server: the one way on is to open the
+        // local address itself, as the user's own navigation
+        NetError::LocalNetwork { to, by_user: true } => {
+            return pages::error_open(
+                "A site sent you on to your local network",
+                &format!("You opened {url}, and a public server on the way redirected this tab to an address on your local network (a router, a printer, this computer). InvisBrowser does not let a public site send you there on its own. If you expected to go there, open the address yourself."),
+                to,
+                to,
+            )
+        }
+        // page content started it: no way on from here, the address stays as text to copy
+        NetError::LocalNetwork { to, by_user: false } => {
+            return pages::error(
+                "A page tried to open an address on your local network",
+                "A web page (not you) tried to send this tab to the address below, on your local network (a router, a printer, this computer). InvisBrowser refused it. If you want to go there, type or paste that address into the address bar yourself.",
+                to,
+                None,
+            )
+        }
         // reasons the network stack adds later (cross-origin and local-network protection)
         #[allow(unreachable_patterns)]
         NetError::Blocked(_) => ("Blocked by a protection", "InvisBrowser refused this request to protect another site's data or your local network.".into(), false),
@@ -1063,7 +1143,7 @@ pub fn error_html(err: &NetError, url: &str) -> String {
 
 /// True if the failure was the privacy policy refusing the request (counts towards the shield).
 pub fn is_blocked(err: &NetError) -> bool {
-    matches!(err, NetError::Blocked(_))
+    matches!(err, NetError::Blocked(_) | NetError::LocalNetwork { .. })
 }
 
 #[cfg(test)]

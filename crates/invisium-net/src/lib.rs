@@ -24,6 +24,7 @@ mod pool;
 mod privnet;
 mod proxy;
 mod psl;
+mod referrer;
 mod service;
 mod tor;
 mod types;
@@ -34,6 +35,7 @@ mod wssession;
 
 pub use filename::sanitize_file_name;
 pub use psl::{registrable_domain, same_site};
+pub use referrer::at_most as referrer_at_most;
 pub use service::{NetService, RequestHandle};
 pub use types::*;
 pub use url::{form_urlencode, parse_data_url, percent_decode, scheme_of, Url, UrlError};
@@ -93,6 +95,10 @@ mod tests_http;
 mod tests_m2;
 #[cfg(test)]
 mod tests_page_nav;
+#[cfg(test)]
+mod tests_referrer;
+#[cfg(test)]
+mod tests_cross_site;
 #[cfg(test)]
 mod tests_policy;
 #[cfg(test)]
